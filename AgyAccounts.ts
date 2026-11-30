@@ -1153,15 +1153,20 @@ export async function refreshAgyAccountQuota(
   try {
     const fresh = await ensureFreshToken(acc, options);
     const q = await fetchQuotaSnapshot(fresh.accessToken, options);
-    store.accounts[email] = {
-      ...fresh,
+    const latestStore = loadAgyAccountsStore(options);
+    if (!latestStore.accounts[email]) return { ok: false, error: `未找到账号 ${email}`, store: latestStore };
+    latestStore.accounts[email] = {
+      ...latestStore.accounts[email],
+      accessToken: fresh.accessToken,
+      expiresAt: fresh.expiresAt,
+      ...(fresh.idToken ? { idToken: fresh.idToken } : {}),
       quota: q.quota,
-      projectId: q.projectId || fresh.projectId,
-      tierId: q.tierId || fresh.tierId,
+      projectId: q.projectId || latestStore.accounts[email].projectId,
+      tierId: q.tierId || latestStore.accounts[email].tierId,
       updatedAtMs: Date.now(),
     };
-    saveAgyAccountsStore(store, options);
-    return { ok: true, email, quotaOk: true, message: `已刷新 ${email} 额度`, store };
+    saveAgyAccountsStore(latestStore, options);
+    return { ok: true, email, quotaOk: true, message: `已刷新 ${email} 额度`, store: latestStore };
   } catch (e) {
     return { ok: false, email, error: e instanceof Error ? e.message : String(e), store };
   }
@@ -1457,18 +1462,19 @@ export async function fetchDirectAgyQuotaStatus(
     const data: AgyDirectQuotaStatus = { groups: q.groups, fetchedAt: Date.now() };
     writeCachedAgyQuotaStatus(data, email, options);
 
-    if (email && store.accounts[email]) {
-      store.accounts[email] = {
-        ...store.accounts[email],
+    const latestStore = loadAgyAccountsStore(options);
+    if (email && latestStore.accounts[email]) {
+      latestStore.accounts[email] = {
+        ...latestStore.accounts[email],
         accessToken,
         expiresAt,
         ...(idToken ? { idToken } : {}),
         quota: q.quota,
-        projectId: q.projectId || store.accounts[email].projectId,
-        tierId: q.tierId || store.accounts[email].tierId,
+        projectId: q.projectId || latestStore.accounts[email].projectId,
+        tierId: q.tierId || latestStore.accounts[email].tierId,
         updatedAtMs: Date.now(),
       };
-      saveAgyAccountsStore(store, options);
+      saveAgyAccountsStore(latestStore, options);
     }
 
     return { ok: true, data, ...(email ? { email } : {}) };
