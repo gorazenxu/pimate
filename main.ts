@@ -11,6 +11,7 @@ import {
   addIcon,
   ItemView,
   FileSystemAdapter,
+  FuzzySuggestModal,
 } from "obsidian";
 import {
   PiAgentView,
@@ -21,6 +22,8 @@ import {
   PiAgentSettingTab,
   DEFAULT_SETTINGS,
 } from "./PiAgentSettings";
+import { AgyAgentClient } from "./AgyAgentClient";
+import { loadAgyAccountsStore, switchAgyAccount } from "./AgyAccounts";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -197,6 +200,10 @@ export default class PiAgentPlugin extends Plugin {
       (leaf: WorkspaceLeaf) => new PiAgentView(leaf, this)
     );
 
+    AgyAgentClient.setAutoSwitchHandler((info) => {
+      new Notice(info.message || `已自动切换 AGY 账号为 ${info.toEmail}`);
+    });
+
     // Add ribbon icon to open Pimate
     this.addRibbonIcon("pimate-logo", "Open Pimate", () => {
       const lang = this.settings?.language === "zh" ? "zh" : "en";
@@ -367,6 +374,39 @@ export default class PiAgentPlugin extends Plugin {
         const view = await this.activateView();
         await view?.insertLastAssistantIntoActiveNote();
       }),
+    });
+
+    this.addCommand({
+      id: "switch-agy-account",
+      name: "Switch AGY account",
+      callback: () => {
+        const store = loadAgyAccountsStore();
+        const emails = Object.keys(store.accounts);
+        if (!emails.length) {
+          new Notice("No saved AGY accounts. Add or import one in Pimate settings.");
+          return;
+        }
+        class AgyAccountModal extends FuzzySuggestModal<string> {
+          getItems(): string[] {
+            return emails;
+          }
+          getItemText(email: string): string {
+            return store.activeEmail === email ? `${email} (Current)` : email;
+          }
+          onChooseItem(email: string): void {
+            void (async () => {
+              const res = await switchAgyAccount(email);
+              if (res.ok) {
+                AgyAgentClient.clearModelsCache();
+                new Notice(`Switched AGY account to ${email}`);
+              } else {
+                new Notice(res.error || "Failed to switch AGY account");
+              }
+            })();
+          }
+        }
+        new AgyAccountModal(this.app).open();
+      },
     });
 
     // Right-click multi-select support: track selection via active-leaf-change

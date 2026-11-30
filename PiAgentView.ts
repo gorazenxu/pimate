@@ -66,6 +66,15 @@ import {
   type AgyUsageTotals,
 } from "./AgyUsageStore";
 import {
+  evaluateTopbarSpeed,
+  extractAgyTopbarQuotaBadge,
+  formatTopbarTokens,
+  getCachedPiProviderQuota,
+  resolvePiProviderQuota,
+  resolveQuotaRingColor,
+  type TopbarQuotaBadge,
+} from "./PimateTopbarMetrics";
+import {
   AgyRequestStore,
   getAgyRequestStorePath,
 } from "./AgyRequestStore";
@@ -191,6 +200,8 @@ interface ChatTab {
   speedStartedAt?: number | null;
   speedEstimatedTokens?: number;
   speedHideAt?: number | null;
+  lastSpeedTps?: number | null;
+  speedWaiting?: boolean;
   sessionFile?: string;
   sessionId?: string;
   restored?: boolean;
@@ -267,7 +278,20 @@ export class PiAgentView extends ItemView {
   private abortBtn: HTMLButtonElement | null = null;
   private steerBtn: HTMLButtonElement | null = null;
   private statusBar: HTMLElement | null = null;
+  private topbarMetricsEl: HTMLElement | null = null;
+  private topbarQuotaEl: HTMLElement | null = null;
+  private topbarQuotaRingFillEl: SVGCircleElement | null = null;
+  private topbarQuotaLine1El: HTMLElement | null = null;
+  private topbarQuotaLine2El: HTMLElement | null = null;
   private speedEl: HTMLElement | null = null;
+  private speedIconEl: HTMLElement | null = null;
+  private speedWaitEl: HTMLElement | null = null;
+  private speedTextEl: HTMLElement | null = null;
+  private lastSettledSpeedTps: number | null = null;
+  private topbarTokensEl: HTMLElement | null = null;
+  private topbarTokensValEl: HTMLElement | null = null;
+  private topbarTokensTimer: number | null = null;
+  private topbarQuotaSeq = 0;
   private speedStartedAt: number | null = null;
   private speedEstimatedTokens = 0;
   private speedTimer: number | null = null;
@@ -531,8 +555,62 @@ export class PiAgentView extends ItemView {
     titleEl.createSpan({ text: "π", cls: "pi-agent-logo" });
     titleEl.createSpan({ text: "Pimate" });
 
-    this.speedEl = header.createDiv("pi-agent-speed-indicator pi-agent-hidden");
-    this.speedEl.setAttribute("title", isZh ? "实时输出速度（估算）" : "Realtime output speed (estimated)");
+    this.topbarMetricsEl = header.createDiv("pi-agent-topbar-metrics");
+
+    // 1. 订阅额度圆环（仅在当前模型/Provider 有套餐额度时显示）
+    this.topbarQuotaEl = this.topbarMetricsEl.createDiv("pimate-metric-unit is-quota pi-agent-hidden");
+    const qSvg = this.topbarQuotaEl.createSvg("svg", {
+      cls: "pimate-quota-ring-svg",
+      attr: { viewBox: "0 0 18 18", width: "18", height: "18", "aria-hidden": "true" },
+    });
+    qSvg.createSvg("circle", {
+      cls: "pimate-quota-ring-track",
+      attr: { cx: "9", cy: "9", r: "6.5", fill: "none", "stroke-width": "2.1" },
+    });
+    this.topbarQuotaRingFillEl = qSvg.createSvg("circle", {
+      cls: "pimate-quota-ring-fill",
+      attr: {
+        cx: "9",
+        cy: "9",
+        r: "6.5",
+        fill: "none",
+        "stroke-width": "2.1",
+        "stroke-linecap": "round",
+        transform: "rotate(-90 9 9)",
+        "stroke-dasharray": "40.84",
+        "stroke-dashoffset": "40.84",
+      },
+    });
+    const qDual = this.topbarQuotaEl.createSpan({ cls: "pimate-quota-dual" });
+    this.topbarQuotaLine1El = qDual.createSpan({ cls: "pimate-quota-line" });
+    this.topbarQuotaLine2El = qDual.createSpan({ cls: "pimate-quota-line is-secondary pi-agent-hidden" });
+
+    // 2. 输出速度 (★ 197.4 tok/s / 等待沙漏)
+    this.speedEl = this.topbarMetricsEl.createDiv("pimate-metric-unit is-speed");
+    this.speedIconEl = this.speedEl.createSpan({ cls: "pimate-speed-glyph", text: "⚡" });
+    this.speedWaitEl = this.speedEl.createSpan({ cls: "pimate-speed-wait pi-agent-hidden" });
+    const hgSvg = this.speedWaitEl.createSvg("svg", {
+      attr: { viewBox: "0 0 14 14", width: "14", height: "14", fill: "none", stroke: "currentColor", "stroke-width": "1.35", "stroke-linecap": "round", "stroke-linejoin": "round" },
+    });
+    hgSvg.createSvg("path", { attr: { d: "M3.2 2.2h7.6M3.2 11.8h7.6M4 2.2c0 2.5 3 4.2 3 4.8s-3 2.3-3 4.8M10 2.2c0 2.5-3 4.2-3 4.8s3 2.3 3 4.8", opacity: "0.88" } });
+    hgSvg.createSvg("path", { attr: { d: "M4.8 3.2h4.4L7 6.1z", fill: "currentColor", stroke: "none" } });
+    hgSvg.createSvg("line", { attr: { x1: "7", y1: "6.7", x2: "7", y2: "9.4", "stroke-dasharray": "1 1.2", "stroke-width": "1.2" } });
+    hgSvg.createSvg("path", { attr: { d: "M4.8 11.1h4.4L7 8.4z", fill: "currentColor", stroke: "none" } });
+    this.speedTextEl = this.speedEl.createSpan({ cls: "pimate-speed-val", text: "-- tok/s" });
+    this.speedEl.setAttribute("title", isZh ? "输出速度" : "Output speed");
+
+    // 3. 历史总累计 Token (📊 1.40B)
+    this.topbarTokensEl = this.topbarMetricsEl.createDiv("pimate-metric-unit is-tokens");
+    const tokIcon = this.topbarTokensEl.createSpan({ cls: "pimate-tokens-icon" });
+    const barSvg = tokIcon.createSvg("svg", {
+      attr: { viewBox: "0 0 16 16", width: "13", height: "13", fill: "none", stroke: "currentColor", "stroke-width": "1.7", "stroke-linecap": "round", "stroke-linejoin": "round" },
+    });
+    barSvg.createSvg("path", { attr: { d: "M3 13V9M8 13V4M13 13V7" } });
+    this.topbarTokensValEl = this.topbarTokensEl.createSpan({ cls: "pimate-tokens-val", text: "--" });
+    this.topbarTokensEl.setAttribute("title", isZh ? "全量历史累计 Token" : "All-time total tokens");
+
+    this.scheduleTopbarTotalTokensRefresh(80);
+    void this.refreshTopbarQuota();
 
     // 右上角设置按钮 (按用户要求保留，放右上角合适的位置)
     const headerActions = header.createDiv("pi-agent-header-actions");
@@ -3424,10 +3502,47 @@ export class PiAgentView extends ItemView {
     this.chatContainer?.querySelector(".pi-agent-empty-state")?.remove();
   }
 
+  private applySpeedVisual(
+    rate: number | null | undefined,
+    phase: "idle" | "waiting" | "streaming" | "settled",
+    tokens?: number,
+    elapsedSec?: number
+  ): void {
+    if (!this.speedEl || !this.speedIconEl || !this.speedWaitEl || !this.speedTextEl) return;
+    const isZh = this.plugin.settings.language === "zh";
+    const ev = evaluateTopbarSpeed(rate, phase);
+    if (ev.waiting) {
+      this.speedIconEl.addClass("pi-agent-hidden");
+      this.speedTextEl.addClass("pi-agent-hidden");
+      this.speedWaitEl.removeClass("pi-agent-hidden");
+      this.speedEl.setAttribute("title", isZh ? ev.labelZh : ev.labelEn);
+      return;
+    }
+    this.speedWaitEl.addClass("pi-agent-hidden");
+    this.speedIconEl.removeClass("pi-agent-hidden");
+    this.speedTextEl.removeClass("pi-agent-hidden");
+    this.speedIconEl.setText(ev.glyph);
+    this.speedIconEl.setCssProps({ color: ev.color });
+    this.speedTextEl.setText(ev.text);
+    const label = isZh ? ev.labelZh : ev.labelEn;
+    if (rate && rate > 0 && tokens && elapsedSec) {
+      this.speedEl.setAttribute(
+        "title",
+        `${label} · ${ev.text} (${Math.round(tokens)} tokens / ${elapsedSec.toFixed(1)}s)`
+      );
+    } else {
+      this.speedEl.setAttribute("title", label);
+    }
+  }
+
   private startSpeedIndicator(): void {
     if (this.speedHideTimer) {
       window.clearTimeout(this.speedHideTimer);
       this.speedHideTimer = null;
+    }
+    if (this.topbarTokensTimer) {
+      window.clearTimeout(this.topbarTokensTimer);
+      this.topbarTokensTimer = null;
     }
     if (this.speedTimer) {
       window.clearInterval(this.speedTimer);
@@ -3438,13 +3553,11 @@ export class PiAgentView extends ItemView {
       tab.speedStartedAt = null;
       tab.speedEstimatedTokens = 0;
       tab.speedHideAt = null;
+      tab.speedWaiting = true;
     }
     this.speedStartedAt = null;
     this.speedEstimatedTokens = 0;
-    if (this.speedEl) {
-      this.speedEl.addClass("pi-agent-hidden");
-      this.speedEl.setText("…");
-    }
+    this.applySpeedVisual(null, "waiting");
   }
 
   private estimateTokenCount(text: string): number {
@@ -3466,12 +3579,12 @@ export class PiAgentView extends ItemView {
       if (!tab.speedStartedAt) tab.speedStartedAt = Date.now();
       tab.speedEstimatedTokens = (tab.speedEstimatedTokens || 0) + estimatedTokens;
       tab.speedHideAt = null;
+      tab.speedWaiting = false;
     }
     if (!this.speedStartedAt) this.speedStartedAt = Date.now();
     this.speedEstimatedTokens += estimatedTokens;
-    if (this.speedEl) this.speedEl.removeClass("pi-agent-hidden");
     if (!this.speedTimer) {
-      this.speedTimer = window.setInterval(() => this.updateSpeedIndicator(false), 750);
+      this.speedTimer = window.setInterval(() => this.updateSpeedIndicator(false), 500);
     }
     this.updateSpeedIndicator(false);
   }
@@ -3484,16 +3597,13 @@ export class PiAgentView extends ItemView {
     if (!startedAt || tokens <= 0) {
       return;
     }
-    this.speedEl.removeClass("pi-agent-hidden");
     const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
     const rate = tokens / elapsedSec;
-    const rounded = rate >= 10 ? Math.round(rate) : Number(rate.toFixed(1));
-    const prefix = final ? "" : "~";
-    this.speedEl.setText(`${prefix}${rounded} tok/s`);
-    this.speedEl.setAttribute(
-      "title",
-      `Estimated output speed: ${rounded} tok/s · ${Math.round(tokens)} tokens · ${elapsedSec.toFixed(1)}s`
-    );
+    if (final) {
+      if (tab) tab.lastSpeedTps = rate;
+      this.lastSettledSpeedTps = rate;
+    }
+    this.applySpeedVisual(rate, final ? "settled" : "streaming", tokens, elapsedSec);
   }
 
   private stopSpeedIndicator(): void {
@@ -3502,13 +3612,15 @@ export class PiAgentView extends ItemView {
       this.speedTimer = null;
     }
     const tab = this.activeTab;
-    if (tab) tab.speedHideAt = Date.now() + 8000;
-    this.updateSpeedIndicator(true);
-    if (this.speedHideTimer) window.clearTimeout(this.speedHideTimer);
-    this.speedHideTimer = window.setTimeout(() => {
-      this.speedEl?.addClass("pi-agent-hidden");
-      this.speedHideTimer = null;
-    }, 8000);
+    if (tab?.speedWaiting) {
+      tab.speedWaiting = false;
+      const prevRate = tab.lastSpeedTps ?? this.lastSettledSpeedTps;
+      this.applySpeedVisual(prevRate, prevRate ? "settled" : "idle");
+    } else {
+      this.updateSpeedIndicator(true);
+    }
+    this.scheduleTopbarTotalTokensRefresh(500);
+    void this.refreshTopbarQuota({ postTurn: true });
   }
 
   private renderActiveTabSpeed(): void {
@@ -3521,36 +3633,119 @@ export class PiAgentView extends ItemView {
       window.clearTimeout(this.speedHideTimer);
       this.speedHideTimer = null;
     }
+    if (this.topbarTokensTimer) {
+      window.clearTimeout(this.topbarTokensTimer);
+      this.topbarTokensTimer = null;
+    }
     const tab = this.activeTab;
     if (!tab) {
-      this.speedEl.addClass("pi-agent-hidden");
+      this.applySpeedVisual(this.lastSettledSpeedTps, this.lastSettledSpeedTps ? "settled" : "idle");
       return;
     }
     const startedAt = tab.speedStartedAt || null;
     const tokens = tab.speedEstimatedTokens || 0;
     this.speedStartedAt = startedAt;
     this.speedEstimatedTokens = tokens;
-    if (!startedAt || tokens <= 0) {
-      this.speedEl.addClass("pi-agent-hidden");
+    if (tab.isStreaming) {
+      if (tab.speedWaiting || !startedAt || tokens <= 0) {
+        this.applySpeedVisual(null, "waiting");
+      } else {
+        this.updateSpeedIndicator(false);
+        this.speedTimer = window.setInterval(() => this.updateSpeedIndicator(false), 500);
+      }
       return;
     }
-    this.speedEl.removeClass("pi-agent-hidden");
-    this.updateSpeedIndicator(true);
-    if (tab.isStreaming) {
-      this.speedTimer = window.setInterval(() => this.updateSpeedIndicator(false), 750);
-    } else {
-      const hideAt = tab.speedHideAt || 0;
-      if (hideAt <= Date.now()) {
-        this.speedEl.addClass("pi-agent-hidden");
-        return;
-      }
-      this.speedHideTimer = window.setTimeout(() => {
-        if (!this.activeTab?.isStreaming) {
-          this.speedEl?.addClass("pi-agent-hidden");
-        }
-        this.speedHideTimer = null;
-      }, hideAt - Date.now());
+    const savedRate = tab.lastSpeedTps ?? this.lastSettledSpeedTps;
+    this.applySpeedVisual(savedRate, savedRate ? "settled" : "idle");
+  }
+
+  private renderTopbarQuotaBadge(badge: TopbarQuotaBadge | null): void {
+    if (!this.topbarQuotaEl || !this.topbarQuotaRingFillEl || !this.topbarQuotaLine1El || !this.topbarQuotaLine2El) return;
+    if (!badge) {
+      this.topbarQuotaEl.addClass("pi-agent-hidden");
+      return;
     }
+    this.topbarQuotaEl.removeClass("pi-agent-hidden");
+    const circumference = 2 * Math.PI * 6.5;
+    const pct = Math.max(0, Math.min(100, badge.primaryPct));
+    this.topbarQuotaRingFillEl.setAttribute("stroke-dasharray", `${circumference}`);
+    this.topbarQuotaRingFillEl.setAttribute("stroke-dashoffset", `${circumference * (1 - pct / 100)}`);
+    this.topbarQuotaRingFillEl.setAttribute("stroke", resolveQuotaRingColor(pct));
+    this.topbarQuotaLine1El.setText(badge.line1);
+    if (badge.line2) {
+      this.topbarQuotaLine2El.setText(badge.line2);
+      this.topbarQuotaLine2El.removeClass("pi-agent-hidden");
+    } else {
+      this.topbarQuotaLine2El.addClass("pi-agent-hidden");
+    }
+    this.topbarQuotaEl.setAttribute("title", badge.tooltip);
+  }
+
+  private async refreshTopbarQuota(opts: { postTurn?: boolean } = {}): Promise<void> {
+    if (this.viewClosed || !this.topbarQuotaEl) return;
+    const seq = ++this.topbarQuotaSeq;
+    const tab = this.activeTab;
+    const engine = tab?.engine || this.plugin.settings.defaultEngine || "pi";
+    const isAgy = engine === "antigravity";
+
+    if (isAgy) {
+      const modelId = tab?.modelId || this.plugin.settings.agyModel || "gemini-3.8-flash-high";
+      const cached = AgyAgentClient.getCachedQuotaStatus();
+      this.renderTopbarQuotaBadge(extractAgyTopbarQuotaBadge(cached, modelId));
+      try {
+        const res = await AgyAgentClient.getQuotaStatus(this.plugin.settings.agyPath, {
+          force: Boolean(opts.postTurn),
+        });
+        if (this.viewClosed || seq !== this.topbarQuotaSeq) return;
+        if (res.success && res.data) {
+          this.renderTopbarQuotaBadge(extractAgyTopbarQuotaBadge(res.data, modelId));
+        }
+      } catch {
+        /* keep cached or hidden */
+      }
+      return;
+    }
+
+    const provider = tab?.modelProvider || this.plugin.settings.provider || "";
+    const cachedPi = getCachedPiProviderQuota(provider);
+    this.renderTopbarQuotaBadge(cachedPi);
+    try {
+      const badge = await resolvePiProviderQuota(provider, {
+        force: Boolean(opts.postTurn),
+      });
+      if (this.viewClosed || seq !== this.topbarQuotaSeq) return;
+      this.renderTopbarQuotaBadge(badge);
+    } catch {
+      /* keep cached or hidden */
+    }
+  }
+
+  private scheduleTopbarTotalTokensRefresh(delayMs = 150): void {
+    if (this.viewClosed || !this.topbarTokensValEl) return;
+    if (this.topbarTokensTimer) {
+      window.clearTimeout(this.topbarTokensTimer);
+      this.topbarTokensTimer = null;
+    }
+    this.topbarTokensTimer = window.setTimeout(() => {
+      this.topbarTokensTimer = null;
+      if (this.viewClosed || !this.topbarTokensValEl) return;
+      const home = homedir().replace(/\\/g, "/");
+      const sessionsBaseDir = `${home}/.pi/agent/sessions`;
+      void scanUnifiedUsageRange(sessionsBaseDir, null, null)
+        .then((res) => {
+          if (this.viewClosed || !this.topbarTokensValEl || !this.topbarTokensEl) return;
+          const total = res.totals.totalTokens || 0;
+          this.topbarTokensValEl.setText(formatTopbarTokens(total));
+          const isZh = this.plugin.settings.language === "zh";
+          this.topbarTokensEl.setAttribute(
+            "title",
+            isZh
+              ? `全量历史累计: ${Math.round(total).toLocaleString()} tokens（${res.sessionCount} 个会话）`
+              : `All-time total: ${Math.round(total).toLocaleString()} tokens (${res.sessionCount} sessions)`
+          );
+        })
+        .catch(() => { /* silent */ });
+    }, delayMs);
   }
 
   private getTabEffortDisplayLabel(
@@ -3587,6 +3782,7 @@ export class PiAgentView extends ItemView {
     if (this.footerEffortCurrent) {
       this.footerEffortCurrent.setText(this.getTabEffortDisplayLabel(tab));
     }
+    void this.refreshTopbarQuota();
   }
 
   private scrollFollower: ChatScrollFollower | null = null;
@@ -8604,6 +8800,10 @@ export class PiAgentView extends ItemView {
     if (this.speedHideTimer) {
       window.clearTimeout(this.speedHideTimer);
       this.speedHideTimer = null;
+    }
+    if (this.topbarTokensTimer) {
+      window.clearTimeout(this.topbarTokensTimer);
+      this.topbarTokensTimer = null;
     }
 
     try {

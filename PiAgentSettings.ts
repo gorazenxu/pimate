@@ -26,6 +26,19 @@ import {
   removeAgyAccountBridge,
 } from "./AgyAccountBridge";
 import {
+  AGY_MANUAL_REFRESH_COOLDOWN_MS,
+  importCurrentAgyAccount,
+  loadAgyAccountsStore,
+  refreshAllAgyAccountQuotas,
+  refreshStaleAgyAccountQuotas,
+  removeAgyAccount,
+  startAgyOAuthLogin,
+  switchAgyAccount,
+  updateAgyAutoSwitchConfig,
+  type AgyAccountsStore,
+  type AgyAutoSwitchTarget,
+} from "./AgyAccounts";
+import {
   createOpenAICodexOAuthCredentials,
   migrateLegacyOpenAICodexCredential,
   type OpenAICodexOAuthCredentials,
@@ -278,6 +291,9 @@ export class PiAgentSettingTab extends PluginSettingTab {
   private getBuiltinProvider(id: string): BuiltinProvider | undefined {
     return BUILTIN_PROVIDERS.find(p => p.id === id);
   }
+
+  private lastAccountsManualRefreshAt = 0;
+  private lastQuotaManualRefreshAt = 0;
 
   // 辅助方法：以 UTF-8 编码读取对应厂商的 API Key
   private readApiKey(provider: string): string {
@@ -767,7 +783,8 @@ export class PiAgentSettingTab extends PluginSettingTab {
       statusDesc.setText(isZh ? "请检查系统权限或在下方配置正确的可执行路径。" : "Please verify permissions or configure the executable path below.");
     });
 
-    this.renderAgyQuotaCard(containerEl, isZh);
+    const refreshQuotaCard = this.renderAgyQuotaCard(containerEl, isZh);
+    this.renderAgyAccountsCard(containerEl, isZh, refreshQuotaCard);
 
     // agy path setting
     new Setting(containerEl)
@@ -922,7 +939,264 @@ export class PiAgentSettingTab extends PluginSettingTab {
       });
   }
 
-  private renderAgyQuotaCard(containerEl: HTMLElement, isZh: boolean): void {
+  private renderAgyAccountsCard(
+    containerEl: HTMLElement,
+    isZh: boolean,
+    onQuotaChanged?: (force: boolean) => Promise<void>
+  ): void {
+    const card = containerEl.createDiv("agy-accounts-card");
+    const header = card.createDiv("agy-accounts-card-header");
+    const titleEl = header.createDiv({ cls: "agy-accounts-card-title" });
+    const actionsEl = header.createDiv({ cls: "agy-accounts-card-actions" });
+    const feedbackEl = card.createDiv({ cls: "agy-accounts-feedback" });
+    feedbackEl.setCssProps({ display: "none" });
+    const listEl = card.createDiv({ cls: "agy-accounts-list" });
+
+    let busy = false;
+    let store: AgyAccountsStore = loadAgyAccountsStore();
+
+    const maskEmail = (email: string) => {
+      const idx = email.indexOf("@");
+      if (idx <= 2) return email;
+      const local = email.slice(0, idx);
+      return `${local.slice(0, 2)}***${local.slice(-2)}${email.slice(idx)}`;
+    };
+
+    const setFeedback = (text: string, tone: "info" | "success" | "error" = "info") => {
+      if (!text) {
+        feedbackEl.setCssProps({ display: "none" });
+        feedbackEl.setText("");
+        feedbackEl.className = "agy-accounts-feedback";
+        return;
+      }
+      feedbackEl.setCssProps({ display: "block" });
+      feedbackEl.setText(text);
+      feedbackEl.className = `agy-accounts-feedback is-${tone}`;
+    };
+
+    const renderList = () => {
+      const emails = Object.keys(store.accounts);
+      titleEl.setText(
+        isZh
+          ? `AGY 账号切换（已登记 ${emails.length} 个）`
+          : `AGY Account Switcher (${emails.length} saved)`
+      );
+      listEl.empty();
+
+      if (!emails.length) {
+        listEl.createDiv({
+          cls: "agy-accounts-empty",
+          text: isZh
+            ? "暂无已登记账号，可点击“导入当前”或“+ 登录添加”。"
+            : "No saved accounts yet. Click Import Current or + Sign In.",
+        });
+        return;
+      }
+
+      for (const email of emails) {
+        const acc = store.accounts[email];
+        const isActive = store.activeEmail === email;
+        const row = listEl.createDiv({ cls: `agy-account-row${isActive ? " is-active" : ""}` });
+        const infoCol = row.createDiv({ cls: "agy-account-info" });
+        const nameLine = infoCol.createDiv({ cls: "agy-account-email" });
+        nameLine.setText(
+          acc.quota?.tierName ? `${maskEmail(email)} · ${acc.quota.tierName}` : maskEmail(email)
+        );
+
+        const q = acc.quota;
+        const fmtPct = (v: number | null | undefined) => (typeof v === "number" ? `${v}%` : "--");
+        const updatedClock = q?.updatedAtMs ? ` · ${new Date(q.updatedAtMs).toLocaleTimeString()}` : "";
+        const quotaText = q
+          ? `Gemini: 5h ${fmtPct(q.gemini5h)} / 7d ${fmtPct(q.gemini7d)} | Claude/3P: 5h ${fmtPct(q.claude5h)} / 7d ${fmtPct(q.claude7d)}${updatedClock}`
+          : (isZh ? "暂无额度快照（点击“刷新额度”获取）" : "No quota snapshot (click Refresh)");
+        infoCol.createDiv({ cls: "agy-account-quota", text: quotaText });
+
+        const rowActions = row.createDiv({ cls: "agy-account-row-actions" });
+        if (isActive) {
+          rowActions.createSpan({ cls: "agy-account-badge", text: isZh ? "当前" : "Active" });
+        } else {
+          const switchBtn = rowActions.createEl("button", {
+            text: isZh ? "切换" : "Switch",
+            cls: "mod-cta",
+          });
+          switchBtn.disabled = busy;
+          switchBtn.onclick = () => void runAction(async () => {
+            const res = await switchAgyAccount(email);
+            if (res.ok) {
+              AgyAgentClient.clearModelsCache();
+              new Notice(isZh ? `已切换 AGY 账号：${email}` : `Switched AGY account to ${email}`);
+              void onQuotaChanged?.(true);
+            }
+            return res;
+          });
+        }
+
+        const removeBtn = rowActions.createEl("button", {
+          text: isZh ? "移除" : "Remove",
+          cls: "agy-account-remove-btn",
+        });
+        removeBtn.disabled = busy;
+        removeBtn.onclick = () => void runAction(async () => removeAgyAccount(email));
+      }
+    };
+
+    const runAction = async (fn: () => Promise<{ ok: boolean; error?: string; message?: string; store?: AgyAccountsStore }>) => {
+      if (busy) return;
+      busy = true;
+      setFeedback(isZh ? "正在处理..." : "Processing...", "info");
+      renderList();
+      try {
+        const res = await fn();
+        if (res.store) store = res.store;
+        else store = loadAgyAccountsStore();
+        if (res.ok) {
+          setFeedback(res.message || (isZh ? "操作完成" : "Done"), "success");
+        } else {
+          setFeedback(res.error || (isZh ? "操作失败" : "Action failed"), "error");
+        }
+      } catch (e) {
+        setFeedback(e instanceof Error ? e.message : String(e), "error");
+      } finally {
+        busy = false;
+        renderList();
+      }
+    };
+
+    const refreshBtn = actionsEl.createEl("button", { text: isZh ? "刷新额度" : "Refresh" });
+    refreshBtn.onclick = () => {
+      if (busy) return;
+      const elapsed = Date.now() - this.lastAccountsManualRefreshAt;
+      if (elapsed < AGY_MANUAL_REFRESH_COOLDOWN_MS) {
+        const waitSec = Math.ceil((AGY_MANUAL_REFRESH_COOLDOWN_MS - elapsed) / 1000);
+        setFeedback(
+          isZh ? `刚刚已刷新，请 ${waitSec} 秒后再试` : `Just refreshed; try again in ${waitSec}s`,
+          "info"
+        );
+        return;
+      }
+      void runAction(async () => {
+        const res = await refreshAllAgyAccountQuotas();
+        if (res.ok) {
+          this.lastAccountsManualRefreshAt = Date.now();
+          void onQuotaChanged?.(true);
+        }
+        return res;
+      });
+    };
+
+    const importBtn = actionsEl.createEl("button", { text: isZh ? "导入当前" : "Import Current" });
+    importBtn.onclick = () => void runAction(async () => {
+      const res = await importCurrentAgyAccount();
+      if (res.ok) void onQuotaChanged?.(true);
+      return res;
+    });
+
+    const addBtn = actionsEl.createEl("button", {
+      text: isZh ? "+ 登录添加" : "+ Sign In",
+      cls: "mod-cta",
+    });
+    addBtn.onclick = () => void runAction(() => startAgyOAuthLogin());
+
+    renderList();
+
+    // 阈值自动切号设置区
+    const autoBox = card.createDiv({ cls: "agy-autoswitch-box" });
+    const autoHeader = autoBox.createDiv({ cls: "agy-autoswitch-header" });
+    autoHeader.createSpan({
+      cls: "agy-autoswitch-title",
+      text: isZh ? "阈值自动切号" : "Threshold Auto-Switch",
+    });
+    const autoPill = autoHeader.createSpan({ cls: "agy-autoswitch-pill" });
+    const autoSummary = autoBox.createDiv({ cls: "agy-autoswitch-summary" });
+    const autoControls = autoBox.createDiv({ cls: "agy-autoswitch-controls" });
+
+    const targetLabels: Record<AgyAutoSwitchTarget, string> = isZh
+      ? {
+          gemini5h: "Gemini 5 小时额度",
+          gemini7d: "Gemini 7 天额度",
+          claude5h: "Claude/3P 5 小时额度",
+          claude7d: "Claude/3P 7 天额度",
+        }
+      : {
+          gemini5h: "Gemini 5h quota",
+          gemini7d: "Gemini 7d quota",
+          claude5h: "Claude/3P 5h quota",
+          claude7d: "Claude/3P 7d quota",
+        };
+
+    const toggleLabel = autoControls.createEl("label", { cls: "agy-autoswitch-toggle" });
+    const toggleInput = toggleLabel.createEl("input", { type: "checkbox" });
+    toggleLabel.createSpan({ text: isZh ? "开启监控" : "Enable" });
+
+    const targetSelect = autoControls.createEl("select", { cls: "agy-autoswitch-select" });
+    for (const key of ["gemini5h", "gemini7d", "claude5h", "claude7d"] as AgyAutoSwitchTarget[]) {
+      const opt = targetSelect.createEl("option", { value: key, text: targetLabels[key] });
+      opt.value = key;
+    }
+
+    const threshWrap = autoControls.createSpan({ cls: "agy-autoswitch-thresh" });
+    threshWrap.createSpan({ text: isZh ? "剩余 ≤" : "Rem ≤" });
+    const threshInput = threshWrap.createEl("input", {
+      type: "number",
+      cls: "agy-autoswitch-input",
+      attr: { min: "1", max: "95", step: "1" },
+    });
+    threshWrap.createSpan({ text: "%" });
+
+    const renderAutoSwitch = () => {
+      const cfg = store.autoSwitch || { enabled: false, target: "gemini5h" as AgyAutoSwitchTarget, thresholdPct: 10, cooldownSec: 60 };
+      toggleInput.checked = cfg.enabled;
+      targetSelect.value = cfg.target;
+      threshInput.value = String(cfg.thresholdPct);
+      autoPill.setText(
+        cfg.enabled
+          ? (isZh ? "已开启 · 监控中" : "Enabled · Watching")
+          : (isZh ? "已关闭" : "Disabled")
+      );
+      autoPill.toggleClass("is-enabled", cfg.enabled);
+
+      const lastMsg = cfg.lastResult?.atMs
+        ? ` · ${cfg.lastResult.ok ? (cfg.lastResult.message || "") : (cfg.lastResult.error || "")}`
+        : "";
+      autoSummary.setText(
+        cfg.enabled
+          ? (isZh
+              ? `已开启 · 监控中 · ${targetLabels[cfg.target]} · 剩余 ≤ ${cfg.thresholdPct}%${lastMsg}`
+              : `Watching · ${targetLabels[cfg.target]} · Remaining ≤ ${cfg.thresholdPct}%${lastMsg}`)
+          : (isZh
+              ? "每轮 AGY 对话结束后自动检查，低于阈值时切换至余量最高备用号"
+              : "Checks after each AGY turn and switches to the highest-quota backup below threshold")
+      );
+    };
+
+    const saveAutoPatch = (patch: { enabled?: boolean; target?: AgyAutoSwitchTarget; thresholdPct?: number }) => {
+      store = updateAgyAutoSwitchConfig(patch);
+      renderAutoSwitch();
+    };
+
+    toggleInput.onchange = () => saveAutoPatch({ enabled: toggleInput.checked });
+    targetSelect.onchange = () => saveAutoPatch({ target: targetSelect.value as AgyAutoSwitchTarget });
+    threshInput.onchange = () => {
+      const val = Number(threshInput.value);
+      if (Number.isFinite(val)) saveAutoPatch({ thresholdPct: Math.max(1, Math.min(95, Math.round(val))) });
+    };
+
+    renderAutoSwitch();
+
+    const silentTimer = setTimeout(() => {
+      if (!card.isConnected) return;
+      void refreshStaleAgyAccountQuotas().then((res) => {
+        if (!card.isConnected || busy) return;
+        if (res.refreshedCount > 0) {
+          store = res.store;
+          renderList();
+        }
+      }).catch(() => { /* silent */ });
+    }, 350);
+    silentTimer.unref?.();
+  }
+
+  private renderAgyQuotaCard(containerEl: HTMLElement, isZh: boolean): (force: boolean) => Promise<void> {
     const card = containerEl.createDiv("agy-quota-card");
     const header = card.createDiv("agy-quota-card-header");
     header.createDiv({
@@ -935,7 +1209,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
     });
     const content = card.createDiv("agy-quota-card-content");
     const footer = card.createDiv("agy-quota-card-footer");
-    content.setText(isZh ? "正在读取 AGY 配额..." : "Reading AGY quota...");
+    let hasRenderedQuota = false;
 
     const formatResetTime = (resetTime: string | undefined): string => {
       const timestamp = Date.parse(resetTime || "");
@@ -954,11 +1228,19 @@ export class PiAgentSettingTab extends PluginSettingTab {
       return `${relative} · ${clock}`;
     };
 
-    const renderQuota = (data: AgyQuotaStatus | null, error?: string): void => {
-      content.empty();
-      footer.empty();
-      card.toggleClass("is-error", !data);
+    const renderQuota = (data: AgyQuotaStatus | null, error?: string, force = false): void => {
       if (!data) {
+        if (hasRenderedQuota && !force) {
+          footer.setText(
+            isZh
+              ? `后台刷新失败（${error || "网络异常"}），当前显示为最近一次缓存`
+              : `Background refresh failed (${error || "error"}); showing cached quota`
+          );
+          return;
+        }
+        content.empty();
+        footer.empty();
+        card.toggleClass("is-error", true);
         content.createDiv({
           text: isZh
             ? `暂时无法读取 AGY 剩余用量：${error || "未知错误"}`
@@ -967,6 +1249,11 @@ export class PiAgentSettingTab extends PluginSettingTab {
         });
         return;
       }
+
+      hasRenderedQuota = true;
+      content.empty();
+      footer.empty();
+      card.toggleClass("is-error", false);
 
       for (const group of data.groups) {
         const groupEl = content.createDiv("agy-quota-group");
@@ -990,12 +1277,29 @@ export class PiAgentSettingTab extends PluginSettingTab {
       }
       footer.setText(
         isZh
-          ? `来自 AGY /usage · 更新于 ${new Date(data.fetchedAt).toLocaleTimeString()} · 查询不消耗额度、不创建会话`
-          : `From AGY /usage · Updated ${new Date(data.fetchedAt).toLocaleTimeString()} · Read-only; no quota or session consumed`
+          ? `更新于 ${new Date(data.fetchedAt).toLocaleTimeString()} · 只读查询，不消耗额度、不创建会话`
+          : `Updated ${new Date(data.fetchedAt).toLocaleTimeString()} · Read-only; no quota or session consumed`
       );
     };
 
-    const refresh = async (force: boolean): Promise<void> => {
+    const initialCached = AgyAgentClient.getCachedQuotaStatus();
+    if (initialCached) {
+      renderQuota(initialCached);
+    } else {
+      content.setText(isZh ? "正在读取 AGY 配额..." : "Reading AGY quota...");
+    }
+
+    const refresh = async (force: boolean, manualClick = false): Promise<void> => {
+      if (manualClick) {
+        const elapsed = Date.now() - this.lastQuotaManualRefreshAt;
+        if (elapsed < AGY_MANUAL_REFRESH_COOLDOWN_MS) {
+          const waitSec = Math.ceil((AGY_MANUAL_REFRESH_COOLDOWN_MS - elapsed) / 1000);
+          footer.setText(
+            isZh ? `刚刚已刷新，请 ${waitSec} 秒后再试` : `Just refreshed; try again in ${waitSec}s`
+          );
+          return;
+        }
+      }
       refreshButton.disabled = true;
       refreshButton.setText(isZh ? "查询中..." : "Loading...");
       try {
@@ -1003,9 +1307,12 @@ export class PiAgentSettingTab extends PluginSettingTab {
           this.plugin.settings.agyPath,
           { force }
         );
-        renderQuota(result.success ? result.data || null : null, result.error);
+        if (result.success && manualClick) {
+          this.lastQuotaManualRefreshAt = Date.now();
+        }
+        renderQuota(result.success ? result.data || null : null, result.error, force);
       } catch (err) {
-        renderQuota(null, err instanceof Error ? err.message : String(err));
+        renderQuota(null, err instanceof Error ? err.message : String(err), force);
       } finally {
         refreshButton.disabled = false;
         refreshButton.setText(isZh ? "刷新" : "Refresh");
@@ -1013,9 +1320,10 @@ export class PiAgentSettingTab extends PluginSettingTab {
     };
 
     refreshButton.onclick = () => {
-      void refresh(true);
+      void refresh(true, true);
     };
     void refresh(false);
+    return refresh;
   }
 
   private renderPiSettings(containerEl: HTMLElement, isZh: boolean): void {

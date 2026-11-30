@@ -1,0 +1,144 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as esbuild from "esbuild";
+
+const rootDir = path.resolve(import.meta.dirname, "..");
+
+async function loadTopbarModule(tempDir) {
+  const outfile = path.join(tempDir, "topbar-metrics.cjs");
+  await esbuild.build({
+    entryPoints: [path.join(rootDir, "PimateTopbarMetrics.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile,
+    external: ["obsidian"],
+  });
+  return (await import(outfile)).default;
+}
+
+test("PimateTopbarMetrics: formatting, speed grades, AGY quota, and Pi provider quotas", async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pimate-topbar-"));
+  try {
+    const mod = await loadTopbarModule(tempDir);
+
+    // 1. Token formatter
+    assert.equal(mod.formatTopbarTokens(1_400_000_000), "1.40B");
+    assert.equal(mod.formatTopbarTokens(12_500_000), "12.5M");
+    assert.equal(mod.formatTopbarTokens(42_300), "42K");
+    assert.equal(mod.formatTopbarTokens(512), "512");
+    assert.equal(mod.formatTopbarTokens(null), "--");
+
+    // 2. Speed evaluation
+    const waitEval = mod.evaluateTopbarSpeed(null, "waiting");
+    assert.equal(waitEval.waiting, true);
+
+    const fastEval = mod.evaluateTopbarSpeed(197.4, "settled");
+    assert.equal(fastEval.glyph, "★");
+    assert.equal(fastEval.color, "#8B5CF6");
+    assert.equal(fastEval.text, "197.4 tok/s");
+
+    const midEval = mod.evaluateTopbarSpeed(75.0, "streaming");
+    assert.equal(midEval.glyph, "⚡");
+    assert.equal(midEval.color, "#3B82F6");
+
+    // 3. AGY quota badge matching
+    const agyStatus = {
+      fetchedAt: Date.now(),
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [
+            { id: "g5h", name: "Five Hour", window: "5h", remainingFraction: 0.59 },
+            { id: "g7d", name: "Weekly", window: "7d", remainingFraction: 0.7 },
+          ],
+        },
+        {
+          name: "Claude/3P",
+          buckets: [
+            { id: "c5h", name: "Five Hour", window: "5h", remainingFraction: 1.0 },
+            { id: "c7d", name: "Weekly", window: "7d", remainingFraction: 0.92 },
+          ],
+        },
+      ],
+    };
+    const geminiBadge = mod.extractAgyTopbarQuotaBadge(agyStatus, "gemini-4-hydrogen-medium");
+    assert.equal(geminiBadge.line1, "5h 59%");
+    assert.equal(geminiBadge.line2, "7d 70%");
+    const claudeBadge = mod.extractAgyTopbarQuotaBadge(agyStatus, "claude-sonnet-4-6");
+    assert.equal(claudeBadge.line1, "5h 100%");
+    assert.equal(claudeBadge.line2, "7d 92%");
+
+    // 4. Pi provider quotas with mocked auth.json & fetchFn
+    const authPath = path.join(tempDir, "auth.json");
+    fs.writeFileSync(
+      authPath,
+      JSON.stringify({
+        "openai-codex": { type: "oauth", access: "tok-codex", accountId: "acct-1" },
+        "minimax-cn": { type: "api_key", key: "mm-key" },
+        "kimi-coding": { type: "api_key", key: "kimi-key" },
+        deepseek: { type: "api_key", key: "ds-key" },
+      }),
+      "utf8"
+    );
+
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.includes("chatgpt.com/backend-api/wham/usage")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            plan_type: "plus",
+            rate_limit: {
+              primary_window: { used_percent: 81, limit_window_seconds: 18000 },
+              secondary_window: { used_percent: 44, limit_window_seconds: 604800 },
+            },
+          }),
+        };
+      }
+      if (u.includes("minimaxi.com")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            model_remains: [{
+              model_name: "general",
+              start_time: 1000,
+              end_time: 1000 + 4 * 3600000,
+              current_interval_remaining_percent: 93,
+              current_weekly_remaining_percent: 94,
+            }],
+          }),
+        };
+      }
+      if (u.includes("api.kimi.com")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ usage: { limit: "100", remaining: "100" } }),
+        };
+      }
+      return { ok: false, status: 404, text: async () => "{}" };
+    };
+
+    const codexBadge = await mod.resolvePiProviderQuota("openai-codex", { homeDir: tempDir, authPath, fetchFn: mockFetch, force: true });
+    assert.equal(codexBadge.line1, "5h 19%");
+    assert.equal(codexBadge.line2, "7d 56%");
+
+    const mmBadge = await mod.resolvePiProviderQuota("minimax-cn", { homeDir: tempDir, authPath, fetchFn: mockFetch, force: true });
+    assert.equal(mmBadge.line1, "4h 93%");
+    assert.equal(mmBadge.line2, "7d 94%");
+
+    const kimiBadge = await mod.resolvePiProviderQuota("kimi-coding", { homeDir: tempDir, authPath, fetchFn: mockFetch, force: true });
+    assert.equal(kimiBadge.line1, "100%");
+
+    const dsBadge = await mod.resolvePiProviderQuota("deepseek", { homeDir: tempDir, authPath, fetchFn: mockFetch, force: true });
+    assert.equal(dsBadge, null);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

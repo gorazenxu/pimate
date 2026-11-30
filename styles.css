@@ -18,8 +18,10 @@
   position: relative;
   display: flex;
   align-items: center;
+  gap: 6px;
   padding: 0 12px 12px 12px;
   flex-shrink: 0;
+  container-type: inline-size;
 }
 
 .pi-agent-title {
@@ -2165,24 +2167,120 @@ summary.pi-agent-skill-details-summary:hover {
   font-weight: 550;
 }
 
-/* ─── Header & Mini Actions Styling ─── */
-.pi-agent-speed-indicator {
-  margin-inline-start: 8px;
-  margin-inline-end: 8px;
-  padding: 2px 7px;
-  border: 1px solid var(--background-modifier-border);
-  border-radius: 999px;
-  color: var(--pi-brand);
-  background: color-mix(in srgb, var(--pi-brand) 10%, transparent);
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1.4;
-  white-space: nowrap;
+/* ─── Header & Topbar Metrics Styling ─── */
+.pi-agent-topbar-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-inline-end: 4px;
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  user-select: none;
   font-variant-numeric: tabular-nums;
 }
 
-.pi-agent-speed-indicator.pi-agent-hidden {
-  display: none;
+.pimate-metric-unit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: default;
+}
+
+.pimate-metric-unit.pi-agent-hidden,
+.pimate-quota-line.pi-agent-hidden,
+.pimate-speed-glyph.pi-agent-hidden,
+.pimate-speed-wait.pi-agent-hidden,
+.pimate-speed-val.pi-agent-hidden {
+  display: none !important;
+}
+
+.pimate-quota-ring-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.pimate-quota-ring-track {
+  stroke: rgba(128, 128, 128, 0.24);
+}
+
+.pimate-quota-dual {
+  display: inline-flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 1px;
+  line-height: 1;
+}
+
+.pimate-quota-line {
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.05;
+  color: var(--text-normal);
+  white-space: nowrap;
+}
+
+.pimate-quota-line.is-secondary {
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.pimate-speed-glyph {
+  font-size: 12px;
+  line-height: 1;
+}
+
+.pimate-speed-wait {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: #a78bfa;
+}
+
+.pimate-speed-wait svg {
+  display: block;
+  animation: pimate-hourglass-flip 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes pimate-hourglass-flip {
+  0%, 75% { transform: rotate(0deg); }
+  100% { transform: rotate(180deg); }
+}
+
+.pimate-speed-val,
+.pimate-tokens-val {
+  color: var(--text-normal);
+  font-weight: 600;
+}
+
+.pimate-tokens-icon {
+  display: inline-flex;
+  align-items: center;
+  color: #a78bfa;
+}
+
+@container (max-width: 340px) {
+  .pi-agent-topbar-metrics {
+    gap: 6px;
+  }
+  .pimate-metric-unit {
+    font-size: 10.5px;
+  }
+}
+
+@container (max-width: 265px) {
+  .pimate-metric-unit.is-tokens {
+    display: none;
+  }
 }
 
 .pi-agent-header-actions {
@@ -3408,3 +3506,196 @@ summary.pi-agent-history-group-title:hover {
 .pi-agent-svg-volcengine { color: #1664ff; }
 .pi-agent-svg-siliconflow { color: #00a3ff; }
 .pi-agent-svg-zhipu { color: #3b82f6; }
+
+/* ─── AGY Account Switcher Card ─────────────────────────────── */
+.agy-accounts-card {
+  padding: 14px 16px;
+  margin: 12px 0 16px;
+  border-radius: var(--radius-m);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+}
+
+.agy-accounts-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.agy-accounts-card-title {
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--text-normal);
+}
+
+.agy-accounts-card-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.agy-accounts-feedback {
+  padding: 6px 10px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-s);
+  font-size: 12px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+}
+
+.agy-accounts-feedback.is-info {
+  border-color: rgba(66, 133, 244, 0.45);
+  background: rgba(66, 133, 244, 0.08);
+}
+
+.agy-accounts-feedback.is-success {
+  border-color: rgba(var(--color-green-rgb, 46, 160, 67), 0.45);
+  background: rgba(var(--color-green-rgb, 46, 160, 67), 0.1);
+}
+
+.agy-accounts-feedback.is-error {
+  border-color: rgba(var(--color-red-rgb, 248, 81, 73), 0.45);
+  background: rgba(var(--color-red-rgb, 248, 81, 73), 0.1);
+  color: var(--text-error);
+}
+
+.agy-accounts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agy-accounts-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 6px 2px;
+}
+
+.agy-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+}
+
+.agy-account-row.is-active {
+  border-color: rgba(66, 133, 244, 0.55);
+}
+
+.agy-account-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.agy-account-email {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-normal);
+  word-break: break-all;
+}
+
+.agy-account-quota {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.agy-account-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.agy-account-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(var(--color-green-rgb, 46, 160, 67), 0.16);
+  color: var(--color-green);
+}
+
+/* ─── AGY Threshold Auto-Switch Sub-section ────────────────── */
+.agy-autoswitch-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--background-modifier-border);
+}
+
+.agy-autoswitch-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agy-autoswitch-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-normal);
+}
+
+.agy-autoswitch-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-muted);
+  background: var(--background-primary);
+}
+
+.agy-autoswitch-pill.is-enabled {
+  border-color: rgba(var(--color-green-rgb, 46, 160, 67), 0.45);
+  background: rgba(var(--color-green-rgb, 46, 160, 67), 0.14);
+  color: var(--color-green);
+}
+
+.agy-autoswitch-summary {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.agy-autoswitch-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.agy-autoswitch-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.agy-autoswitch-select {
+  font-size: 12px;
+  height: 26px;
+}
+
+.agy-autoswitch-thresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.agy-autoswitch-input {
+  width: 56px;
+  height: 26px;
+  padding: 2px 6px;
+  text-align: center;
+}
