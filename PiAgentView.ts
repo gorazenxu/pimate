@@ -292,6 +292,7 @@ export class PiAgentView extends ItemView {
   private topbarTokensValEl: HTMLElement | null = null;
   private topbarTokensTimer: number | null = null;
   private topbarQuotaSeq = 0;
+  private unsubQuotaCalibrated: (() => void) | null = null;
   private speedStartedAt: number | null = null;
   private speedEstimatedTokens = 0;
   private speedTimer: number | null = null;
@@ -611,6 +612,15 @@ export class PiAgentView extends ItemView {
 
     this.scheduleTopbarTotalTokensRefresh(80);
     void this.refreshTopbarQuota();
+    this.unsubQuotaCalibrated?.();
+    this.unsubQuotaCalibrated = AgyAgentClient.onQuotaCalibrated((data) => {
+      if (this.viewClosed || !this.topbarQuotaEl) return;
+      const tab = this.activeTab;
+      const engine = tab?.engine || this.plugin.settings.defaultEngine || "pi";
+      if (engine !== "antigravity") return;
+      const modelId = tab?.modelId || this.plugin.settings.agyModel || "gemini-3.8-flash-high";
+      this.renderTopbarQuotaBadge(extractAgyTopbarQuotaBadge(data, modelId));
+    });
 
     // 右上角设置按钮 (按用户要求保留，放右上角合适的位置)
     const headerActions = header.createDiv("pi-agent-header-actions");
@@ -3681,7 +3691,7 @@ export class PiAgentView extends ItemView {
     this.topbarQuotaEl.setAttribute("title", badge.tooltip);
   }
 
-  private async refreshTopbarQuota(opts: { postTurn?: boolean } = {}): Promise<void> {
+  async refreshTopbarQuota(opts: { postTurn?: boolean } = {}): Promise<void> {
     if (this.viewClosed || !this.topbarQuotaEl) return;
     const seq = ++this.topbarQuotaSeq;
     const tab = this.activeTab;
@@ -8780,6 +8790,8 @@ export class PiAgentView extends ItemView {
 
   async onClose(): Promise<void> {
     this.viewClosed = true;
+    this.unsubQuotaCalibrated?.();
+    this.unsubQuotaCalibrated = null;
     this.closeModelPopup();
     this.closeEffortPopup();
     this.resetActiveRenderState();

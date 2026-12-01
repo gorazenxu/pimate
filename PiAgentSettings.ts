@@ -28,12 +28,12 @@ import {
 import {
   AGY_MANUAL_REFRESH_COOLDOWN_MS,
   importCurrentAgyAccount,
-  loadAgyAccountsStore,
   refreshAllAgyAccountQuotas,
   refreshStaleAgyAccountQuotas,
   removeAgyAccount,
   startAgyOAuthLogin,
   switchAgyAccount,
+  syncAgyAccountsStoreWithSystem,
   updateAgyAutoSwitchConfig,
   type AgyAccountsStore,
   type AgyAutoSwitchTarget,
@@ -214,10 +214,32 @@ export class PiAgentSettingTab extends PluginSettingTab {
   justAddedBuiltinId: string | null = null;
   private activeSettingsTab: "pi" | "agy" | "general" | "display" = "pi";
   private renderSeq = 0;
+  private quotaCalibratedUnsubscribers = new Set<() => void>();
 
   constructor(app: App, plugin: PiAgentPlugin) {
     super(app, plugin);
     this.plugin = plugin;
+  }
+
+  private clearQuotaCalibratedSubscriptions(): void {
+    for (const unsubscribe of this.quotaCalibratedUnsubscribers) unsubscribe();
+    this.quotaCalibratedUnsubscribers.clear();
+  }
+
+  private trackQuotaCalibratedSubscription(unsubscribe: () => void): () => void {
+    this.quotaCalibratedUnsubscribers.add(unsubscribe);
+    return unsubscribe;
+  }
+
+  private syncAgyAccountsWithCurrentCredentials(): ReturnType<typeof syncAgyAccountsStoreWithSystem> {
+    const synced = syncAgyAccountsStoreWithSystem();
+    if (synced.changed || synced.isExternalActive) AgyAgentClient.clearModelsCache();
+    return synced;
+  }
+
+  hide(): void {
+    this.clearQuotaCalibratedSubscriptions();
+    super.hide();
   }
 
   // 辅助方法：获取 auth.json 的绝对路径
@@ -533,6 +555,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
   }
 
   display(): void {
+    this.clearQuotaCalibratedSubscriptions();
     this.renderSeq++;
     const { containerEl } = this;
     containerEl.empty();
@@ -662,11 +685,14 @@ export class PiAgentSettingTab extends PluginSettingTab {
     const statusActions = agyStatusCard.createDiv("agy-status-card-actions");
     statusActions.setCssProps({ display: "none" });
 
+    // Reconcile stored AGY activeEmail with live OS/CLI credentials before rendering cards.
+    const initialAccountSync = this.syncAgyAccountsWithCurrentCredentials();
+    let refreshTopAccountDesc: (() => void) | null = null;
+
     // 异步探测
     AgyAgentClient.checkAuthStatus(this.plugin.settings.agyPath).then((status) => {
       if (!isCurrentRender()) return;
       statusActions.empty();
-      const account = readAgyAccountBridge();
       if (!status.installed) {
         agyStatusCard.className = "agy-status-card is-not-installed";
         statusTitle.setText(isZh ? "🔴 未检测到 agy 命令行工具" : "🔴 agy CLI Not Found");
@@ -677,30 +703,41 @@ export class PiAgentSettingTab extends PluginSettingTab {
         );
       } else if (status.authenticated) {
         agyStatusCard.className = "agy-status-card is-authenticated";
-        const accountSeenAt = account.capturedAt
-          ? new Date(account.capturedAt).toLocaleString(isZh ? "zh-CN" : "en-US")
-          : "";
+        const renderAuthenticatedDesc = () => {
+          const account = readAgyAccountBridge();
+          const synced = this.syncAgyAccountsWithCurrentCredentials();
+          const displayEmail = account.email || synced.liveEmail || "";
+          const accountSeenAt = account.capturedAt
+            ? new Date(account.capturedAt).toLocaleString(isZh ? "zh-CN" : "en-US")
+            : "";
+          statusDesc.setText(
+            displayEmail
+              ? (isZh
+                ? `AGY 状态栏上次识别的登录账号：${displayEmail}${accountSeenAt ? `（${accountSeenAt}）` : ""}。如已切换账号，请在终端打开 agy 后刷新。`
+                : `Account last reported by AGY status line: ${displayEmail}${accountSeenAt ? ` (${accountSeenAt})` : ""}. If you switched accounts, open agy in a terminal and refresh.`)
+              : account.enabled
+                ? (isZh
+                  ? "账号显示已启用。请在终端打开 agy 一次，再点“刷新显示”；AGY 的无界面查询不会返回邮箱。"
+                  : "Account display is enabled. Open agy once in a terminal, then refresh; headless AGY queries do not return an email.")
+                : account.customStatusLine
+                  ? (isZh
+                    ? "AGY 可用，但已有自定义状态栏；Pimate 不会覆盖它，因此无法自动显示登录账号。"
+                    : "AGY is available, but an existing custom status line prevents automatic account display.")
+                  : (isZh
+                    ? "AGY 模型列表可用。可启用账号显示，从 AGY 官方状态栏数据中读取登录邮箱。"
+                    : "AGY models are available. Enable account display to read the email from AGY's documented status-line data.")
+          );
+          return account;
+        };
+        const account = renderAuthenticatedDesc();
+        refreshTopAccountDesc = () => {
+          if (!isCurrentRender()) return;
+          renderAuthenticatedDesc();
+        };
         statusTitle.setText(
           isZh
             ? `🟢 AGY 已连接 · agy v${status.version || "1.x"}`
             : `🟢 AGY Connected · agy v${status.version || "1.x"}`
-        );
-        statusDesc.setText(
-          account.email
-            ? (isZh
-              ? `AGY 状态栏上次识别的登录账号：${account.email}（${accountSeenAt}）。如已切换账号，请在终端打开 agy 后刷新。`
-              : `Account last reported by AGY status line: ${account.email} (${accountSeenAt}). If you switched accounts, open agy in a terminal and refresh.`)
-            : account.enabled
-              ? (isZh
-                ? "账号显示已启用。请在终端打开 agy 一次，再点“刷新显示”；AGY 的无界面查询不会返回邮箱。"
-                : "Account display is enabled. Open agy once in a terminal, then refresh; headless AGY queries do not return an email.")
-              : account.customStatusLine
-                ? (isZh
-                  ? "AGY 可用，但已有自定义状态栏；Pimate 不会覆盖它，因此无法自动显示登录账号。"
-                  : "AGY is available, but an existing custom status line prevents automatic account display.")
-                : (isZh
-                  ? "AGY 模型列表可用。可启用账号显示，从 AGY 官方状态栏数据中读取登录邮箱。"
-                  : "AGY models are available. Enable account display to read the email from AGY's documented status-line data.")
         );
         statusActions.setCssProps({ display: "flex" });
         if (account.enabled) {
@@ -784,7 +821,13 @@ export class PiAgentSettingTab extends PluginSettingTab {
     });
 
     const refreshQuotaCard = this.renderAgyQuotaCard(containerEl, isZh);
-    this.renderAgyAccountsCard(containerEl, isZh, refreshQuotaCard);
+    this.renderAgyAccountsCard(containerEl, isZh, (force, manual = false) => {
+      refreshTopAccountDesc?.();
+      for (const leaf of this.app.workspace.getLeavesOfType(PI_AGENT_VIEW_TYPE)) {
+        void (leaf.view as any)?.refreshTopbarQuota?.({ postTurn: true });
+      }
+      return refreshQuotaCard(force, manual);
+    }, initialAccountSync);
 
     // agy path setting
     new Setting(containerEl)
@@ -942,7 +985,8 @@ export class PiAgentSettingTab extends PluginSettingTab {
   private renderAgyAccountsCard(
     containerEl: HTMLElement,
     isZh: boolean,
-    onQuotaChanged?: (force: boolean) => Promise<void>
+    onQuotaChanged?: (force: boolean, manual?: boolean) => Promise<void>,
+    initialAgySync?: ReturnType<typeof syncAgyAccountsStoreWithSystem>
   ): void {
     const card = containerEl.createDiv("agy-accounts-card");
     const header = card.createDiv("agy-accounts-card-header");
@@ -953,7 +997,10 @@ export class PiAgentSettingTab extends PluginSettingTab {
     const listEl = card.createDiv({ cls: "agy-accounts-list" });
 
     let busy = false;
-    let store: AgyAccountsStore = loadAgyAccountsStore();
+    const initialSynced = initialAgySync || this.syncAgyAccountsWithCurrentCredentials();
+    let store: AgyAccountsStore = initialSynced.store;
+    let liveActiveEmail = initialSynced.liveEmail;
+    let isExternalActive = initialSynced.isExternalActive;
 
     const maskEmail = (email: string) => {
       const idx = email.indexOf("@");
@@ -983,6 +1030,15 @@ export class PiAgentSettingTab extends PluginSettingTab {
       );
       listEl.empty();
 
+      if (isExternalActive && liveActiveEmail) {
+        listEl.createDiv({
+          cls: "agy-accounts-feedback is-info",
+          text: isZh
+            ? `系统当前登录账号为 ${maskEmail(liveActiveEmail)}（未加入下方列表，可点击右上角“导入当前”同步加入）`
+            : `System active account is ${maskEmail(liveActiveEmail)} (not in this list yet; click Import Current to add it).`,
+        });
+      }
+
       if (!emails.length) {
         listEl.createDiv({
           cls: "agy-accounts-empty",
@@ -993,9 +1049,10 @@ export class PiAgentSettingTab extends PluginSettingTab {
         return;
       }
 
+      const effectiveActiveEmail = isExternalActive ? "" : (liveActiveEmail || store.activeEmail);
       for (const email of emails) {
         const acc = store.accounts[email];
-        const isActive = store.activeEmail === email;
+        const isActive = effectiveActiveEmail === email;
         const row = listEl.createDiv({ cls: `agy-account-row${isActive ? " is-active" : ""}` });
         const infoCol = row.createDiv({ cls: "agy-account-info" });
         const nameLine = infoCol.createDiv({ cls: "agy-account-email" });
@@ -1036,7 +1093,11 @@ export class PiAgentSettingTab extends PluginSettingTab {
           cls: "agy-account-remove-btn",
         });
         removeBtn.disabled = busy;
-        removeBtn.onclick = () => void runAction(async () => removeAgyAccount(email));
+        removeBtn.onclick = () => void runAction(async () => {
+          const res = await removeAgyAccount(email);
+          if (res.ok) void onQuotaChanged?.(true);
+          return res;
+        });
       }
     };
 
@@ -1047,8 +1108,10 @@ export class PiAgentSettingTab extends PluginSettingTab {
       renderList();
       try {
         const res = await fn();
-        if (res.store) store = res.store;
-        else store = loadAgyAccountsStore();
+        const synced = this.syncAgyAccountsWithCurrentCredentials();
+        store = res.store || synced.store;
+        liveActiveEmail = synced.liveEmail;
+        isExternalActive = synced.isExternalActive;
         if (res.ok) {
           setFeedback(res.message || (isZh ? "操作完成" : "Done"), "success");
         } else {
@@ -1078,7 +1141,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
         const res = await refreshAllAgyAccountQuotas();
         if (res.ok) {
           this.lastAccountsManualRefreshAt = Date.now();
-          void onQuotaChanged?.(true);
+          void onQuotaChanged?.(true, true);
         }
         return res;
       });
@@ -1188,15 +1251,31 @@ export class PiAgentSettingTab extends PluginSettingTab {
       void refreshStaleAgyAccountQuotas().then((res) => {
         if (!card.isConnected || busy) return;
         if (res.refreshedCount > 0) {
-          store = res.store;
+          const synced = this.syncAgyAccountsWithCurrentCredentials();
+          store = synced.store;
+          liveActiveEmail = synced.liveEmail;
+          isExternalActive = synced.isExternalActive;
           renderList();
         }
       }).catch(() => { /* silent */ });
     }, 350);
     silentTimer.unref?.();
+
+    const unsubCalib = this.trackQuotaCalibratedSubscription(AgyAgentClient.onQuotaCalibrated(() => {
+      if (!card.isConnected) {
+        unsubCalib();
+        return;
+      }
+      if (busy) return;
+      const synced = this.syncAgyAccountsWithCurrentCredentials();
+      store = synced.store;
+      liveActiveEmail = synced.liveEmail;
+      isExternalActive = synced.isExternalActive;
+      renderList();
+    }));
   }
 
-  private renderAgyQuotaCard(containerEl: HTMLElement, isZh: boolean): (force: boolean) => Promise<void> {
+  private renderAgyQuotaCard(containerEl: HTMLElement, isZh: boolean): (force: boolean, manual?: boolean) => Promise<void> {
     const card = containerEl.createDiv("agy-quota-card");
     const header = card.createDiv("agy-quota-card-header");
     header.createDiv({
@@ -1305,7 +1384,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
       try {
         const result = await AgyAgentClient.getQuotaStatus(
           this.plugin.settings.agyPath,
-          { force }
+          { force, manual: manualClick }
         );
         if (result.success && manualClick) {
           this.lastQuotaManualRefreshAt = Date.now();
@@ -1319,11 +1398,19 @@ export class PiAgentSettingTab extends PluginSettingTab {
       }
     };
 
+    const unsubQuotaCalibrated = this.trackQuotaCalibratedSubscription(AgyAgentClient.onQuotaCalibrated((data) => {
+      if (!card.isConnected) {
+        unsubQuotaCalibrated();
+        return;
+      }
+      renderQuota(data);
+    }));
+
     refreshButton.onclick = () => {
       void refresh(true, true);
     };
     void refresh(false);
-    return refresh;
+    return (force: boolean, manual = false) => refresh(force, manual);
   }
 
   private renderPiSettings(containerEl: HTMLElement, isZh: boolean): void {

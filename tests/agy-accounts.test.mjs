@@ -92,14 +92,20 @@ test("AgyAccounts: import, refresh quota, switch, and remove account in isolated
       oauthClientId: "test-client-id",
       oauthClientSecret: "test-client-secret",
       fetchFn: mockFetch,
-      readSystemCred: () => ({
-        token: {
-          access_token: "tok-1",
-          refresh_token: "ref-1",
-          expiry: new Date(Date.now() + 3600_000).toISOString(),
-        },
-        id_token_email: "alice@example.com",
-      }),
+      readSystemCred: () => {
+        const writtenPath = path.join(tempDir, "written-sys-cred.json");
+        if (fs.existsSync(writtenPath)) {
+          return JSON.parse(fs.readFileSync(writtenPath, "utf8"));
+        }
+        return {
+          token: {
+            access_token: "tok-1",
+            refresh_token: "ref-1",
+            expiry: new Date(Date.now() + 3600_000).toISOString(),
+          },
+          id_token_email: "alice@example.com",
+        };
+      },
       writeSystemCred: (payload) => {
         fs.writeFileSync(path.join(tempDir, "written-sys-cred.json"), JSON.stringify(payload), "utf8");
         return { ok: true };
@@ -177,9 +183,9 @@ test("AgyAccounts: import, refresh quota, switch, and remove account in isolated
     assert.equal(selectiveStale.skippedCount, 0);
 
     // 3c. Threshold auto-switch: above threshold -> skip; below threshold -> pick best backup & respect cooldown
+    await mod.switchAgyAccount("alice@example.com", opts);
     mod.updateAgyAutoSwitchConfig({ enabled: true, target: "gemini5h", thresholdPct: 15, cooldownSec: 60 }, opts);
     const storeForAuto = mod.loadAgyAccountsStore(opts);
-    storeForAuto.activeEmail = "alice@example.com";
     storeForAuto.accounts["alice@example.com"].quota.gemini5h = 50;
     storeForAuto.accounts["bob@example.com"].quota.gemini5h = 85;
     mod.saveAgyAccountsStore(storeForAuto, opts);
@@ -206,6 +212,165 @@ test("AgyAccounts: import, refresh quota, switch, and remove account in isolated
     assert.equal(rem.store.accounts["bob@example.com"], undefined);
     const switchedCred = JSON.parse(fs.readFileSync(path.join(tempDir, "written-sys-cred.json"), "utf8"));
     assert.equal(switchedCred.id_token_email, "alice@example.com");
+
+    // 5. External switch via OS credential (e.g. `agy auth` / desktop plugin) reconciles activeEmail,
+    // invalidates stale quota cache belonging to another account, and syncs status cache.
+    const carolStore = mod.loadAgyAccountsStore(opts);
+    carolStore.accounts["carol@example.com"] = {
+      email: "carol@example.com",
+      accessToken: "tok-carol",
+      refreshToken: "ref-carol",
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      addedAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+    };
+    mod.saveAgyAccountsStore(carolStore, opts);
+    mod.writeCachedAgyQuotaStatus({
+      groups: [{ name: "Gemini", buckets: [{ id: "g5", name: "5h", window: "5h", remainingFraction: 0.9 }] }],
+      fetchedAt: Date.now(),
+    }, "alice@example.com", opts);
+    fs.writeFileSync(path.join(baseDir, "cache", "pimate-account-status.json"), JSON.stringify({
+      email: "alice@example.com",
+      capturedAt: Date.now(),
+    }));
+
+    const extOpts = {
+      ...opts,
+      readSystemCred: () => ({
+        token: {
+          access_token: "tok-carol-fresh",
+          refresh_token: "ref-carol-fresh",
+          expiry: new Date(Date.now() + 7200_000).toISOString(),
+        },
+        id_token_email: "carol@example.com",
+      }),
+    };
+    // Cached quota belonged to alice -> hidden when live OS credential switched to carol
+    assert.equal(mod.readCachedAgyQuotaStatus(extOpts), null);
+
+    // Legacy 1.1.31 cache files had no email field; attribute them to the saved active account.
+    const quotaCachePath = path.join(baseDir, "cache", "pimate-quota-cache.json");
+    fs.writeFileSync(quotaCachePath, JSON.stringify({
+      data: {
+        groups: [{ name: "Gemini", buckets: [{ id: "g5", name: "5h", window: "5h", remainingFraction: 0.9 }] }],
+        fetchedAt: Date.now(),
+      },
+    }));
+    assert.equal(mod.readCachedAgyQuotaStatus(extOpts), null);
+
+    const synced = mod.syncAgyAccountsStoreWithSystem(extOpts);
+    assert.equal(synced.changed, true);
+    assert.equal(synced.isExternalActive, false);
+    assert.equal(synced.liveEmail, "carol@example.com");
+    assert.equal(synced.store.activeEmail, "carol@example.com");
+    assert.equal(synced.store.accounts["carol@example.com"].refreshToken, "ref-carol-fresh");
+    assert.equal(fs.existsSync(quotaCachePath), false);
+    const syncedStatus = JSON.parse(fs.readFileSync(path.join(baseDir, "cache", "pimate-account-status.json"), "utf8"));
+    assert.equal(syncedStatus.email, "carol@example.com");
+
+    // 6. Unregistered external OS credential reports isExternalActive=true without fabricating active row
+    const unregOpts = {
+      ...opts,
+      readSystemCred: () => ({
+        token: { access_token: "tok-dave", refresh_token: "ref-dave" },
+        id_token_email: "dave@example.com",
+      }),
+    };
+    const extUnreg = mod.syncAgyAccountsStoreWithSystem(unregOpts);
+    assert.equal(extUnreg.isExternalActive, true);
+    assert.equal(extUnreg.liveEmail, "dave@example.com");
+
+    // 7. 7d retention across direct API omissions + resetTime rollover + CLI calibration backfill
+    const now = 2_000_000_000_000;
+    const futureReset = new Date(now + 3600_000).toISOString();
+    const pastReset = new Date(now - 60_000).toISOString();
+    const retained = mod.mergeAgyQuotaSnapshot(
+      { gemini5h: 81, gemini7d: null, claude5h: 100, claude7d: 50, updatedAtMs: now },
+      { gemini5h: 85, gemini7d: 55, claude5h: 100, claude7d: 50, gemini7dResetTime: futureReset, fullCalibratedAtMs: now - 10_000, updatedAtMs: now - 10_000 },
+      now
+    );
+    assert.equal(retained.gemini7d, 55);
+    assert.equal(retained.gemini7dResetTime, futureReset);
+    assert.equal(retained.fullCalibratedAtMs, now - 10_000);
+
+    const rolledOver = mod.mergeAgyQuotaSnapshot(
+      { gemini5h: 100, gemini7d: null, claude5h: 100, claude7d: 100, updatedAtMs: now },
+      { gemini5h: 85, gemini7d: 55, claude5h: 100, claude7d: 50, gemini7dResetTime: pastReset, updatedAtMs: now - 10_000 },
+      now
+    );
+    assert.equal(rolledOver.gemini7d, 100);
+    assert.equal(rolledOver.gemini7dResetTime, undefined);
+
+    // Direct API omitting Gemini Models synthesizes Gemini group from models + retained 7d,
+    // flags missingAuthoritativeGemini7d=true, and CLI calibration backfills authoritative 7d
+    const gemini4Opts = {
+      ...extOpts,
+      fetchFn: async (url) => {
+        const s = String(url);
+        if (s.includes("loadCodeAssist")) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ cloudaicompanionProject: "proj-g4", paidTier: { id: "pro", name: "Google AI Pro" } }) };
+        }
+        if (s.includes("fetchAvailableModels")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              models: {
+                "gemini-4-hydrogen-high": { quotaInfo: { remainingFraction: 0.72, resetTime: new Date(Date.now() + 2 * 3600_000).toISOString() } },
+              },
+            }),
+          };
+        }
+        if (s.includes("retrieveUserQuotaSummary")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              groups: [{ displayName: "Claude and GPT models", buckets: [{ bucketId: "3p-5h", window: "5h", remainingFraction: 1 }, { bucketId: "3p-weekly", window: "weekly", remainingFraction: 0.5 }] }],
+            }),
+          };
+        }
+        return { ok: false, status: 404, text: async () => "{}" };
+      },
+    };
+    const g4Before = mod.loadAgyAccountsStore(gemini4Opts);
+    g4Before.accounts["carol@example.com"].quota = {
+      gemini5h: 75,
+      gemini7d: 55,
+      claude5h: 100,
+      claude7d: 50,
+      gemini7dResetTime: new Date(Date.now() + 48 * 3600_000).toISOString(),
+      updatedAtMs: Date.now() - 60_000,
+    };
+    mod.saveAgyAccountsStore(g4Before, gemini4Opts);
+
+    const directG4 = await mod.fetchDirectAgyQuotaStatus(gemini4Opts);
+    assert.equal(directG4.ok, true);
+    assert.equal(directG4.missingAuthoritativeGemini7d, true);
+    const geminiGroup = directG4.data.groups.find((g) => /gemini/i.test(g.name));
+    assert.ok(geminiGroup, "synthesized Gemini group should exist");
+    assert.equal(geminiGroup.buckets.find((b) => b.window === "5h")?.remainingFraction, 0.72);
+    assert.equal(geminiGroup.buckets.find((b) => b.window === "weekly")?.remainingFraction, 0.55);
+
+    const cliGroups = [
+      {
+        name: "Gemini Models",
+        buckets: [
+          { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remainingFraction: 0.49, resetTime: new Date(Date.now() + 48 * 3600_000).toISOString() },
+          { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remainingFraction: 0.59, resetTime: new Date(Date.now() + 3 * 3600_000).toISOString() },
+        ],
+      },
+    ];
+    // A background CLI quota result must not be attached to a different account
+    // if the user switches credentials while the command is running.
+    mod.applyCliUsageGroupsToAccountStore(cliGroups, gemini4Opts, "alice@example.com");
+    assert.equal(mod.loadAgyAccountsStore(gemini4Opts).accounts["carol@example.com"].quota.gemini7d, 55);
+
+    mod.applyCliUsageGroupsToAccountStore(cliGroups, gemini4Opts);
+    const afterCalib = mod.loadAgyAccountsStore(gemini4Opts);
+    assert.equal(afterCalib.accounts["carol@example.com"].quota.gemini7d, 49);
+    assert.equal(afterCalib.accounts["carol@example.com"].quota.gemini5h, 59);
+    assert.equal(typeof afterCalib.accounts["carol@example.com"].quota.fullCalibratedAtMs, "number");
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

@@ -27,12 +27,18 @@ export interface AgyDirectQuotaStatus {
 
 export const AGY_ACCOUNT_QUOTA_STALE_MS = 180_000;
 export const AGY_MANUAL_REFRESH_COOLDOWN_MS = 15_000;
+export const AGY_CLI_USAGE_CALIBRATION_TTL_MS = 15 * 60 * 1_000;
 
 export interface AgyQuotaSnapshot {
   gemini5h: number | null;
   gemini7d: number | null;
   claude5h: number | null;
   claude7d: number | null;
+  gemini5hResetTime?: string;
+  gemini7dResetTime?: string;
+  claude5hResetTime?: string;
+  claude7dResetTime?: string;
+  fullCalibratedAtMs?: number;
   tierName?: string;
   nextResetAtMs?: number | null;
   updatedAtMs: number;
@@ -212,6 +218,196 @@ function normalizeAutoSwitchConfig(raw: Partial<AgyAutoSwitchConfig> | undefined
     ...(typeof raw?.lastSwitchAtMs === "number" ? { lastSwitchAtMs: raw.lastSwitchAtMs } : {}),
     ...(raw?.lastResult ? { lastResult: raw.lastResult } : {}),
   };
+}
+
+function hasDefaultPathsOptions(options: AgyAccountsOptions): boolean {
+  return (
+    !options.readSystemCred &&
+    !options.writeSystemCred &&
+    !options.homeDir &&
+    !options.baseDir &&
+    !options.storePath
+  );
+}
+
+let cachedLiveEmail: { email: string; expiresAtMs: number } | null = null;
+
+function invalidateLiveActiveEmailCache(): void {
+  cachedLiveEmail = null;
+}
+
+function readSystemCredPayload(options: AgyAccountsOptions = {}): Record<string, unknown> | null {
+  if (options.readSystemCred) return options.readSystemCred();
+  if (process.platform === "darwin") return readMacKeychainCred();
+  if (process.platform === "win32") return readWinCred();
+  return null;
+}
+
+function extractEmailFromCredPayload(payload: Record<string, unknown> | null | undefined): string {
+  if (!payload || typeof payload !== "object") return "";
+  const idTok = typeof payload.id_token === "string" ? payload.id_token : undefined;
+  return normalizeEmail(
+    (typeof payload.id_token_email === "string" ? payload.id_token_email : "") ||
+    (decodeJwtPayload(idTok)?.email as string | undefined) ||
+    (typeof payload.email === "string" ? payload.email : "")
+  );
+}
+
+function extractTokensFromCredPayload(payload: Record<string, unknown> | null | undefined): {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: string;
+  idToken?: string;
+} | null {
+  if (!payload || typeof payload !== "object") return null;
+  const tokObj = (payload.token && typeof payload.token === "object" ? payload.token : payload) as Record<string, unknown>;
+  const accessToken = String(tokObj?.access_token || "");
+  const refreshToken = String(tokObj?.refresh_token || "");
+  const expiryRaw = tokObj?.expiry ?? tokObj?.expiry_date;
+  const expiresAt = typeof expiryRaw === "number"
+    ? new Date(expiryRaw).toISOString()
+    : (typeof expiryRaw === "string" && expiryRaw ? expiryRaw : "");
+  const idToken = typeof payload.id_token === "string" ? payload.id_token : undefined;
+  if (!refreshToken && !accessToken) return null;
+  return { accessToken, refreshToken, expiresAt, idToken };
+}
+
+export function resolveLiveActiveAgyEmail(options: AgyAccountsOptions = {}): string {
+  const useCache = hasDefaultPathsOptions(options);
+  if (useCache && cachedLiveEmail && Date.now() < cachedLiveEmail.expiresAtMs) {
+    return cachedLiveEmail.email;
+  }
+
+  const paths = getAgyPaths(options);
+  const sysCred = readSystemCredPayload(options);
+  const sysEmail = extractEmailFromCredPayload(sysCred);
+  let resolved = sysEmail;
+
+  if (!resolved) {
+    const cliTok = readJsonSafe<Record<string, unknown> | null>(paths.cliTokenPath, null);
+    resolved = extractEmailFromCredPayload(cliTok);
+  }
+  if (!resolved) {
+    const oauthCreds = readJsonSafe<Record<string, unknown> | null>(paths.oauthCredsPath, null);
+    resolved = extractEmailFromCredPayload(oauthCreds);
+  }
+  if (!resolved) {
+    const statusCache = readJsonSafe<{ email?: string } | null>(paths.statusCachePath, null);
+    resolved = normalizeEmail(statusCache?.email);
+  }
+  if (!resolved) {
+    const googleAccounts = readJsonSafe<{ active?: string } | null>(paths.googleAccountsPath, null);
+    resolved = normalizeEmail(googleAccounts?.active);
+  }
+
+  if (useCache) {
+    cachedLiveEmail = { email: resolved, expiresAtMs: Date.now() + 2_000 };
+  }
+  return resolved;
+}
+
+export function resolveActiveAgyAccountEmail(options: AgyAccountsOptions = {}): string {
+  return resolveLiveActiveAgyEmail(options) || normalizeEmail(loadAgyAccountsStore(options).activeEmail);
+}
+
+export interface AgySyncResult {
+  store: AgyAccountsStore;
+  liveEmail: string;
+  isExternalActive: boolean;
+  changed: boolean;
+}
+
+/**
+ * Reconcile Pimate's account store activeEmail & caches with the live OS/CLI credential
+ * (e.g., when switched externally via `agy auth` or desktop plugin).
+ */
+export function syncAgyAccountsStoreWithSystem(options: AgyAccountsOptions = {}): AgySyncResult {
+  invalidateLiveActiveEmailCache();
+  const paths = getAgyPaths(options);
+  const store = loadAgyAccountsStore(options);
+  const sysCred = readSystemCredPayload(options);
+  const sysEmail = extractEmailFromCredPayload(sysCred);
+  const cliTok = !sysEmail ? readJsonSafe<Record<string, unknown> | null>(paths.cliTokenPath, null) : null;
+  const cliEmail = !sysEmail ? extractEmailFromCredPayload(cliTok) : "";
+  const oauthCreds = !sysEmail && !cliEmail
+    ? readJsonSafe<Record<string, unknown> | null>(paths.oauthCredsPath, null)
+    : null;
+  const statusCache = !sysEmail && !cliEmail
+    ? readJsonSafe<{ email?: string } | null>(paths.statusCachePath, null)
+    : null;
+  const googleAccounts = !sysEmail && !cliEmail
+    ? readJsonSafe<{ active?: string } | null>(paths.googleAccountsPath, null)
+    : null;
+  const liveEmail = sysEmail || cliEmail ||
+    extractEmailFromCredPayload(oauthCreds) ||
+    normalizeEmail(statusCache?.email) ||
+    normalizeEmail(googleAccounts?.active);
+  if (hasDefaultPathsOptions(options)) {
+    cachedLiveEmail = { email: liveEmail, expiresAtMs: Date.now() + 2_000 };
+  }
+
+  if (!liveEmail) {
+    return { store, liveEmail: store.activeEmail || "", isExternalActive: false, changed: false };
+  }
+
+  const rawQuotaCache = readJsonSafe<{ email?: string; data?: AgyDirectQuotaStatus } | null>(paths.quotaCachePath, null);
+  const cachedEmail = normalizeEmail(rawQuotaCache?.email);
+  const cachedQuotaBelongsToAnotherAccount = rawQuotaCache?.data &&
+    (cachedEmail ? cachedEmail !== liveEmail : normalizeEmail(store.activeEmail) !== liveEmail);
+  if (cachedQuotaBelongsToAnotherAccount) {
+    clearCachedAgyQuotaStatus(options);
+  }
+
+  if (fs.existsSync(paths.statusCachePath)) {
+    const curStatus = statusCache ?? readJsonSafe<{ email?: string; capturedAt?: number } | null>(paths.statusCachePath, null);
+    if (normalizeEmail(curStatus?.email) !== liveEmail) {
+      try {
+        atomicWriteJson(paths.statusCachePath, { email: liveEmail, capturedAt: Date.now() }, 0o600);
+      } catch {
+        /* ignore status cache sync error */
+      }
+    }
+  }
+
+  const existing = store.accounts[liveEmail];
+  if (!existing) {
+    return { store, liveEmail, isExternalActive: true, changed: false };
+  }
+
+  let changed = false;
+  if (store.activeEmail !== liveEmail) {
+    store.activeEmail = liveEmail;
+    changed = true;
+  }
+
+  const credSource = sysEmail === liveEmail ? sysCred : (cliEmail === liveEmail ? cliTok : null);
+  const tokens = extractTokensFromCredPayload(credSource);
+  if (tokens?.refreshToken) {
+    const nextExp = Date.parse(tokens.expiresAt || "");
+    const prevExp = Date.parse(existing.expiresAt || "");
+    const tokenChanged =
+      tokens.refreshToken !== existing.refreshToken ||
+      (tokens.accessToken &&
+        tokens.accessToken !== existing.accessToken &&
+        Number.isFinite(nextExp) &&
+        (!Number.isFinite(prevExp) || nextExp > prevExp));
+    if (tokenChanged) {
+      store.accounts[liveEmail] = {
+        ...existing,
+        accessToken: tokens.accessToken || existing.accessToken,
+        refreshToken: tokens.refreshToken,
+        expiresAt: tokens.expiresAt || existing.expiresAt,
+        ...(tokens.idToken ? { idToken: tokens.idToken } : {}),
+        updatedAtMs: Date.now(),
+      };
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    saveAgyAccountsStore(store, options);
+  }
+  return { store, liveEmail, isExternalActive: false, changed };
 }
 
 export function loadAgyAccountsStore(options: AgyAccountsOptions = {}): AgyAccountsStore {
@@ -572,12 +768,27 @@ async function fetchUserInfo(accessToken: string, options: AgyAccountsOptions = 
   };
 }
 
+function normalizeValidResetTime(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms) || ms <= 86_400_000) return undefined;
+  return trimmed;
+}
+
+function pickEarlierResetTime(a: string | undefined, b: string | undefined): string | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return Date.parse(a) <= Date.parse(b) ? a : b;
+}
+
 function classifyPool(modelId: string): "gemini" | "claude" | null {
   const id = modelId.toLowerCase();
   if (id.includes("claude") || id.includes("anthropic") || id.includes("gpt") || id.includes("oss")) {
     return "claude";
   }
-  if (id.includes("gemini") || id.includes("neon") || id.includes("hydrogen")) {
+  if (id.includes("gemini") || id.includes("neon") || id.includes("hydrogen") || id.includes("carbon") || id.includes("argon")) {
     return "gemini";
   }
   return null;
@@ -630,6 +841,12 @@ function extractQuotaFromPayloads(
     claude5h: [] as number[],
     claude7d: [] as number[],
   };
+  const windowResets: {
+    gemini5h?: string;
+    gemini7d?: string;
+    claude5h?: string;
+    claude7d?: string;
+  } = {};
   const resetTimes: number[] = [];
 
   // 1. Authoritative 5h + 7d buckets from v1internal:retrieveUserQuotaSummary
@@ -648,7 +865,14 @@ function extractQuotaFromPayloads(
     let pool: "gemini" | "claude" | null = null;
     if (hints.includes("3p") || hints.includes("claude") || hints.includes("gpt")) {
       pool = "claude";
-    } else if (hints.includes("gemini") || hints.includes("hydrogen") || hints.includes("neon") || hints.includes("flash")) {
+    } else if (
+      hints.includes("gemini") ||
+      hints.includes("hydrogen") ||
+      hints.includes("neon") ||
+      hints.includes("carbon") ||
+      hints.includes("argon") ||
+      hints.includes("flash")
+    ) {
       pool = "gemini";
     }
     if (!pool) continue;
@@ -659,48 +883,78 @@ function extractQuotaFromPayloads(
       const b = rawBucket as Record<string, unknown>;
       const pct = parseBucketRemainingPct(b);
       if (pct === null) continue;
-      const resetStr = typeof b.resetTime === "string"
-        ? b.resetTime
-        : (typeof b.reset_time === "string" ? b.reset_time : "");
-      const resetMs = resetStr ? Date.parse(resetStr) : NaN;
+      const validReset = normalizeValidResetTime(b.resetTime ?? b.reset_time);
+      const resetMs = validReset ? Date.parse(validReset) : NaN;
       if (Number.isFinite(resetMs)) resetTimes.push(resetMs);
       const win = classifySummaryBucketWindow(b);
       if (win === "7d") {
-        if (pool === "gemini") buckets.gemini7d.push(pct);
-        else buckets.claude7d.push(pct);
+        if (pool === "gemini") {
+          buckets.gemini7d.push(pct);
+          windowResets.gemini7d = pickEarlierResetTime(windowResets.gemini7d, validReset);
+        } else {
+          buckets.claude7d.push(pct);
+          windowResets.claude7d = pickEarlierResetTime(windowResets.claude7d, validReset);
+        }
       } else if (win === "5h") {
-        if (pool === "gemini") buckets.gemini5h.push(pct);
-        else buckets.claude5h.push(pct);
+        if (pool === "gemini") {
+          buckets.gemini5h.push(pct);
+          windowResets.gemini5h = pickEarlierResetTime(windowResets.gemini5h, validReset);
+        } else {
+          buckets.claude5h.push(pct);
+          windowResets.claude5h = pickEarlierResetTime(windowResets.claude5h, validReset);
+        }
       }
     }
   }
+
+  const hasSummaryGemini5h = buckets.gemini5h.length > 0;
+  const hasSummaryGemini7d = buckets.gemini7d.length > 0;
+  const hasSummaryClaude5h = buckets.claude5h.length > 0;
+  const hasSummaryClaude7d = buckets.claude7d.length > 0;
 
   // 2. Fallback / supplement from v1internal:fetchAvailableModels
   const rawModels = (modelsPayload?.models || modelsPayload) as Record<string, unknown> | undefined;
   if (rawModels && typeof rawModels === "object") {
     for (const [modelId, info] of Object.entries(rawModels)) {
       if (!info || typeof info !== "object") continue;
+      const lowerId = modelId.trim().toLowerCase();
+      if (lowerId.startsWith("chat_") || lowerId.startsWith("tab_") || lowerId.startsWith("gemini-2.5-") || lowerId.includes("image")) {
+        continue;
+      }
+      const rec = info as Record<string, unknown>;
+      if (rec.isInternal === true) continue;
       const pool = classifyPool(modelId);
       if (!pool) continue;
-      const rec = info as Record<string, unknown>;
       const quotaInfo = (rec.quotaInfo || rec) as Record<string, unknown>;
       const rem = quotaInfo.remainingFraction;
       if (typeof rem !== "number" || !Number.isFinite(rem)) continue;
       const pct = Math.max(0, Math.min(100, Math.round(rem * 100)));
 
-      const resetTime = typeof quotaInfo.resetTime === "string" ? Date.parse(quotaInfo.resetTime) : NaN;
+      const validReset = normalizeValidResetTime(quotaInfo.resetTime ?? quotaInfo.reset_time);
+      const resetTime = validReset ? Date.parse(validReset) : NaN;
       if (Number.isFinite(resetTime)) resetTimes.push(resetTime);
       const hoursUntilReset = Number.isFinite(resetTime) ? (resetTime - Date.now()) / 3600000 : NaN;
       if (Number.isFinite(hoursUntilReset) && hoursUntilReset > 12) {
-        if (pool === "gemini" && !buckets.gemini7d.length) buckets.gemini7d.push(pct);
-        else if (pool === "claude" && !buckets.claude7d.length) buckets.claude7d.push(pct);
+        if (pool === "gemini" && !hasSummaryGemini7d) {
+          buckets.gemini7d.push(pct);
+          windowResets.gemini7d = pickEarlierResetTime(windowResets.gemini7d, validReset);
+        } else if (pool === "claude" && !hasSummaryClaude7d) {
+          buckets.claude7d.push(pct);
+          windowResets.claude7d = pickEarlierResetTime(windowResets.claude7d, validReset);
+        }
       } else {
-        if (pool === "gemini" && !buckets.gemini5h.length) buckets.gemini5h.push(pct);
-        else if (pool === "claude" && !buckets.claude5h.length) buckets.claude5h.push(pct);
+        if (pool === "gemini" && !hasSummaryGemini5h) {
+          buckets.gemini5h.push(pct);
+          windowResets.gemini5h = pickEarlierResetTime(windowResets.gemini5h, validReset);
+        } else if (pool === "claude" && !hasSummaryClaude5h) {
+          buckets.claude5h.push(pct);
+          windowResets.claude5h = pickEarlierResetTime(windowResets.claude5h, validReset);
+        }
       }
     }
   }
 
+  const now = Date.now();
   const minOrNull = (arr: number[]) => (arr.length ? Math.min(...arr) : null);
   const nextResetAtMs = resetTimes.length ? Math.min(...resetTimes) : null;
   return {
@@ -708,10 +962,139 @@ function extractQuotaFromPayloads(
     gemini7d: minOrNull(buckets.gemini7d),
     claude5h: minOrNull(buckets.claude5h),
     claude7d: minOrNull(buckets.claude7d),
+    ...(windowResets.gemini5h ? { gemini5hResetTime: windowResets.gemini5h } : {}),
+    ...(windowResets.gemini7d ? { gemini7dResetTime: windowResets.gemini7d } : {}),
+    ...(windowResets.claude5h ? { claude5hResetTime: windowResets.claude5h } : {}),
+    ...(windowResets.claude7d ? { claude7dResetTime: windowResets.claude7d } : {}),
+    ...(hasSummaryGemini7d ? { fullCalibratedAtMs: now } : {}),
     ...(tierName ? { tierName } : {}),
     ...(nextResetAtMs !== null ? { nextResetAtMs } : {}),
-    updatedAtMs: Date.now(),
+    updatedAtMs: now,
   };
+}
+
+export function mergeAgyQuotaSnapshot(
+  incoming: AgyQuotaSnapshot,
+  prev?: AgyQuotaSnapshot,
+  nowMs = Date.now()
+): AgyQuotaSnapshot {
+  let gemini7d = incoming.gemini7d;
+  let gemini7dResetTime = incoming.gemini7dResetTime;
+  let fullCalibratedAtMs = incoming.fullCalibratedAtMs;
+  if (gemini7d === null && typeof prev?.gemini7d === "number") {
+    const resetMs = prev.gemini7dResetTime ? Date.parse(prev.gemini7dResetTime) : NaN;
+    if (Number.isFinite(resetMs) && resetMs > 86_400_000 && nowMs >= resetMs) {
+      gemini7d = 100;
+      gemini7dResetTime = undefined;
+    } else {
+      gemini7d = prev.gemini7d;
+      gemini7dResetTime = prev.gemini7dResetTime;
+      fullCalibratedAtMs = incoming.fullCalibratedAtMs ?? prev.fullCalibratedAtMs;
+    }
+  } else if (gemini7d !== null && fullCalibratedAtMs === undefined) {
+    fullCalibratedAtMs = prev?.fullCalibratedAtMs;
+  }
+
+  let claude7d = incoming.claude7d;
+  let claude7dResetTime = incoming.claude7dResetTime;
+  if (claude7d === null && typeof prev?.claude7d === "number") {
+    const resetMs = prev.claude7dResetTime ? Date.parse(prev.claude7dResetTime) : NaN;
+    if (Number.isFinite(resetMs) && resetMs > 86_400_000 && nowMs >= resetMs) {
+      claude7d = 100;
+      claude7dResetTime = undefined;
+    } else {
+      claude7d = prev.claude7d;
+      claude7dResetTime = prev.claude7dResetTime;
+    }
+  }
+
+  const resetCandidates = [
+    incoming.gemini5hResetTime,
+    gemini7dResetTime,
+    incoming.claude5hResetTime,
+    claude7dResetTime,
+  ]
+    .map((s) => (s ? Date.parse(s) : NaN))
+    .filter((ms) => Number.isFinite(ms) && ms > 86_400_000);
+  const nextResetAtMs = resetCandidates.length
+    ? Math.min(...resetCandidates)
+    : incoming.nextResetAtMs;
+  const tierName = incoming.tierName || prev?.tierName;
+
+  return {
+    gemini5h: incoming.gemini5h,
+    gemini7d,
+    claude5h: incoming.claude5h,
+    claude7d,
+    ...(incoming.gemini5hResetTime ? { gemini5hResetTime: incoming.gemini5hResetTime } : {}),
+    ...(gemini7dResetTime ? { gemini7dResetTime } : {}),
+    ...(incoming.claude5hResetTime ? { claude5hResetTime: incoming.claude5hResetTime } : {}),
+    ...(claude7dResetTime ? { claude7dResetTime } : {}),
+    ...(typeof fullCalibratedAtMs === "number" ? { fullCalibratedAtMs } : {}),
+    ...(tierName ? { tierName } : {}),
+    ...(typeof nextResetAtMs === "number" ? { nextResetAtMs } : {}),
+    updatedAtMs: incoming.updatedAtMs || nowMs,
+  };
+}
+
+function synthesizeCompleteDirectQuotaGroups(
+  groups: AgyDirectQuotaGroup[],
+  quota: AgyQuotaSnapshot
+): AgyDirectQuotaGroup[] {
+  const out = [...groups];
+  const hasGeminiGroup = out.some((g) => /gemini|hydrogen|neon|argon|carbon|flash/i.test(`${g.name} ${g.description || ""}`));
+  if (!hasGeminiGroup && (quota.gemini5h !== null || quota.gemini7d !== null)) {
+    const geminiBuckets: AgyDirectQuotaBucket[] = [];
+    if (quota.gemini7d !== null) {
+      geminiBuckets.push({
+        id: "gemini-weekly",
+        name: "Weekly Limit Remaining",
+        window: "weekly",
+        remainingFraction: Math.max(0, Math.min(1, quota.gemini7d / 100)),
+        ...(quota.gemini7dResetTime ? { resetTime: quota.gemini7dResetTime } : {}),
+      });
+    }
+    if (quota.gemini5h !== null) {
+      geminiBuckets.push({
+        id: "gemini-5h",
+        name: "Five Hour Limit Remaining",
+        window: "5h",
+        remainingFraction: Math.max(0, Math.min(1, quota.gemini5h / 100)),
+        ...(quota.gemini5hResetTime ? { resetTime: quota.gemini5hResetTime } : {}),
+      });
+    }
+    if (geminiBuckets.length > 0) {
+      out.unshift({ name: "Gemini Models", buckets: geminiBuckets });
+    }
+  }
+
+  const hasClaudeGroup = out.some((g) => /claude|3p|gpt/i.test(`${g.name} ${g.description || ""}`));
+  if (!hasClaudeGroup && (quota.claude5h !== null || quota.claude7d !== null)) {
+    const claudeBuckets: AgyDirectQuotaBucket[] = [];
+    if (quota.claude7d !== null) {
+      claudeBuckets.push({
+        id: "3p-weekly",
+        name: "Weekly Limit Remaining",
+        window: "weekly",
+        remainingFraction: Math.max(0, Math.min(1, quota.claude7d / 100)),
+        ...(quota.claude7dResetTime ? { resetTime: quota.claude7dResetTime } : {}),
+      });
+    }
+    if (quota.claude5h !== null) {
+      claudeBuckets.push({
+        id: "3p-5h",
+        name: "Five Hour Limit Remaining",
+        window: "5h",
+        remainingFraction: Math.max(0, Math.min(1, quota.claude5h / 100)),
+        ...(quota.claude5hResetTime ? { resetTime: quota.claude5hResetTime } : {}),
+      });
+    }
+    if (claudeBuckets.length > 0) {
+      out.push({ name: "Claude and GPT models", buckets: claudeBuckets });
+    }
+  }
+
+  return out;
 }
 
 function extractDirectQuotaGroups(summaryPayload: Record<string, unknown> | null): AgyDirectQuotaGroup[] {
@@ -742,9 +1125,7 @@ function extractDirectQuotaGroups(summaryPayload: Record<string, unknown> | null
             ? "Five Hour Limit Remaining"
             : String(b.bucketId || b.id || "Quota Remaining")
       );
-      const resetStr = typeof b.resetTime === "string"
-        ? b.resetTime
-        : (typeof b.reset_time === "string" ? b.reset_time : undefined);
+      const resetStr = normalizeValidResetTime(b.resetTime ?? b.reset_time);
       buckets.push({
         id: String(b.bucketId || b.id || bName),
         name: bName,
@@ -872,10 +1253,11 @@ export async function importCurrentAgyAccount(options: AgyAccountsOptions = {}):
   }
 
   let email = normalizeEmail(
-    (typeof primary?.id_token_email === "string" ? primary.id_token_email : "") ||
-    (decodeJwtPayload(idToken)?.email as string | undefined) ||
-    googleAccounts?.active ||
-    statusCache?.email
+    extractEmailFromCredPayload(sysCred) ||
+    extractEmailFromCredPayload(cliTok) ||
+    extractEmailFromCredPayload(oauthCreds) ||
+    statusCache?.email ||
+    googleAccounts?.active
   );
   let name = typeof decodeJwtPayload(idToken)?.name === "string" ? String(decodeJwtPayload(idToken)?.name) : undefined;
 
@@ -922,12 +1304,13 @@ export async function importCurrentAgyAccount(options: AgyAccountsOptions = {}):
     idToken: idToken || prev?.idToken,
     projectId: projectId || prev?.projectId,
     tierId: tierId || prev?.tierId,
-    quota: quota || prev?.quota,
+    quota: quota ? mergeAgyQuotaSnapshot(quota, prev?.quota) : prev?.quota,
     addedAtMs: prev?.addedAtMs || Date.now(),
     updatedAtMs: Date.now(),
   };
   store.activeEmail = email;
   saveAgyAccountsStore(store, options);
+  invalidateLiveActiveEmailCache();
 
   return {
     ok: true,
@@ -1122,12 +1505,13 @@ export async function startAgyOAuthLogin(options: AgyAccountsOptions = {}): Prom
       idToken: idToken || prev?.idToken,
       projectId: projectId || prev?.projectId,
       tierId: tierId || prev?.tierId,
-      quota: quota || prev?.quota,
+      quota: quota ? mergeAgyQuotaSnapshot(quota, prev?.quota) : prev?.quota,
       addedAtMs: prev?.addedAtMs || Date.now(),
       updatedAtMs: Date.now(),
     };
     if (!store.activeEmail) store.activeEmail = email;
     saveAgyAccountsStore(store, options);
+    invalidateLiveActiveEmailCache();
 
     return {
       ok: true,
@@ -1160,7 +1544,7 @@ export async function refreshAgyAccountQuota(
       accessToken: fresh.accessToken,
       expiresAt: fresh.expiresAt,
       ...(fresh.idToken ? { idToken: fresh.idToken } : {}),
-      quota: q.quota,
+      quota: mergeAgyQuotaSnapshot(q.quota, latestStore.accounts[email].quota),
       projectId: q.projectId || latestStore.accounts[email].projectId,
       tierId: q.tierId || latestStore.accounts[email].tierId,
       updatedAtMs: Date.now(),
@@ -1334,6 +1718,7 @@ export async function switchAgyAccount(targetEmail: string, options: AgyAccounts
   store.accounts[email] = fresh;
   store.activeEmail = email;
   saveAgyAccountsStore(store, options);
+  invalidateLiveActiveEmailCache();
 
   return {
     ok: true,
@@ -1348,10 +1733,11 @@ export async function removeAgyAccount(
   options: AgyAccountsOptions = {}
 ): Promise<AgyActionResult> {
   const email = normalizeEmail(targetEmail);
-  let store = loadAgyAccountsStore(options);
+  const synced = syncAgyAccountsStoreWithSystem(options);
+  let store = synced.store;
   if (!store.accounts[email]) return { ok: false, error: `未找到账号 ${email}`, store };
 
-  const wasActive = store.activeEmail === email;
+  const wasActive = !synced.isExternalActive && (synced.liveEmail || store.activeEmail) === email;
   const fallbackEmail = wasActive
     ? Object.keys(store.accounts).find((candidate) => candidate !== email)
     : undefined;
@@ -1364,15 +1750,21 @@ export async function removeAgyAccount(
   delete store.accounts[email];
   if (wasActive && !fallbackEmail) store.activeEmail = "";
   saveAgyAccountsStore(store, options);
+  invalidateLiveActiveEmailCache();
   const switchMessage = fallbackEmail ? `，并切换至 ${fallbackEmail}` : "";
   return { ok: true, email, message: `已移除账号 ${email}${switchMessage}`, store };
 }
 
 export function readCachedAgyQuotaStatus(options: AgyAccountsOptions = {}): AgyDirectQuotaStatus | null {
   const { quotaCachePath } = getAgyPaths(options);
-  const raw = readJsonSafe<{ data?: AgyDirectQuotaStatus } | null>(quotaCachePath, null);
+  const raw = readJsonSafe<{ email?: string; data?: AgyDirectQuotaStatus } | null>(quotaCachePath, null);
   const data = raw?.data;
   if (data && Array.isArray(data.groups) && data.groups.length > 0 && typeof data.fetchedAt === "number") {
+    const liveEmail = resolveActiveAgyAccountEmail(options);
+    const cacheOwner = normalizeEmail(raw?.email) || normalizeEmail(loadAgyAccountsStore(options).activeEmail);
+    if (cacheOwner && cacheOwner !== liveEmail) {
+      return null;
+    }
     return data;
   }
   return null;
@@ -1402,7 +1794,14 @@ export function clearCachedAgyQuotaStatus(options: AgyAccountsOptions = {}): voi
 
 export async function fetchDirectAgyQuotaStatus(
   options: AgyAccountsOptions = {}
-): Promise<{ ok: boolean; data?: AgyDirectQuotaStatus; email?: string; error?: string }> {
+): Promise<{
+  ok: boolean;
+  data?: AgyDirectQuotaStatus;
+  email?: string;
+  error?: string;
+  missingAuthoritativeGemini7d?: boolean;
+  fullCalibratedAtMs?: number;
+}> {
   try {
     const paths = getAgyPaths(options);
     const sysCred = options.readSystemCred
@@ -1427,10 +1826,11 @@ export async function fetchDirectAgyQuotaStatus(
       : (typeof oauthCreds?.id_token === "string" ? oauthCreds.id_token : undefined);
 
     let email = normalizeEmail(
-      (typeof primary?.id_token_email === "string" ? primary.id_token_email : "") ||
-      (decodeJwtPayload(idToken)?.email as string | undefined) ||
-      googleAccounts?.active ||
-      statusCache?.email
+      extractEmailFromCredPayload(sysCred) ||
+      extractEmailFromCredPayload(cliTok) ||
+      extractEmailFromCredPayload(oauthCreds) ||
+      statusCache?.email ||
+      googleAccounts?.active
     );
 
     const store = loadAgyAccountsStore(options);
@@ -1455,32 +1855,82 @@ export async function fetchDirectAgyQuotaStatus(
     }
 
     const q = await fetchQuotaSnapshot(accessToken, options);
-    if (!q.groups.length) {
+    const latestStore = loadAgyAccountsStore(options);
+    const prevQuota = email ? latestStore.accounts[email]?.quota : undefined;
+    const mergedQuota = mergeAgyQuotaSnapshot(q.quota, prevQuota);
+    const completeGroups = synthesizeCompleteDirectQuotaGroups(q.groups, mergedQuota);
+    if (!completeGroups.length) {
       return { ok: false, error: "Direct quota summary returned no groups" };
     }
 
-    const data: AgyDirectQuotaStatus = { groups: q.groups, fetchedAt: Date.now() };
+    const data: AgyDirectQuotaStatus = { groups: completeGroups, fetchedAt: Date.now() };
     writeCachedAgyQuotaStatus(data, email, options);
 
-    const latestStore = loadAgyAccountsStore(options);
     if (email && latestStore.accounts[email]) {
       latestStore.accounts[email] = {
         ...latestStore.accounts[email],
         accessToken,
         expiresAt,
         ...(idToken ? { idToken } : {}),
-        quota: q.quota,
+        quota: mergedQuota,
         projectId: q.projectId || latestStore.accounts[email].projectId,
         tierId: q.tierId || latestStore.accounts[email].tierId,
         updatedAtMs: Date.now(),
       };
+      if (latestStore.activeEmail !== email) {
+        latestStore.activeEmail = email;
+      }
       saveAgyAccountsStore(latestStore, options);
+      invalidateLiveActiveEmailCache();
+    }
+    if (email && fs.existsSync(paths.statusCachePath) && normalizeEmail(statusCache?.email) !== email) {
+      try {
+        atomicWriteJson(paths.statusCachePath, { email, capturedAt: Date.now() }, 0o600);
+      } catch {
+        /* ignore */
+      }
     }
 
-    return { ok: true, data, ...(email ? { email } : {}) };
+    return {
+      ok: true,
+      data,
+      ...(email ? { email } : {}),
+      missingAuthoritativeGemini7d: q.quota.gemini7d === null,
+      ...(typeof mergedQuota.fullCalibratedAtMs === "number"
+        ? { fullCalibratedAtMs: mergedQuota.fullCalibratedAtMs }
+        : {}),
+    };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+export function applyCliUsageGroupsToAccountStore(
+  groups: AgyDirectQuotaGroup[],
+  options: AgyAccountsOptions = {},
+  expectedEmail?: string
+): AgyDirectQuotaStatus {
+  const data: AgyDirectQuotaStatus = { groups, fetchedAt: Date.now() };
+  const liveEmail = resolveActiveAgyAccountEmail(options);
+  if (expectedEmail !== undefined && liveEmail !== expectedEmail) return data;
+  const email = expectedEmail ?? liveEmail;
+  writeCachedAgyQuotaStatus(data, email, options);
+  if (email) {
+    const store = loadAgyAccountsStore(options);
+    const existing = store.accounts[email];
+    if (existing) {
+      const cliSnapshot = extractQuotaFromPayloads(null, { groups }, existing.quota?.tierName);
+      cliSnapshot.fullCalibratedAtMs = data.fetchedAt;
+      store.accounts[email] = {
+        ...existing,
+        quota: mergeAgyQuotaSnapshot(cliSnapshot, existing.quota, data.fetchedAt),
+        updatedAtMs: data.fetchedAt,
+      };
+      saveAgyAccountsStore(store, options);
+      invalidateLiveActiveEmailCache();
+    }
+  }
+  return data;
 }
 
 export function updateAgyAutoSwitchConfig(
@@ -1506,12 +1956,16 @@ export async function evaluateAgyAutoSwitch(
   store: AgyAccountsStore;
 }> {
   const nowMs = options.nowMs ?? Date.now();
-  let store = loadAgyAccountsStore(options);
+  const synced = syncAgyAccountsStoreWithSystem(options);
+  let store = synced.store;
   const cfg = normalizeAutoSwitchConfig(store.autoSwitch);
   if (!cfg.enabled) {
     return { switched: false, skippedReason: "disabled", store };
   }
-  const activeEmail = store.activeEmail;
+  if (synced.isExternalActive) {
+    return { switched: false, skippedReason: "external_account_not_saved", store };
+  }
+  const activeEmail = synced.liveEmail || store.activeEmail;
   const activeAcc = activeEmail ? store.accounts[activeEmail] : undefined;
   if (!activeEmail || !activeAcc) {
     return { switched: false, skippedReason: "no_active_account", store };

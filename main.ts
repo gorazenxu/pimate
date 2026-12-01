@@ -23,7 +23,7 @@ import {
   DEFAULT_SETTINGS,
 } from "./PiAgentSettings";
 import { AgyAgentClient } from "./AgyAgentClient";
-import { loadAgyAccountsStore, switchAgyAccount } from "./AgyAccounts";
+import { syncAgyAccountsStoreWithSystem, switchAgyAccount } from "./AgyAccounts";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -380,24 +380,30 @@ export default class PiAgentPlugin extends Plugin {
       id: "switch-agy-account",
       name: "Switch AGY account",
       callback: () => {
-        const store = loadAgyAccountsStore();
+        const synced = syncAgyAccountsStoreWithSystem();
+        if (synced.changed || synced.isExternalActive) AgyAgentClient.clearModelsCache();
+        const { store, liveEmail } = synced;
         const emails = Object.keys(store.accounts);
         if (!emails.length) {
           new Notice("No saved AGY accounts. Add or import one in Pimate settings.");
           return;
         }
+        const activeEmail = liveEmail || store.activeEmail;
         class AgyAccountModal extends FuzzySuggestModal<string> {
           getItems(): string[] {
             return emails;
           }
           getItemText(email: string): string {
-            return store.activeEmail === email ? `${email} (Current)` : email;
+            return activeEmail === email ? `${email} (Current)` : email;
           }
           onChooseItem(email: string): void {
             void (async () => {
               const res = await switchAgyAccount(email);
               if (res.ok) {
                 AgyAgentClient.clearModelsCache();
+                for (const leaf of this.app.workspace.getLeavesOfType(PI_AGENT_VIEW_TYPE)) {
+                  void (leaf.view as any)?.refreshTopbarQuota?.();
+                }
                 new Notice(`Switched AGY account to ${email}`);
               } else {
                 new Notice(res.error || "Failed to switch AGY account");

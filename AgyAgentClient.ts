@@ -19,11 +19,13 @@ import { AgyUsageStore } from "./AgyUsageStore";
 import { AgyRequestStore } from "./AgyRequestStore";
 import { AgyDiagnosticStore, classifyAgyFailure, sanitizeAgyDiagnostic, type AgyFailureCategory } from "./AgyDiagnostics";
 import {
+  AGY_CLI_USAGE_CALIBRATION_TTL_MS,
+  applyCliUsageGroupsToAccountStore,
   clearCachedAgyQuotaStatus,
   evaluateAgyAutoSwitch,
   fetchDirectAgyQuotaStatus,
   readCachedAgyQuotaStatus,
-  writeCachedAgyQuotaStatus,
+  resolveActiveAgyAccountEmail,
 } from "./AgyAccounts";
 import {
   mergeAgyHistory,
@@ -126,12 +128,10 @@ const AGY_HISTORY_TAIL_BYTES = 2 * 1024 * 1024;
 // indefinitely in the background.
 const AGY_ABORT_GRACE_MS = 2_000;
 const AGY_ABORT_CLOSE_GRACE_MS = 250;
-// AGY's stream-json transport runs through print mode, whose default wait is
-// only five minutes. Long tool chains can legitimately exceed that window;
-// keep the process alive until the user stops it or this generous guardrail is
-// reached.
-const AGY_PRINT_TIMEOUT = "15m";
-const AGY_PROMPT_WAIT_TIMEOUT_MS = 15 * 60 * 1_000;
+// AGY's stream-json transport runs through print mode. Passing `0` disables
+// agy's print-mode wall-clock timeout so long multi-step / subagent turns can
+// run until completion or manual user stop.
+export const AGY_PRINT_TIMEOUT = "0";
 const AGY_MODELS_CACHE_TTL_MS = 30_000;
 
 export const AGY_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -787,6 +787,7 @@ export class AgyAgentClient extends EventEmitter {
 
   private static quotaCache: {
     path: string;
+    email: string;
     expiresAt: number;
     data: AgyQuotaStatus;
   } | null = null;
@@ -805,11 +806,21 @@ export class AgyAgentClient extends EventEmitter {
   private static lastPostTurnQuotaRefreshAt = 0;
   private static postTurnQuotaTimer: ReturnType<typeof setTimeout> | null = null;
   private static autoSwitchHandler: ((info: { fromEmail?: string; toEmail: string; message?: string }) => void) | null = null;
+  private static quotaCalibratedListeners = new Set<(data: AgyQuotaStatus) => void>();
+  private static cliCalibrationPromise: Promise<void> | null = null;
+  private static lastCliCalibrationAttemptAt = 0;
 
   static setAutoSwitchHandler(
     handler: ((info: { fromEmail?: string; toEmail: string; message?: string }) => void) | null
   ): void {
     AgyAgentClient.autoSwitchHandler = handler;
+  }
+
+  static onQuotaCalibrated(listener: (data: AgyQuotaStatus) => void): () => void {
+    this.quotaCalibratedListeners.add(listener);
+    return () => {
+      this.quotaCalibratedListeners.delete(listener);
+    };
   }
 
   private process: ChildProcess | null = null;
@@ -2661,27 +2672,51 @@ export class AgyAgentClient extends EventEmitter {
     };
   }
 
-  async promptAndWait(message: string): Promise<RpcResponse> {
+  async promptAndWait(message: string, timeoutMs = 0): Promise<RpcResponse> {
     await this.prompt(message);
-    await this.waitForAgentSettled();
+    await this.waitForAgentSettled(timeoutMs);
     return this.getLastAssistantText();
   }
 
-  private waitForAgentSettled(timeoutMs = AGY_PROMPT_WAIT_TIMEOUT_MS): Promise<void> {
+  private waitForAgentSettled(timeoutMs = 0): Promise<void> {
+    if (this.destroyed) {
+      return Promise.reject(new Error("Client destroyed"));
+    }
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        this.off("event", onEvent);
-        reject(new Error("Timed out waiting for agy response"));
-      }, timeoutMs);
-
-      const onEvent = (event: RpcEvent) => {
-        if (event.type === "agent_settled") {
+      let finished = false;
+      let timeout: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = () => {
+        if (timeout !== null) {
           clearTimeout(timeout);
-          this.off("event", onEvent);
+          timeout = null;
+        }
+        this.off("event", onEvent);
+        this.off("destroyed", onDestroyed);
+      };
+      const onEvent = (event: RpcEvent) => {
+        if (finished) return;
+        if (event.type === "agent_settled") {
+          finished = true;
+          cleanup();
           resolve();
         }
       };
+      const onDestroyed = () => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        reject(new Error("Client destroyed"));
+      };
+      if (timeoutMs > 0) {
+        timeout = setTimeout(() => {
+          if (finished) return;
+          finished = true;
+          cleanup();
+          reject(new Error("Timed out waiting for agy response"));
+        }, timeoutMs);
+      }
       this.on("event", onEvent);
+      this.on("destroyed", onDestroyed);
     });
   }
 
@@ -2768,6 +2803,7 @@ export class AgyAgentClient extends EventEmitter {
     this.isTurnStreaming = false;
     this.toolCallStates.clear();
     this.processGeneration++;
+    this.emit("destroyed");
 
     if (this.initReject) {
       this.initReject(new Error("Client destroyed"));
@@ -2960,8 +2996,12 @@ export class AgyAgentClient extends EventEmitter {
     return filtered.sort((a, b) => b.mtime - a.mtime);
   }
 
-  static getCachedQuotaStatus(): AgyQuotaStatus | null {
-    if (AgyAgentClient.quotaCache?.data) return AgyAgentClient.quotaCache.data;
+  static getCachedQuotaStatus(
+    activeEmail = resolveActiveAgyAccountEmail()
+  ): AgyQuotaStatus | null {
+    if (AgyAgentClient.quotaCache?.data && AgyAgentClient.quotaCache.email === activeEmail) {
+      return AgyAgentClient.quotaCache.data;
+    }
     return readCachedAgyQuotaStatus();
   }
 
@@ -3143,6 +3183,154 @@ export class AgyAgentClient extends EventEmitter {
     return result;
   }
 
+  private static queryCliUsageGroups(
+    resolved: { cmd: string; scriptArgs: string[] },
+    expectedEmail: string
+  ): Promise<RpcResponse<AgyQuotaStatus>> {
+    if (resolveActiveAgyAccountEmail() !== expectedEmail) {
+      return Promise.resolve({
+        type: "response",
+        command: "usage",
+        success: false,
+        error: "AGY account changed while reading quota",
+      });
+    }
+    return new Promise<RpcResponse<AgyQuotaStatus>>((resolve) => {
+      execFile(
+        resolved.cmd,
+        [...resolved.scriptArgs, "-p", "/usage", "--output-format", "json"],
+        { timeout: 30_000, env: process.env, maxBuffer: 2 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          const diagnostic = [stderr?.trim(), err?.message].filter(Boolean).join(" ");
+          if (err && !stdout?.trim()) {
+            resolve({
+              type: "response",
+              command: "usage",
+              success: false,
+              error: diagnostic || "Could not query AGY quota",
+            });
+            return;
+          }
+
+          try {
+            const payload = JSON.parse(stdout.trim());
+            if (payload?.status !== "SUCCESS") {
+              throw new Error(payload?.error || diagnostic || "AGY quota query failed");
+            }
+            const rawGroups = payload?.command?.data?.groups;
+            if (!Array.isArray(rawGroups)) {
+              throw new Error("AGY returned no quota groups");
+            }
+            const groups: AgyQuotaGroup[] = rawGroups
+              .filter((group: any) => group && typeof group.name === "string")
+              .map((group: any) => ({
+                name: group.name.trim(),
+                description:
+                  typeof group.description === "string" ? group.description.trim() : undefined,
+                buckets: Array.isArray(group.buckets)
+                  ? group.buckets
+                      .filter((bucket: any) =>
+                        bucket &&
+                        typeof bucket.name === "string" &&
+                        typeof bucket.remaining_fraction === "number" &&
+                        Number.isFinite(bucket.remaining_fraction)
+                      )
+                      .map((bucket: any) => {
+                        const rawReset =
+                          typeof bucket.reset_time === "string" ? bucket.reset_time.trim() : "";
+                        const resetMs = rawReset ? Date.parse(rawReset) : NaN;
+                        return {
+                          id: typeof bucket.id === "string" ? bucket.id : bucket.name,
+                          name: bucket.name.trim(),
+                          window: typeof bucket.window === "string" ? bucket.window : "",
+                          remainingFraction: Math.max(
+                            0,
+                            Math.min(1, bucket.remaining_fraction)
+                          ),
+                          resetTime:
+                            Number.isFinite(resetMs) && resetMs > 86_400_000 ? rawReset : undefined,
+                        };
+                      })
+                  : [],
+              }))
+              .filter((group: AgyQuotaGroup) => group.buckets.length > 0);
+            if (groups.length === 0) throw new Error("AGY returned no quota buckets");
+
+            if (resolveActiveAgyAccountEmail() !== expectedEmail) {
+              resolve({
+                type: "response",
+                command: "usage",
+                success: false,
+                error: "AGY account changed while reading quota",
+              });
+              return;
+            }
+            const data = applyCliUsageGroupsToAccountStore(groups, {}, expectedEmail);
+            resolve({ type: "response", command: "usage", success: true, data });
+          } catch (parseError) {
+            resolve({
+              type: "response",
+              command: "usage",
+              success: false,
+              error:
+                parseError instanceof Error
+                  ? parseError.message
+                  : diagnostic || "Invalid AGY quota response",
+            });
+          }
+        }
+      );
+    });
+  }
+
+  private static scheduleCliQuotaCalibration(
+    resolved: { cmd: string; scriptArgs: string[] },
+    cacheKey: string,
+    expectedEmail: string
+  ): void {
+    if (
+      process.env.NODE_TEST_CONTEXT ||
+      process.execArgv.includes("--test") ||
+      process.argv.includes("--test") ||
+      this.cliCalibrationPromise
+    ) {
+      return;
+    }
+    this.lastCliCalibrationAttemptAt = Date.now();
+    const run = this.queryCliUsageGroups(resolved, expectedEmail)
+      .then((res) => {
+        if (
+          res.success &&
+          res.data &&
+          res.data.groups.length > 0 &&
+          resolveActiveAgyAccountEmail() === expectedEmail
+        ) {
+          this.quotaCache = {
+            path: cacheKey,
+            email: expectedEmail,
+            expiresAt: Date.now() + 120_000,
+            data: res.data,
+          };
+          for (const listener of this.quotaCalibratedListeners) {
+            try {
+              listener(res.data);
+            } catch {
+              /* ignore listener error */
+            }
+          }
+        }
+      })
+      .catch(() => {
+        /* background calibration is best-effort */
+      })
+      .finally(() => {
+        if (this.cliCalibrationPromise === run) {
+          this.cliCalibrationPromise = null;
+        }
+      });
+    this.cliCalibrationPromise = run;
+  }
+
   /**
    * Query AGY's read-only `/usage` command in print mode. AGY 1.1.x returns a
    * structured quota payload here without starting an agent turn, consuming
@@ -3150,10 +3338,13 @@ export class AgyAgentClient extends EventEmitter {
    */
   static getQuotaStatus(
     userAgyPath?: string,
-    options: { force?: boolean } = {}
+    options: { force?: boolean; manual?: boolean } = {}
   ): Promise<RpcResponse<AgyQuotaStatus>> {
     const resolved = resolveAgySpawn(userAgyPath);
-    const cacheKey = [resolved.cmd, ...resolved.scriptArgs].join("\u0000");
+    const activeEmail = resolveActiveAgyAccountEmail();
+    const quotaCacheKey = (email: string) =>
+      [resolved.cmd, ...resolved.scriptArgs, email].join("\u0000");
+    const cacheKey = quotaCacheKey(activeEmail);
     const now = Date.now();
     if (
       !options.force &&
@@ -3176,90 +3367,41 @@ export class AgyAgentClient extends EventEmitter {
       try {
         const direct = await fetchDirectAgyQuotaStatus();
         if (direct.ok && direct.data && direct.data.groups.length > 0) {
+          const directEmail = direct.email || activeEmail;
+          const directCacheKey = quotaCacheKey(directEmail);
           this.quotaCache = {
-            path: cacheKey,
+            path: directCacheKey,
+            email: directEmail,
             expiresAt: Date.now() + 120_000,
             data: direct.data,
           };
+          if (direct.missingAuthoritativeGemini7d) {
+            const nowMs = Date.now();
+            const neverCalibrated = !direct.fullCalibratedAtMs;
+            const ttlExpired =
+              !direct.fullCalibratedAtMs ||
+              nowMs - direct.fullCalibratedAtMs >= AGY_CLI_USAGE_CALIBRATION_TTL_MS;
+            const retryCool = nowMs - this.lastCliCalibrationAttemptAt >= 30_000;
+            if ((options.manual || neverCalibrated || ttlExpired) && (options.manual || retryCool)) {
+              this.scheduleCliQuotaCalibration(resolved, directCacheKey, directEmail);
+            }
+          }
           return { type: "response", command: "usage", success: true, data: direct.data };
         }
       } catch {
         /* fallback to agy -p /usage */
       }
 
-      return new Promise<RpcResponse<AgyQuotaStatus>>((resolve) => {
-        execFile(
-          resolved.cmd,
-          [...resolved.scriptArgs, "-p", "/usage", "--output-format", "json"],
-          { timeout: 30_000, env: process.env, maxBuffer: 2 * 1024 * 1024 },
-          (err, stdout, stderr) => {
-            const diagnostic = [stderr?.trim(), err?.message].filter(Boolean).join(" ");
-            if (err && !stdout?.trim()) {
-              resolve({
-                type: "response",
-                command: "usage",
-                success: false,
-                error: diagnostic || "Could not query AGY quota",
-              });
-              return;
-            }
-
-            try {
-              const payload = JSON.parse(stdout.trim());
-              if (payload?.status !== "SUCCESS") {
-                throw new Error(payload?.error || diagnostic || "AGY quota query failed");
-              }
-              const rawGroups = payload?.command?.data?.groups;
-              if (!Array.isArray(rawGroups)) {
-                throw new Error("AGY returned no quota groups");
-              }
-              const groups: AgyQuotaGroup[] = rawGroups
-                .filter((group: any) => group && typeof group.name === "string")
-                .map((group: any) => ({
-                  name: group.name.trim(),
-                  description:
-                    typeof group.description === "string" ? group.description.trim() : undefined,
-                  buckets: Array.isArray(group.buckets)
-                    ? group.buckets
-                        .filter((bucket: any) => bucket && typeof bucket.name === "string")
-                        .map((bucket: any) => ({
-                          id: typeof bucket.id === "string" ? bucket.id : bucket.name,
-                          name: bucket.name.trim(),
-                          window: typeof bucket.window === "string" ? bucket.window : "",
-                          remainingFraction: Math.max(
-                            0,
-                            Math.min(1, Number(bucket.remaining_fraction) || 0)
-                          ),
-                          resetTime:
-                            typeof bucket.reset_time === "string" ? bucket.reset_time : undefined,
-                        }))
-                    : [],
-                }))
-                .filter((group: AgyQuotaGroup) => group.buckets.length > 0);
-              if (groups.length === 0) throw new Error("AGY returned no quota buckets");
-
-              const data: AgyQuotaStatus = { groups, fetchedAt: Date.now() };
-              writeCachedAgyQuotaStatus(data);
-              this.quotaCache = {
-                path: cacheKey,
-                expiresAt: Date.now() + 120_000,
-                data,
-              };
-              resolve({ type: "response", command: "usage", success: true, data });
-            } catch (parseError) {
-              resolve({
-                type: "response",
-                command: "usage",
-                success: false,
-                error:
-                  parseError instanceof Error
-                    ? parseError.message
-                    : diagnostic || "Invalid AGY quota response",
-              });
-            }
-          }
-        );
-      });
+      const cliRes = await this.queryCliUsageGroups(resolved, activeEmail);
+      if (cliRes.success && cliRes.data) {
+        this.quotaCache = {
+          path: cacheKey,
+          email: activeEmail,
+          expiresAt: Date.now() + 120_000,
+          data: cliRes.data,
+        };
+      }
+      return cliRes;
     })();
 
     this.quotaRequest = { path: cacheKey, promise };

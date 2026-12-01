@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { test } from "node:test";
 import { Module } from "node:module";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
@@ -17,6 +20,7 @@ const compiled = new Module(`${root}agy-models-effort-test.cjs`);
 compiled.paths = Module._nodeModulePaths(root);
 compiled._compile(bundle.outputFiles[0].text, `${root}agy-models-effort-test.cjs`);
 const {
+  AGY_PRINT_TIMEOUT,
   AgyAgentClient,
   buildAgyModelMeta,
   buildAgyThinkingLevelMap,
@@ -354,4 +358,114 @@ test("getAvailableModels coalesces concurrent probes, caches for TTL, and suppor
   IsolatedClient.clearModelsCache();
   await IsolatedClient.getAvailableModels("agy");
   assert.equal(execCalls, 3);
+});
+
+test("AGY_PRINT_TIMEOUT is disabled ('0') and promptAndWait handles timeoutMs and destroy()", async (t) => {
+  assert.equal(AGY_PRINT_TIMEOUT, "0");
+
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "pimate-agy-timeout-home-"));
+  const previousHome = process.env.HOME;
+  process.env.HOME = tempHome;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  });
+
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+
+  const spawned = [];
+  const fakeBundle = await build({
+    entryPoints: [`${root}AgyAgentClient.ts`],
+    bundle: true,
+    write: false,
+    platform: "node",
+    format: "cjs",
+    external: ["child_process"],
+    logLevel: "silent",
+  });
+  const mod = new Module(`${root}agy-timeout-test.cjs`);
+  mod.paths = Module._nodeModulePaths(root);
+  const origRequire = mod.require.bind(mod);
+  mod.require = (name) => {
+    if (name !== "child_process") return origRequire(name);
+    const cp = origRequire("child_process");
+    return {
+      ...cp,
+      spawn: (cmd, args) => {
+        spawned.push({ cmd, args });
+        const child = new EventEmitter();
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.killed = false;
+        child.kill = () => {
+          child.killed = true;
+          queueMicrotask(() => child.emit("close", 0));
+          return true;
+        };
+        queueMicrotask(() => {
+          child.stdout.write(`${JSON.stringify({ event: "init", conversation_id: "sess-1", init: { tools: [] } })}\n`);
+        });
+        return child;
+      },
+    };
+  };
+  mod._compile(fakeBundle.outputFiles[0].text, `${root}agy-timeout-test.cjs`);
+  const { AgyAgentClient: IsolatedClient } = mod.exports;
+
+  // 1. Verify `--print-timeout 0` is passed on spawn and optional timeoutMs > 0 rejects on timeout.
+  const clientWithTimeout = new IsolatedClient({ agyPath: "agy", cwd: root });
+  clientWithTimeout.resolveLaunchSelection = async () => ({
+    modelId: "",
+    effectiveEffort: undefined,
+    effortArg: undefined,
+  });
+  await assert.rejects(
+    clientWithTimeout.promptAndWait("hello", 30),
+    /Timed out waiting for agy response/
+  );
+  assert.equal(spawned.length, 1);
+  const timeoutFlagIdx = spawned[0].args.indexOf("--print-timeout");
+  assert.notEqual(timeoutFlagIdx, -1);
+  assert.equal(spawned[0].args[timeoutFlagIdx + 1], "0");
+  await clientWithTimeout.destroy();
+
+  // 2. Verify omitted timeoutMs (0 = unlimited) rejects cleanly when destroyed.
+  const clientUnlimited = new IsolatedClient({ agyPath: "agy", cwd: root });
+  clientUnlimited.resolveLaunchSelection = async () => ({
+    modelId: "",
+    effectiveEffort: undefined,
+    effortArg: undefined,
+  });
+  const pending = clientUnlimited.promptAndWait("long task");
+  const rejection = assert.rejects(pending, /Client destroyed/);
+  await new Promise((r) => setTimeout(r, 20));
+  await clientUnlimited.destroy();
+  await rejection;
+});
+
+test("cached AGY quota is hidden after the live account changes", () => {
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "pimate-quota-account-cache-"));
+  const previousHome = process.env.HOME;
+  process.env.HOME = tempHome;
+  try {
+    AgyAgentClient.quotaCache = {
+      path: "agy\u0000alice@example.com",
+      email: "alice@example.com",
+      expiresAt: Date.now() + 60_000,
+      data: {
+        groups: [{ name: "Gemini", buckets: [{ name: "5h", remainingFraction: 0.9 }] }],
+        fetchedAt: Date.now(),
+      },
+    };
+    assert.equal(AgyAgentClient.getCachedQuotaStatus("carol@example.com"), null);
+  } finally {
+    AgyAgentClient.quotaCache = null;
+    AgyAgentClient.quotaRequest = null;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
 });
