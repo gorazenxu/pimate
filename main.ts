@@ -23,6 +23,7 @@ import {
   DEFAULT_SETTINGS,
 } from "./PiAgentSettings";
 import { AgyAgentClient } from "./AgyAgentClient";
+import { registerAgentBrandIcons } from "./AgentBrandIcons";
 import { syncAgyAccountsStoreWithSystem, switchAgyAccount } from "./AgyAccounts";
 import * as fs from "fs";
 import * as path from "path";
@@ -135,6 +136,7 @@ export default class PiAgentPlugin extends Plugin {
    */
 
   async onload(): Promise<void> {
+    registerAgentBrandIcons();
     // 注册自定义的 Pimate 芯片 logo 图标 (包含 CPU 芯片引脚与核心字母 π)
     addIcon("pimate-logo", `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v14H5zM9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3M8.5 9.5h7M11 9.5Q10.5 13 8.5 15M13.5 9.5L13.5 13.5Q13.5 15 15 15"/></svg>`);
 

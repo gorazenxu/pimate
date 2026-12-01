@@ -1,6 +1,6 @@
-import { App, PluginSettingTab, Setting, Notice, Modal, requestUrl } from "obsidian";
+import { App, FileSystemAdapter, PluginSettingTab, Setting, Notice, Modal, requestUrl } from "obsidian";
 import type PiAgentPlugin from "./main";
-import { PI_AGENT_VIEW_TYPE } from "./PiAgentView";
+import { PI_AGENT_VIEW_TYPE, PiAgentView } from "./PiAgentView";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -19,7 +19,9 @@ import {
   type AgyModelFamily,
   type AgyQuotaStatus,
 } from "./AgyAgentClient";
-import type { PiModel } from "./PiAgentClient";
+import { PiAgentClient, type PiModel } from "./PiAgentClient";
+import { DshAgentClient } from "./DshAgentClient";
+import type { AgentCliInstallation } from "./AgentCliInstallation";
 import {
   installAgyAccountBridge,
   readAgyAccountBridge,
@@ -93,11 +95,15 @@ const BUILTIN_PROVIDERS: BuiltinProvider[] = [
   { id: "kimi-coding",   name: "Kimi For Coding",            envVar: "KIMI_API_KEY",        authJsonKey: "kimi-coding" },
 ];
 
+export type AgentEngine = "pi" | "antigravity" | "dsh";
+
 export interface PersistedSessionTab {
   label: string;
+  showNumberOnly?: boolean;
+  pendingManualTitle?: string;
   sessionFile?: string;
   sessionId?: string;
-  engine?: "pi" | "antigravity";
+  engine?: AgentEngine;
   modelProvider?: string;
   modelId?: string;
   thinkingLevel?: string;
@@ -130,7 +136,8 @@ export type AgyConversationScopeOverride = "current" | "unassigned";
 
 export interface PiAgentSettings {
   enableAntigravity: boolean;
-  defaultEngine: "pi" | "antigravity";
+  defaultEngine: AgentEngine;
+  dshPath: string;
   activeTabIndex: number;
   agyPath: string;
   agyModel: string;
@@ -166,6 +173,7 @@ export interface PiAgentSettings {
 export const DEFAULT_SETTINGS: PiAgentSettings = {
   enableAntigravity: true,
   defaultEngine: "pi",
+  dshPath: "dsh",
   activeTabIndex: 0,
   agyPath: "agy",
   agyModel: "gemini-3.8-flash-high",
@@ -212,13 +220,19 @@ export class PiAgentSettingTab extends PluginSettingTab {
   // `data-just-added` 定位那一行的 key input，避免「猜最后一个 input」的
   // 误跳焦点问题（自定义 provider 区里的 input 也匹配 input[type=password]）。
   justAddedBuiltinId: string | null = null;
-  private activeSettingsTab: "pi" | "agy" | "general" | "display" = "pi";
+  private activeSettingsTab: "pi" | "agy" | "dsh" | "general" | "display" = "pi";
+  private lastEngineSettingsTab: "pi" | "agy" | "dsh" = "pi";
+  private renderedSettingsTab?: PiAgentSettingTab["activeSettingsTab"];
+  private readonly settingsScrollPositions = new Map<PiAgentSettingTab["activeSettingsTab"], number>();
+  private skillsExpanded = false;
   private renderSeq = 0;
   private quotaCalibratedUnsubscribers = new Set<() => void>();
+  private dshManagement?: { path: string; lease: ReturnType<typeof DshAgentClient.acquireSettingsLease> };
 
   constructor(app: App, plugin: PiAgentPlugin) {
     super(app, plugin);
     this.plugin = plugin;
+    plugin.register(() => this.closeDshManagement());
   }
 
   private clearQuotaCalibratedSubscriptions(): void {
@@ -558,35 +572,57 @@ export class PiAgentSettingTab extends PluginSettingTab {
     this.clearQuotaCalibratedSubscriptions();
     this.renderSeq++;
     const { containerEl } = this;
+    const scrollEl = containerEl.closest<HTMLElement>(".vertical-tab-content-container") || containerEl;
+    const scroller = /auto|scroll/.test(getComputedStyle(containerEl).overflowY) ? containerEl : scrollEl;
+    if (this.renderedSettingsTab && containerEl.childElementCount > 0) {
+      this.settingsScrollPositions.set(this.renderedSettingsTab, scroller.scrollTop);
+    }
+    this.renderedSettingsTab = this.activeSettingsTab;
     containerEl.empty();
 
     const isZh = this.plugin.settings.language === "zh";
 
-    // ─── 属性页选项卡导航 (Property Pages Navigation) ─────────────────────
-    const tabBar = containerEl.createDiv("pimate-settings-tabs-header");
-    const tabs: Array<{ id: "pi" | "agy" | "general" | "display"; label: string }> = [
-      { id: "pi", label: isZh ? "π Pi Agent (模型与凭证)" : "π Pi Agent (Providers)" },
-      { id: "agy", label: isZh ? "✦ Antigravity (Google免密)" : "✦ Antigravity (OAuth)" },
-      { id: "general", label: isZh ? "⚙️ 通用设置" : "⚙️ General" },
-      { id: "display", label: isZh ? "🎨 界面偏好" : "🎨 Display & Prompts" },
-    ];
-
-    tabs.forEach((tabItem) => {
-      const btn = tabBar.createEl("button", {
-        cls: `pimate-settings-tab-btn ${this.activeSettingsTab === tabItem.id ? "is-active" : ""}`,
-        text: tabItem.label,
+    type Page = PiAgentSettingTab["activeSettingsTab"];
+    const addNavButton = (nav: HTMLElement, key: string, label: string, page: Page, selected: boolean) => {
+      const button = nav.createEl("button", {
+        cls: "pimate-settings-tab-btn",
+        text: label,
+        attr: { type: "button", "aria-pressed": String(selected), "data-settings-nav": key },
       });
-      btn.onclick = () => {
-        if (this.activeSettingsTab !== tabItem.id) {
-          this.activeSettingsTab = tabItem.id;
-          this.display();
-        }
+      button.toggleClass("is-active", selected);
+      button.onclick = () => {
+        if (selected) return;
+        this.activeSettingsTab = page;
+        if (page !== "general" && page !== "display") this.lastEngineSettingsTab = page;
+        this.display();
+        containerEl.querySelector<HTMLButtonElement>(`[data-settings-nav="${key}"]`)?.focus({ preventScroll: true });
       };
+    };
+    const tabBar = containerEl.createDiv({
+      cls: "pimate-settings-tabs-header",
+      attr: { role: "group", "aria-label": isZh ? "设置分类" : "Settings categories" },
     });
+    const active = this.activeSettingsTab;
+    const showEngines = active !== "general" && active !== "display";
+    addNavButton(tabBar, "engines", isZh ? "智能体" : "Agents", this.lastEngineSettingsTab, showEngines);
+    addNavButton(tabBar, "general", isZh ? "通用" : "General", "general", active === "general");
+    addNavButton(tabBar, "display", isZh ? "界面与提示词" : "Display & Prompts", "display", active === "display");
+    if (showEngines) {
+      const engineBar = containerEl.createDiv({
+        cls: "pimate-settings-engine-nav",
+        attr: { role: "group", "aria-label": isZh ? "选择智能体" : "Choose an agent" },
+      });
+      addNavButton(engineBar, "pi", "Pi", "pi", active === "pi");
+      addNavButton(engineBar, "agy", "Antigravity", "agy", active === "agy");
+      addNavButton(engineBar, "dsh", "DSH", "dsh", active === "dsh");
+    }
 
     const pageContent = containerEl.createDiv("pimate-settings-page-content");
 
     switch (this.activeSettingsTab) {
+      case "dsh":
+        this.renderDshSettings(pageContent, isZh);
+        break;
       case "agy":
         this.renderAgySettings(pageContent, isZh);
         break;
@@ -600,25 +636,243 @@ export class PiAgentSettingTab extends PluginSettingTab {
         this.renderDisplaySettings(pageContent, isZh);
         break;
     }
+    scroller.scrollTop = this.settingsScrollPositions.get(this.activeSettingsTab) ?? 0;
+  }
+
+  private createSettingsGroup(parent: HTMLElement, title: string, description?: string): HTMLElement {
+    const group = parent.createDiv("pimate-settings-group");
+    const heading = new Setting(group).setName(title).setHeading();
+    if (description) heading.setDesc(description);
+    return group.createDiv("pimate-settings-group-body");
+  }
+
+  private renderDshSettings(page: HTMLElement, isZh: boolean): void {
+    const configuredPath = this.plugin.settings.dshPath || "dsh";
+    let pathChanged = false;
+    const { installation } = this.renderCliInstallation(page, isZh, {
+      command: "dsh",
+      configuredPath,
+      inspect: path => DshAgentClient.inspectDshInstallation(path),
+      savePath: path => { this.plugin.settings.dshPath = path; },
+      onPathChange: () => {
+        pathChanged = true;
+        this.closeDshManagement();
+        modelSummary.setDesc(isZh ? "重新检测后更新模型。" : "Check the CLI again to refresh models.");
+        available.hidden = true;
+        openButton?.setDisabled(true);
+      },
+    });
+
+    const modelsGroup = this.createSettingsGroup(page, isZh ? "模型" : "Models");
+    const getActiveModel = () => {
+      const activeView = this.app.workspace.getActiveViewOfType(PiAgentView);
+      const visibleView = activeView ?? this.app.workspace.getLeavesOfType(PI_AGENT_VIEW_TYPE)[0]?.view;
+      return visibleView instanceof PiAgentView ? visibleView.getActiveDshModel() : undefined;
+    };
+    const modelSummary = new Setting(modelsGroup);
+    const showModel = (fallback: string, note?: string) => {
+      const activeModel = getActiveModel();
+      modelSummary.setName(activeModel
+        ? (isZh ? "当前会话模型" : "Current session model")
+        : (isZh ? "DSH 默认模型" : "DSH default model"));
+      const label = activeModel?.name ?? activeModel?.id;
+      modelSummary.setDesc(label ? (note ? `${label} · ${note}` : label) : fallback);
+    };
+    showModel(isZh ? "正在读取…" : "Loading…");
+    const available = modelsGroup.createEl("details", { cls: "pimate-dsh-model-list" });
+    available.hidden = true;
+    const count = available.createEl("summary");
+    const modelList = available.createEl("ul");
+
+    const adapter = this.app.vault.adapter;
+    const cwd = adapter instanceof FileSystemAdapter ? adapter.getBasePath() : "";
+    const management = this.createSettingsGroup(page, "DeepSeek Harness");
+    let openButton: import("obsidian").ButtonComponent | undefined;
+    new Setting(management)
+      .setName(isZh ? "登录与服务商" : "Sign-in and providers")
+      .setDesc(isZh ? "在 DSH 网页的设置中管理账号和服务商。" : "Manage accounts and providers in the DSH web settings.")
+      .addButton(button => {
+        openButton = button;
+        button.setButtonText(isZh ? "打开 DSH 网页" : "Open DSH Web")
+          .setDisabled(true)
+          .onClick(async () => {
+            button.setDisabled(true);
+            try {
+              await this.openDshManagement(configuredPath, cwd, page.ownerDocument);
+            } catch {
+              if (!pathChanged) new Notice(isZh ? "无法打开 DSH 网页。请检查 DSH 的 Web 配置。" : "Could not open DSH Web. Check the DSH Web profile.");
+            } finally {
+              if (isCurrent()) button.setDisabled(false);
+            }
+          });
+      });
+
+    const isCurrent = () => page.isConnected && this.activeSettingsTab === "dsh" && !pathChanged;
+    void installation.then(async result => {
+      if (!isCurrent()) return;
+      if (result.state !== "ready" || !cwd) {
+        showModel(!cwd ? (isZh ? "DSH 需要本地库。" : "DSH requires a local vault.")
+          : (isZh ? "安装 DSH 后可读取模型。" : "Install DSH to see its models."));
+        return;
+      }
+      openButton?.setDisabled(false);
+      try {
+        const management = this.dshManagement?.path === configuredPath ? this.dshManagement.lease : undefined;
+        const { defaultModel, models } = await DshAgentClient.inspectDshModels(configuredPath, cwd, management);
+        if (!isCurrent()) return;
+        showModel(defaultModel?.name ?? defaultModel?.id ?? (isZh ? "DSH 未返回可用的默认模型。" : "DSH returned no available default model."));
+        count.setText(isZh ? `可用模型（${models.length}）` : `Available models (${models.length})`);
+        const labelCounts = new Map<string, number>();
+        for (const model of models) {
+          const name = model.name ?? model.id;
+          labelCounts.set(name, (labelCounts.get(name) ?? 0) + 1);
+        }
+        for (const model of models) {
+          const name = model.name ?? model.id;
+          const provider = model.id.split("/")[0];
+          modelList.createEl("li", { text: (labelCounts.get(name) ?? 0) > 1 ? `${name} · ${provider}` : name });
+        }
+        if (!models.length) modelList.createEl("li", {
+          text: isZh ? "请在 DSH 网页配置账号或服务商。" : "Configure an account or provider in DSH Web.",
+        });
+        available.hidden = false;
+        if (!models.length) available.open = true;
+      } catch {
+        if (!isCurrent()) return;
+        const message = isZh ? "暂时无法读取可用模型" : "Available models could not be loaded";
+        showModel(message, message);
+      }
+    });
+  }
+
+  private closeDshManagement(): void {
+    const management = this.dshManagement;
+    this.dshManagement = undefined;
+    void management?.lease.then(lease => lease.release()).catch(() => {});
+  }
+
+  private async openDshManagement(configuredPath: string, cwd: string, document: Document): Promise<void> {
+    let management = this.dshManagement;
+    if (management?.path !== configuredPath) {
+      this.closeDshManagement();
+      const next = {
+        path: configuredPath,
+        lease: DshAgentClient.acquireSettingsLease(configuredPath, cwd, true, () => {
+          if (this.dshManagement === next) this.closeDshManagement();
+        }),
+      };
+      this.dshManagement = management = next;
+    }
+    try {
+      const lease = await management.lease;
+      const web = await lease.ready;
+      if (this.dshManagement !== management) return;
+      const url = web.getManagementUrl();
+      const electron = (document.defaultView as (Window & { require?: NodeRequire }) | null)?.require?.("electron");
+      if (electron?.shell?.openExternal) {
+        await electron.shell.openExternal(url);
+      } else {
+        const link = document.createElement("a");
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.click();
+      }
+    } catch (error) {
+      if (this.dshManagement === management) {
+        this.closeDshManagement();
+      }
+      throw error;
+    }
+  }
+
+  private renderCliInstallation(page: HTMLElement, isZh: boolean, options: {
+    command: string;
+    configuredPath: string;
+    inspect: (path: string) => Promise<AgentCliInstallation>;
+    savePath: (path: string) => void;
+    onPathChange?: () => void;
+  }): { group: HTMLElement; installation: Promise<AgentCliInstallation> } {
+    const group = this.createSettingsGroup(page, isZh ? "安装与连接" : "Installation and connection");
+    const card = group.createDiv("pimate-cli-installation");
+    const status = card.createDiv({ cls: "pimate-cli-installation-status", attr: { role: "status" } });
+    const detectedPath = card.createDiv("pimate-cli-installation-path");
+    const recheck = card.createEl("button", {
+      text: isZh ? "重新检测" : "Check again",
+      attr: { type: "button" },
+    });
+    status.setText(isZh ? "正在检测 CLI…" : "Checking CLI…");
+    recheck.disabled = true;
+    recheck.onclick = () => this.display();
+
+    const checkedPath = options.configuredPath || options.command;
+    let currentPath = checkedPath;
+    new Setting(group)
+      .setName(isZh ? "CLI 可执行路径" : "CLI executable path")
+      .setDesc(isZh
+        ? `留空时自动查找 ${options.command}。修改后点击「重新检测」。`
+        : `Leave blank to find ${options.command} automatically. Select Check again after editing.`)
+      .addText(text => text
+        .setPlaceholder(options.command)
+        .setValue(options.configuredPath)
+        .onChange(async value => {
+          const nextPath = value.trim() || options.command;
+          if (nextPath === currentPath) return;
+          currentPath = nextPath;
+          options.savePath(nextPath);
+          status.setText(isZh ? "路径已更改，请重新检测。" : "Path updated. Check again to verify it.");
+          card.removeAttribute("data-state");
+          detectedPath.empty();
+          recheck.disabled = false;
+          options.onPathChange?.();
+          await this.plugin.saveSettings();
+        }));
+
+    const installation = Promise.resolve().then(() => options.inspect(checkedPath)).catch((): AgentCliInstallation => ({
+      state: "failed", path: checkedPath, failure: "execution",
+    }));
+    void installation.then(result => {
+      if (!card.isConnected || currentPath !== checkedPath) return;
+      card.dataset.state = result.state;
+      const version = result.version ? ` · v${result.version}` : (isZh ? " · 版本未知" : " · Version unknown");
+      if (result.state === "ready") {
+        status.setText((isZh ? "已安装" : "Installed") + version);
+      } else if (result.state === "missing") {
+        status.setText(isZh ? "未找到 CLI" : "CLI not found");
+      } else {
+        status.setText(result.failure === "timeout"
+          ? (isZh ? "CLI 检测超时" : "CLI check timed out")
+          : (isZh ? "CLI 无法运行" : "Could not run CLI"));
+      }
+      detectedPath.setText(result.path);
+      detectedPath.title = result.path;
+      recheck.disabled = false;
+    });
+    return { group, installation };
   }
 
   private renderAgySettings(containerEl: HTMLElement, isZh: boolean): void {
-    new Setting(containerEl)
-      .setName(isZh ? "✦ Antigravity CLI 配置 (Google 账号免密生态)" : "✦ Antigravity CLI Configuration")
-      .setDesc(
-        isZh
-          ? "借助系统终端已登录的 Google 账号，零配置直接调用 Gemini、Claude 等模型与原生工具链。"
-          : "Leverages system Google OAuth credentials for zero-config Gemini and Claude models with native tools."
-      )
-      .setHeading();
+    const configuredPath = this.plugin.settings.agyPath || "agy";
+    let connectionNeedsRecheck = false;
+    let hideConnectionDetails: (() => void) | undefined;
+    const { group: installGroup, installation } = this.renderCliInstallation(containerEl, isZh, {
+      command: "agy",
+      configuredPath,
+      inspect: cliPath => AgyAgentClient.inspectInstallation(cliPath),
+      savePath: cliPath => { this.plugin.settings.agyPath = cliPath; },
+      onPathChange: () => {
+        connectionNeedsRecheck = true;
+        hideConnectionDetails?.();
+      },
+    });
 
     // 独立总开关：启用 / 关闭 Antigravity CLI 引擎
-    new Setting(containerEl)
-      .setName(isZh ? "启用 Antigravity 引擎" : "Enable Antigravity Engine")
+    new Setting(installGroup)
+      .setName(isZh ? "启用 Antigravity" : "Enable Antigravity")
       .setDesc(
         isZh
-          ? "开启后，对话框底部将提供 Antigravity 引擎切换；若关闭，对话框将隐藏引擎选择器并默认使用 Pi Agent，无需手动选择。"
-          : "When enabled, Antigravity CLI can be selected in the chat footer. When disabled, the chat view hides the engine switcher and uses Pi Agent directly."
+          ? "开启后，可在聊天底栏选择 Antigravity。"
+          : "When enabled, choose Antigravity from the chat footer."
       )
       .addToggle((toggle) =>
         toggle
@@ -641,16 +895,23 @@ export class PiAgentSettingTab extends PluginSettingTab {
       );
 
     if (this.plugin.settings.enableAntigravity === false) {
-      const banner = containerEl.createDiv("agy-disabled-banner");
+      const banner = installGroup.createDiv("agy-disabled-banner");
       banner.setText(
         isZh
-          ? "💡 Antigravity 引擎当前已关闭。对话框已自动隐藏引擎选择开关，将直接采用 Pi Coding Agent 运行。"
-          : "💡 Antigravity engine is currently disabled. The chat view has hidden the engine switcher and will run using Pi Coding Agent."
+          ? "Antigravity 已关闭。"
+          : "Antigravity is disabled."
       );
       return;
     }
 
-    new Setting(containerEl)
+    const accountGroup = this.createSettingsGroup(
+      containerEl,
+      isZh ? "账号与额度" : "Account and quota",
+      isZh ? "Antigravity 使用 CLI 中已登录的 Google 账号。" : "Antigravity uses the Google account signed in to its CLI."
+    );
+    const modelGroup = this.createSettingsGroup(containerEl, isZh ? "默认模型" : "Default model");
+    const cliGroup = this.createSettingsGroup(containerEl, isZh ? "工具权限" : "Tool permissions");
+    new Setting(cliGroup)
       .setName(isZh ? "自动批准所有工具操作" : "Auto-approve all tool actions")
       .setDesc(
         isZh
@@ -670,36 +931,44 @@ export class PiAgentSettingTab extends PluginSettingTab {
     // same in-flight `agy models` request instead of spawning a second CLI.
     const renderSeq = this.renderSeq;
     const isCurrentRender = () =>
-      renderSeq === this.renderSeq && containerEl.isConnected;
-    const modelsPromise = AgyAgentClient.getAvailableModels(
-      this.plugin.settings.agyPath
+      renderSeq === this.renderSeq && containerEl.isConnected && !connectionNeedsRecheck;
+    const modelsPromise = installation.then(status =>
+      status.state === "ready" && isCurrentRender() ? AgyAgentClient.getAvailableModels(configuredPath) : []
     );
 
     // 动态探测状态卡片
-    const agyStatusCard = containerEl.createDiv("agy-status-card");
+    const agyStatusCard = installGroup.createDiv("agy-status-card");
     const statusHeader = agyStatusCard.createDiv("agy-status-card-header");
     const statusTitle = statusHeader.createDiv("agy-status-card-title");
-    statusTitle.setText(isZh ? "正在探测 Antigravity 运行与授权状态..." : "Checking Antigravity status...");
+    statusTitle.setText(isZh ? "等待检查连接…" : "Waiting to check connection…");
     const statusDesc = agyStatusCard.createDiv("agy-status-card-desc");
-    statusDesc.setText(isZh ? "正在检查系统 PATH 中的 agy 命令及 Google 账号授权态..." : "Checking agy in PATH and Google account credentials...");
-    const statusActions = agyStatusCard.createDiv("agy-status-card-actions");
-    statusActions.setCssProps({ display: "none" });
+    const statusActions = agyStatusCard.createDiv("agy-status-card-actions pi-agent-hidden");
+    hideConnectionDetails = () => {
+      statusTitle.setText(isZh ? "重新检测后可查看连接状态" : "Check again to see connection status");
+      statusDesc.empty();
+      statusActions.empty();
+      modelGroup.parentElement?.addClass("pi-agent-hidden");
+    };
 
     // Reconcile stored AGY activeEmail with live OS/CLI credentials before rendering cards.
     const initialAccountSync = this.syncAgyAccountsWithCurrentCredentials();
     let refreshTopAccountDesc: (() => void) | null = null;
 
     // 异步探测
-    AgyAgentClient.checkAuthStatus(this.plugin.settings.agyPath).then((status) => {
+    installation.then(async cli => {
       if (!isCurrentRender()) return;
+      if (cli.state === "ready") statusTitle.setText(isZh ? "正在检查连接…" : "Checking connection…");
+      return AgyAgentClient.checkAuthStatus(configuredPath, { installation });
+    }).then((status) => {
+      if (!status || !isCurrentRender()) return;
       statusActions.empty();
       if (!status.installed) {
         agyStatusCard.className = "agy-status-card is-not-installed";
-        statusTitle.setText(isZh ? "🔴 未检测到 agy 命令行工具" : "🔴 agy CLI Not Found");
+        statusTitle.setText(isZh ? "连接尚未检查" : "Connection not checked");
         statusDesc.setText(
           isZh
-            ? "在系统 PATH 或默认路径 (~/.local/bin/agy) 中未找到可执行文件。请确认是否已安装 Antigravity CLI，或在下方填入绝对路径。"
-            : "The agy binary was not found in PATH or ~/.local/bin/agy. Please install Antigravity CLI or specify its full path below."
+            ? "CLI 可运行后即可检查账号和模型连接。"
+            : "Account and model connectivity can be checked once the CLI runs."
         );
       } else if (status.authenticated) {
         agyStatusCard.className = "agy-status-card is-authenticated";
@@ -736,10 +1005,10 @@ export class PiAgentSettingTab extends PluginSettingTab {
         };
         statusTitle.setText(
           isZh
-            ? `🟢 AGY 已连接 · agy v${status.version || "1.x"}`
-            : `🟢 AGY Connected · agy v${status.version || "1.x"}`
+            ? "🟢 AGY 已连接"
+            : "🟢 AGY connected"
         );
-        statusActions.setCssProps({ display: "flex" });
+        statusActions.removeClass("pi-agent-hidden");
         if (account.enabled) {
           const refreshBtn = statusActions.createEl("button", {
             text: isZh ? "刷新显示" : "Refresh",
@@ -782,15 +1051,15 @@ export class PiAgentSettingTab extends PluginSettingTab {
         agyStatusCard.className = "agy-status-card is-unauthenticated";
         statusTitle.setText(
           isZh
-            ? `🟡 未登录 Google 账号 · agy v${status.version || "1.x"}`
-            : `🟡 Not Authenticated · agy v${status.version || "1.x"}`
+            ? "🟡 需要登录 Google 账号"
+            : "🟡 Google sign-in required"
         );
         statusDesc.setText(
           isZh
             ? "已找到 agy 工具，但尚未完成 Google 账号授权。只需在系统终端执行一次 agy 并在浏览器完成登录即可。"
             : "agy found, but Google account is not authenticated. Run `agy` in your terminal once to authorize via browser."
         );
-        statusActions.setCssProps({ display: "flex" });
+        statusActions.removeClass("pi-agent-hidden");
         const copyBtn = statusActions.createEl("button", {
           text: isZh ? "复制登录命令: agy" : "Copy Login Command: agy",
           cls: "mod-cta",
@@ -804,48 +1073,30 @@ export class PiAgentSettingTab extends PluginSettingTab {
         agyStatusCard.className = "agy-status-card is-unknown";
         statusTitle.setText(
           isZh
-            ? `🟡 已找到 agy，但暂时无法确认授权状态 · agy v${status.version || "1.x"}`
-            : `🟡 agy found, but authentication status is unknown · v${status.version || "1.x"}`
+            ? "🟡 模型列表暂不可用"
+            : "🟡 Model list unavailable"
         );
         statusDesc.setText(
           isZh
-            ? `模型列表探测未完成（${status.error || "服务暂不可用"}）。这不等于未登录；可直接在聊天中发送一条消息验证。`
-            : `The model probe did not complete (${status.error || "service unavailable"}). This does not mean you are logged out; send a chat message to verify.`
+            ? "暂时无法确认连接。可在聊天中发送一条消息验证。"
+            : "Connection could not be verified. You can send a chat message to check."
         );
       }
     }).catch(() => {
       if (!isCurrentRender()) return;
       agyStatusCard.className = "agy-status-card is-not-installed";
-      statusTitle.setText(isZh ? "🔴 探测 Antigravity 状态失败" : "🔴 Failed to Probe Antigravity");
-      statusDesc.setText(isZh ? "请检查系统权限或在下方配置正确的可执行路径。" : "Please verify permissions or configure the executable path below.");
+      statusTitle.setText(isZh ? "连接检查失败" : "Connection check failed");
+      statusDesc.setText(isZh ? "可点击「重新检测」重试。" : "Select Check again to retry.");
     });
 
-    const refreshQuotaCard = this.renderAgyQuotaCard(containerEl, isZh);
-    this.renderAgyAccountsCard(containerEl, isZh, (force, manual = false) => {
+    const refreshQuotaCard = this.renderAgyQuotaCard(accountGroup, isZh);
+    this.renderAgyAccountsCard(accountGroup, isZh, (force, manual = false) => {
       refreshTopAccountDesc?.();
       for (const leaf of this.app.workspace.getLeavesOfType(PI_AGENT_VIEW_TYPE)) {
         void (leaf.view as any)?.refreshTopbarQuota?.({ postTurn: true });
       }
       return refreshQuotaCard(force, manual);
     }, initialAccountSync);
-
-    // agy path setting
-    new Setting(containerEl)
-      .setName(isZh ? "agy 可执行路径" : "agy Executable Path")
-      .setDesc(
-        isZh
-          ? "Antigravity CLI 命令路径。默认 'agy'（自动查找 PATH 及 ~/.local/bin/agy）。"
-          : "Path to agy command. Default is 'agy' (searches PATH and ~/.local/bin/agy)."
-      )
-      .addText((text) =>
-        text
-          .setPlaceholder("agy")
-          .setValue(this.plugin.settings.agyPath || "agy")
-          .onChange(async (value) => {
-            this.plugin.settings.agyPath = value.trim() || "agy";
-            await this.plugin.saveSettings();
-          })
-      );
 
     // agy default model setting
     let loadedAgyModels: PiModel[] = [];
@@ -896,12 +1147,12 @@ export class PiAgentSettingTab extends PluginSettingTab {
       return clamped;
     };
 
-    new Setting(containerEl)
+    new Setting(modelGroup)
       .setName(isZh ? "默认 Antigravity 模型" : "Default Antigravity Model")
       .setDesc(
         isZh
-          ? "Antigravity 引擎的默认模型。切换模型后会自动刷新下方可选的思考强度档位。"
-          : "Default model for Antigravity engine. Selecting a model automatically updates the available reasoning effort tiers below."
+          ? "选择 Antigravity 的默认模型后，下方会显示该模型支持的思考强度。"
+          : "Choose the default model for Antigravity. The available reasoning effort levels update below."
       )
       .addDropdown((dropdown) => {
         const currentVal = this.plugin.settings.agyModel || "gemini-3.8-flash-high";
@@ -954,7 +1205,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
       });
 
     // agy reasoning effort
-    new Setting(containerEl)
+    new Setting(modelGroup)
       .setName(isZh ? "默认思考强度档位 (Reasoning Effort)" : "Default Reasoning Effort")
       .setDesc(
         isZh
@@ -1413,37 +1664,15 @@ export class PiAgentSettingTab extends PluginSettingTab {
     return (force: boolean, manual = false) => refresh(force, manual);
   }
 
-  private renderPiSettings(containerEl: HTMLElement, isZh: boolean): void {
-    new Setting(containerEl)
-      .setName(isZh ? "π Pi Coding Agent 配置 (保留现有完整能力)" : "π Pi Coding Agent Configuration")
-      .setDesc(
-        isZh
-          ? "配置 Pi 命令路径、自定义 Provider 凭据、models.json 与本地技能生态。"
-          : "Configure Pi executable path, custom provider credentials, models.json, and local skills."
-      )
-      .setHeading();
-
-    // Pi executable path
-    new Setting(containerEl)
-      .setName(isZh ? "Pi 可执行路径" : "Pi executable path")
-      .setDesc(
-        isZh
-          ? "Pi 命令的路径。默认使用 'pi'，会从系统的 PATH 环境变量中查找。"
-          : "Path to the pi command. Default is 'pi', which will be searched from the system PATH."
-      )
-      .addText((text) =>
-        text
-          .setPlaceholder("pi")
-          .setValue(this.plugin.settings.piPath)
-          .onChange(async (value) => {
-            this.plugin.settings.piPath = value || "pi";
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName(isZh ? "Pi 默认模型配置 (Pi Default Model Configuration)" : "Pi Default Model Configuration")
-      .setHeading();
+  private renderPiSettings(page: HTMLElement, isZh: boolean): void {
+    this.renderCliInstallation(page, isZh, {
+      command: "pi",
+      configuredPath: this.plugin.settings.piPath || "pi",
+      inspect: cliPath => PiAgentClient.inspectInstallation(cliPath),
+      savePath: cliPath => { this.plugin.settings.piPath = cliPath; },
+    });
+    const modelGroup = this.createSettingsGroup(page, isZh ? "默认模型" : "Default model");
+    const credentialsGroup = this.createSettingsGroup(page, isZh ? "账号与凭据" : "Accounts and credentials");
 
     // 预设模型映射表，当选择 provider 时可以关联更新 modelId 的 placeholder 和推荐的默认值
     const providerDefaults: Record<string, { model: string; desc: string; placeholder: string }> = {
@@ -1507,7 +1736,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
       }
     };
 
-    new Setting(containerEl)
+    new Setting(modelGroup)
       .setName(isZh ? "默认服务商 (Default Provider)" : "Default Provider")
       .setDesc(isZh ? "选择聊天时默认启用的模型服务商。" : "Choose the default model provider for chat sessions.")
       .addDropdown((dropdown) => {
@@ -1572,7 +1801,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
     const currentProvider = this.plugin.settings.provider || "anthropic";
     const defaultInfo = providerDefaults[currentProvider] || { model: "", desc: "", placeholder: "" };
 
-    new Setting(containerEl)
+    new Setting(modelGroup)
       .setName(isZh ? "默认模型 ID (Default Model ID)" : "Default Model ID")
       .setDesc(defaultInfo.desc || (isZh ? "当前服务商的模型 ID" : "Model ID for current provider"))
       .addText((text) =>
@@ -1608,7 +1837,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
           })
       );
 
-    new Setting(containerEl)
+    new Setting(modelGroup)
       .setName(isZh ? "默认思考强度 (Default Effort Level)" : "Default Effort Level")
       .setDesc(isZh ? "作为新 Tab 的默认偏好；当前模型实际支持哪些档位，以聊天页 Effort 弹窗和 Pi 生效结果为准。" : "Default preference for new tabs. The chat Effort popup and Pi's effective state determine which levels the current model actually supports.")
       .addDropdown((dropdown) =>
@@ -1651,9 +1880,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
 
 
 
-    new Setting(containerEl)
-      .setName(isZh ? "大模型凭证配置 (LLM Credentials)" : "LLM Credentials")
-      .setHeading();
+    const containerEl = credentialsGroup;
 
     const authPath = this.getAuthJsonPath();
     const authData = this.readAuthData(authPath);
@@ -1733,8 +1960,9 @@ export class PiAgentSettingTab extends PluginSettingTab {
             // settingEl 上加 data-just-added 属性
             this.justAddedBuiltinId = selectedBuiltinAdd;
             this.display();
+            const settingsRoot = this.containerEl;
             window.setTimeout(() => {
-              const target = containerEl.querySelector(
+              const target = settingsRoot.querySelector(
                 "[data-just-added='true'] input[type='password']"
               ) as HTMLInputElement | null;
               if (target) {
@@ -1742,7 +1970,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
               } else {
                 // 兑底：fall back 到该 setting 里的 input（防止某些 provider
                 // 不产生 password input，如 OAuth）
-                const anyInput = containerEl.querySelector(
+                const anyInput = settingsRoot.querySelector(
                   "[data-just-added='true'] input"
                 ) as HTMLInputElement | null;
                 if (anyInput) anyInput.focus();
@@ -1791,13 +2019,25 @@ export class PiAgentSettingTab extends PluginSettingTab {
         });
       });
 
-    this.renderSkillsManagement(containerEl, isZh);
+    const skills = page.createEl("details", { cls: "pimate-settings-skills" });
+    skills.createEl("summary", { text: isZh ? "技能管理" : "Skills management" });
+    const body = skills.createDiv();
+    const renderSkills = () => {
+      if (skills.open && !body.childElementCount) this.renderSkillsManagement(body, isZh);
+    };
+    skills.open = this.skillsExpanded;
+    renderSkills();
+    skills.addEventListener("toggle", () => {
+      if (!skills.isConnected) return;
+      this.skillsExpanded = skills.open;
+      renderSkills();
+    });
   }
 
   private renderDisplaySettings(containerEl: HTMLElement, isZh: boolean): void {
     new Setting(containerEl)
       .setName(isZh ? "界面交互与提示词偏好 (Display & Prompts)" : "Display & Prompts Preference")
-      .setDesc(isZh ? "跨引擎通用的提示词前缀、指令片段、流式打字与显示设置。" : "Universal prompt defaults, snippets, typewriter rendering, and display options.")
+      .setDesc(isZh ? "适用于所有智能体的提示词前缀、指令片段、流式打字和显示设置。" : "Prompt defaults, snippets, typewriter rendering, and display options for all agents.")
       .setHeading();
 
     new Setting(containerEl)
@@ -1987,7 +2227,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
 
   private renderGeneralSettings(containerEl: HTMLElement, isZh: boolean): void {
     new Setting(containerEl)
-      .setName(isZh ? "通用与引擎首选项 (General & Engine Preference)" : "General & Engine Preference")
+      .setName(isZh ? "通用设置" : "General settings")
       .setHeading();
 
     // Language selector
@@ -2007,44 +2247,31 @@ export class PiAgentSettingTab extends PluginSettingTab {
       );
 
     // Default Agent engine selector
-    const engineSetting = new Setting(containerEl)
-      .setName(isZh ? "默认 Agent 引擎 (Default Engine)" : "Default Agent Engine")
+    new Setting(containerEl)
+      .setName(isZh ? "默认智能体" : "Default agent")
       .setDesc(
         isZh
-          ? (this.plugin.settings.enableAntigravity === false
-              ? "Antigravity 引擎当前已关闭，默认及对话框仅使用 Pi Agent。"
-              : "选择新建会话时的默认 Agent 引擎。每个 Tab 亦可在底部栏独立切换。")
-          : (this.plugin.settings.enableAntigravity === false
-              ? "Antigravity engine is currently disabled, defaulting to Pi Agent."
-              : "Choose the default Agent engine for new chat tabs. Can also be switched per-tab.")
-      );
-
-    if (this.plugin.settings.enableAntigravity === false) {
-      engineSetting.addDropdown((dropdown) =>
-        dropdown
-          .addOption("pi", isZh ? "π Pi Coding Agent (独占)" : "π Pi Coding Agent (Only)")
-          .setValue("pi")
-          .setDisabled(true)
-      );
-    } else {
-      engineSetting.addDropdown((dropdown) =>
-        dropdown
-          .addOption("pi", isZh ? "π Pi Coding Agent (自定义 Provider/Key)" : "π Pi Coding Agent (Custom Provider/Key)")
-          .addOption("antigravity", isZh ? "✦ Antigravity CLI (Google 账号免密)" : "✦ Antigravity CLI (Google OAuth)")
-          .setValue(this.plugin.settings.defaultEngine || "pi")
-          .onChange(async (value) => {
-            this.plugin.settings.defaultEngine = value as "pi" | "antigravity";
-            await this.plugin.saveSettings();
-          })
-      );
-    }
+          ? "选择新会话使用的智能体，也可以在各会话的聊天底栏切换。"
+          : "Choose the agent for new sessions. You can switch agents from each session’s chat footer."
+      )
+      .addDropdown(dropdown => {
+        dropdown.addOption("pi", "Pi Coding Agent").addOption("dsh", "DeepSeek Harness");
+        const agyEnabled = this.plugin.settings.enableAntigravity !== false;
+        if (agyEnabled) dropdown.addOption("antigravity", "Antigravity CLI");
+        const selected = this.plugin.settings.defaultEngine || "pi";
+        dropdown.setValue(!agyEnabled && selected === "antigravity" ? "pi" : selected);
+        dropdown.onChange(async value => {
+          this.plugin.settings.defaultEngine = value as AgentEngine;
+          await this.plugin.saveSettings();
+        });
+      });
 
     new Setting(containerEl)
       .setName(isZh ? "最大会话卡数量" : "Max session tabs")
       .setDesc(
         isZh
-          ? "固定展示在顶部的会话卡 (Tab 1, 2, 3) 数量。修改后立即重构顶栏。"
-          : "The number of static tabs (1, 2, 3, etc.) displayed in the header."
+          ? "输入框上方显示的会话标签数量，修改后立即生效。"
+          : "Number of session tabs above the message box. Changes take effect immediately."
       )
       .addText((text) =>
         text
@@ -2068,10 +2295,6 @@ export class PiAgentSettingTab extends PluginSettingTab {
   }
 
   private renderSkillsManagement(containerEl: HTMLElement, isZh: boolean): void {
-    new Setting(containerEl)
-      .setName(isZh ? "技能管理 (Skills Management)" : "Skills Management")
-      .setHeading();
-
     const skills = this.scanSkills();
     const projectSkills = skills.filter(s => s.scope === "project");
     const globalSkills = skills.filter(s => s.scope === "global");

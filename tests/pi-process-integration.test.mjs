@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Module } from "node:module";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -34,6 +34,7 @@ const compiled = new Module(`${root}pi-process-integration.cjs`);
 compiled.paths = Module._nodeModulePaths(root);
 const originalRequire = compiled.require.bind(compiled);
 compiled.require = name => name === "child_process" ? {
+  execFile,
   spawn: () => {
     const child = spawn(process.execPath, ["-e", fixture], {
       cwd: root, env: { FIXTURE_MODE: mode }, stdio: ["pipe", "pipe", "pipe"],
@@ -46,6 +47,16 @@ compiled._compile(bundle.outputFiles[0].text, compiled.filename = `${root}pi-pro
 const { PiAgentClient } = compiled.exports;
 globalThis.window = globalThis;
 const options = { skip: process.platform === "win32", timeout: 10_000 };
+
+test("CLI detection distinguishes a working command, a missing file and a launch failure", options, async () => {
+  const working = await PiAgentClient.inspectInstallation(process.execPath);
+  assert.equal(working.state, "ready");
+  assert.equal(working.version, process.versions.node);
+  const missing = await PiAgentClient.inspectInstallation(`${root}tests/pimate-missing-cli.js`);
+  assert.equal(missing.state, "missing");
+  const failed = await PiAgentClient.inspectInstallation(root);
+  assert.equal(failed.state, "failed");
+});
 
 async function startFixture(t, selectedMode = "reply") {
   mode = selectedMode;

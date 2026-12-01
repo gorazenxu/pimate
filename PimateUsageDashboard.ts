@@ -1,11 +1,12 @@
 import type { AgyUsageSnapshot, AgyUsageTotals } from "./AgyUsageStore";
+import type { DshPerFileMap } from "./DshUsageStore";
 import {
   calculateAgyCost,
   calculateReferenceFallbackCost,
   getAgyAccountingTotal,
 } from "./AgyPricing";
 
-export type DashboardEngineScope = "all" | "agy" | "pi";
+export type DashboardEngineScope = "all" | "agy" | "pi" | "dsh";
 export type DashboardHeatView = "daily" | "weekly" | "monthly" | "yearly" | "cum";
 
 export const USD_TO_CNY = 6.72;
@@ -212,6 +213,7 @@ export function buildActivityDashboardDataset(params: {
   piPerFile: PiPerFileMap;
   agyDeltas: AgyDeltaEntry[];
   agyRequests: AgyRequestEntry[];
+  dshPerFile?: DshPerFileMap;
   engineScope?: DashboardEngineScope;
   now?: Date;
 }): ActivityDashboardDataset {
@@ -336,6 +338,52 @@ export function buildActivityDashboardDataset(params: {
     }
   }
 
+  let dshSessions = 0;
+  if (engineScope === "all" || engineScope === "dsh") {
+    for (const fileEntry of Object.values(params.dshPerFile || {})) {
+      const records = fileEntry?.records || [];
+      const reqs = fileEntry?.requestRecords || [];
+      if (records.length > 0 || reqs.length > 0) {
+        dshSessions += 1;
+      }
+      for (const r of records) {
+        const ts = Number(r[0]) || 0;
+        const model = String(r[2] || "unknown");
+        const input = Math.max(0, Number(r[3]) || 0);
+        const output = Math.max(0, Number(r[4]) || 0);
+        const cacheRead = Math.max(0, Number(r[6]) || 0);
+        const cacheWrite = Math.max(0, Number(r[7]) || 0);
+        const uncachedInput = input + cacheWrite;
+        const total = Math.max(0, Number(r[8]) || uncachedInput + output + cacheRead);
+        let cost = Number(r[9]);
+        if (!Number.isFinite(cost) || cost < 0) {
+          cost = calculateReferenceFallbackCost(
+            { input: uncachedInput, output, cacheRead },
+            ts || now.getTime()
+          );
+          hybridFallbackTokens += total;
+        }
+        if (total <= 0 && uncachedInput <= 0 && output <= 0 && cacheRead <= 0) continue;
+
+        grandTotalTokens += total;
+        totalUncachedInput += uncachedInput;
+        totalCacheRead += cacheRead;
+        totalOutput += output;
+        totalCostUSD += cost;
+
+        if (ts > 0) {
+          const dKey = formatLocalYmd(new Date(ts));
+          const rec = ensureDay(dKey);
+          rec.total += total;
+          rec.input += uncachedInput;
+          rec.output += output;
+          rec.cache += cacheRead;
+          rec.costUSD += cost;
+        }
+      }
+    }
+  }
+
   const activeKeys = Object.keys(dailyMap)
     .filter((k) => dailyMap[k].total > 0)
     .sort();
@@ -392,7 +440,7 @@ export function buildActivityDashboardDataset(params: {
     yearCostUSD,
     yearActiveDays,
     totalActiveDays: activeKeys.length,
-    totalSessions: piSessions + agySessions.size,
+    totalSessions: piSessions + agySessions.size + dshSessions,
     cacheReadPct,
     hybridFallbackTokens,
   };

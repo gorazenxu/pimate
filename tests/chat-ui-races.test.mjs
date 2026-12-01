@@ -18,7 +18,13 @@ const bundle = await build({ ...sourceOptions, bundle: true,
 let markdownRender = async () => {};
 const notices = [];
 class Base {}
-const obsidian = { ItemView: Base, Modal: Base, SuggestModal: Base,
+class TestModal {
+  titleEl = { setText() {} };
+  contentEl = { empty() {} };
+  open() {}
+  close() { this.onClose?.(); }
+}
+const obsidian = { ItemView: Base, Modal: TestModal, SuggestModal: Base,
   Notice: class { constructor(text) { notices.push(text); } },
   MarkdownRenderer: { render: (...args) => markdownRender(...args) } };
 const compiled = new Module(`${root}chat-ui-test.cjs`);
@@ -97,6 +103,92 @@ function fakeClient(gate = null) {
   c.destroy = async () => { c.destroys++; c.running = false; };
   return c;
 }
+
+test("a resumed DSH tab reads its native preferences without writing stale selections", async () => {
+  const client = {
+    engine: "dsh",
+    setModel: () => assert.fail("stale model was sent to DSH"),
+    setThinkingLevel: () => assert.fail("stale effort was sent to DSH"),
+  };
+  const { v, tab } = view(client);
+  tab.modelProvider = "dsh";
+  tab.modelId = "old-model";
+  tab.thinkingLevel = "high";
+  let read = false;
+  v.syncTabStateFromPi = async source => {
+    assert.equal(source, tab);
+    read = true;
+  };
+  await PiAgentView.prototype.applyTabRuntimePreferences.call(v, tab);
+  assert.equal(read, true);
+});
+
+test("background tab reports completion and preserves errors through settlement", () => {
+  const { v, tab } = view();
+  const background = { id: "two", client: null, engine: "pi", isStreaming: false };
+  v.tabs.push(background);
+  v.recordTabRuntimeState(background, { type: "agent_start" });
+  assert.equal(background.isStreaming, true);
+  v.recordTabRuntimeState(background, { type: "agent_settled" });
+  assert.equal(background.activityNotice, "completed");
+  v.recordTabRuntimeState(background, { type: "agent_start" });
+  assert.equal(background.activityNotice, undefined);
+  v.recordTabRuntimeState(background, { type: "message_update", assistantMessageEvent: { type: "error" } });
+  v.recordTabRuntimeState(background, { type: "agent_settled" });
+  assert.equal(background.activityNotice, "error");
+  v.recordTabRuntimeState(tab, { type: "agent_start" });
+  v.recordTabRuntimeState(tab, { type: "agent_settled" });
+  assert.equal(tab.activityNotice, undefined);
+});
+
+test("moving a tab preserves selection and saves the new order and display preference", async () => {
+  const { v, tab } = view();
+  tab.label = "First";
+  const other = { id: "two", label: "Second", showNumberOnly: true };
+  v.tabs.push(other);
+  v.plugin.saveSettings = async () => {};
+
+  await v.moveTab(other, -1);
+  assert.deepEqual(v.tabs, [other, tab]);
+  assert.equal(v.activeTab, tab);
+  assert.equal(v.plugin.settings.activeTabIndex, 1);
+  assert.deepEqual(v.plugin.settings.sessionTabs.map(item => item.label), ["Second", "First"]);
+  assert.equal(v.plugin.settings.sessionTabs[0].showNumberOnly, true);
+});
+
+test("a background confirmation waits for its tab and replies to its original client", () => {
+  const replies = [];
+  const activeClient = { engine: "pi", sendUIResponse: () => assert.fail("wrong client") };
+  const { v, tab } = view(activeClient);
+  const client = { sendUIResponse: (...args) => replies.push(args) };
+  const background = { id: "two", client };
+  v.tabs.push(background);
+
+  v.queueExtensionRequest(background, client, { id: "confirm-1", method: "confirm" });
+  assert.equal(v.extensionModal, undefined);
+  v.activeTabId = background.id;
+  v.showPendingExtensionRequest();
+  const { modal } = v.extensionModal;
+  v.activeTabId = tab.id;
+  modal.done(true);
+  assert.deepEqual(replies, [["confirm-1", { confirmed: true }]]);
+  assert.equal(background.pendingUIRequests.length, 0);
+});
+
+test("manual title entered before Pi creates a session takes precedence over an automatic title", async () => {
+  const { v, tab } = view();
+  tab.pendingManualTitle = "Review notes";
+  v.pendingAutoTitles = new Map();
+  v.plugin.saveSettings = async () => {};
+
+  await v.persistAutoSessionTitle(tab, "Automatic title");
+  assert.equal(v.plugin.settings.sessionTabs[0].pendingManualTitle, "Review notes");
+
+  tab.sessionFile = "/test/sessions/example.jsonl";
+  await v.persistAutoSessionTitle(tab, "Late automatic title");
+  assert.equal(v.getSessionTitle(tab.sessionFile), "Review notes");
+  assert.equal(v.plugin.settings.sessionTabs[0].pendingManualTitle, undefined);
+});
 
 test("same tab shares startup, and removed tabs dispose delayed clients", async () => {
   const gate = deferred(), client = fakeClient(gate), { v, tab } = view();

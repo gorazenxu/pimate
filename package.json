@@ -1,7 +1,7 @@
 {
   "name": "pimate",
-  "version": "1.1.33",
-  "description": "Embeds Pi Coding Agent and Antigravity CLI as dual-engine AI collaborators for your vault.",
+  "version": "1.2.1",
+  "description": "Embeds Pi Coding Agent, Google Antigravity CLI, and DeepSeek Harness as local AI collaborators for your vault.",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
@@ -17,9 +17,13 @@
   "license": "GPL-3.0-only",
   "devDependencies": {
     "@types/node": "^20.0.0",
+    "@types/ws": "^8.18.2",
     "esbuild": "^0.28.1",
     "obsidian": "^1.7.2",
     "tslib": "^2.6.0",
     "typescript": "^5.4.0"
+  },
+  "dependencies": {
+    "ws": "8.22.0"
   }
 }

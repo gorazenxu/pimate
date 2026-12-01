@@ -4,6 +4,7 @@ import { EventEmitter } from "events";
 import * as path from "path";
 import * as fs from "fs";
 import * as os from "os";
+import { inspectAgentCli, type AgentCliInstallation } from "./AgentCliInstallation";
 import type {
   RpcResponse,
   RpcEvent,
@@ -3070,42 +3071,29 @@ export class AgyAgentClient extends EventEmitter {
     return promise.then((models) => [...models]);
   }
 
-  /**
-   * Check whether agy is installed and whether Google OAuth is authenticated.
-   */
+  static inspectInstallation(userAgyPath?: string): Promise<AgentCliInstallation> {
+    const resolved = resolveAgySpawn(userAgyPath);
+    return inspectAgentCli(resolved.cmd, resolved.scriptArgs);
+  }
+
+  /** Check CLI availability and whether the model catalog is accessible. */
   static async checkAuthStatus(
     userAgyPath?: string,
-    options: { force?: boolean } = {}
+    options: { force?: boolean; installation?: Promise<AgentCliInstallation> } = {}
   ): Promise<{ installed: boolean; authenticated: boolean | null; version?: string; error?: string }> {
     const resolved = resolveAgySpawn(userAgyPath);
     const cacheKey = [resolved.cmd, ...resolved.scriptArgs].join("\u0000");
 
+    const suppliedInstallation = await options.installation;
+    if (suppliedInstallation && suppliedInstallation.state !== "ready") {
+      return { installed: false, authenticated: null };
+    }
     if (!options.force && this.authStatusCache && this.authStatusCache.path === cacheKey && this.authStatusCache.expiresAt > Date.now()) {
       return this.authStatusCache.value;
     }
 
-    // 1. Check version
-    const versionRes = await new Promise<{ ok: boolean; version?: string; error?: string }>((res) => {
-      execFile(
-        resolved.cmd,
-        [...resolved.scriptArgs, "--version"],
-        { timeout: 5000, env: process.env },
-        (err, stdout, stderr) => {
-          if (err) {
-            return res({ ok: false, error: err.message || stderr });
-          }
-          res({ ok: true, version: stdout.trim() });
-        }
-      );
-    });
-
-    if (!versionRes.ok) {
-      return {
-        installed: false,
-        authenticated: false,
-        error: versionRes.error,
-      };
-    }
+    const install = suppliedInstallation ?? await inspectAgentCli(resolved.cmd, resolved.scriptArgs);
+    if (install.state !== "ready") return { installed: false, authenticated: null };
 
     // 2. Reuse cached/in-flight models when available to avoid spawning a
     // second `agy models` process concurrently with the settings dropdown.
@@ -3116,7 +3104,7 @@ export class AgyAgentClient extends EventEmitter {
         return {
           installed: true,
           authenticated: true,
-          version: versionRes.version,
+          version: install.version,
         };
       }
       const pending = AgyAgentClient.modelsRequests.get(cacheKey);
@@ -3126,7 +3114,7 @@ export class AgyAgentClient extends EventEmitter {
           return {
             installed: true,
             authenticated: true,
-            version: versionRes.version,
+            version: install.version,
           };
         }
       }
@@ -3144,7 +3132,7 @@ export class AgyAgentClient extends EventEmitter {
             // `agy models` is a network/service probe, not a reliable local
             // OAuth check. Treat transient failures as unknown instead of
             // telling the user that their cached credentials are invalid.
-            if (/auth|login|credential|unauthor/i.test(diagnostic)) {
+            if (/not (?:logged|signed) in|sign[- ]?in required|login required|no (?:valid )?credentials|unauthorized|\b401\b/i.test(diagnostic)) {
               return res({ status: false, error: diagnostic });
             }
             return res({ status: null, error: diagnostic || "Could not query available models" });
@@ -3170,7 +3158,7 @@ export class AgyAgentClient extends EventEmitter {
     const result = {
       installed: true,
       authenticated: authRes.status,
-      version: versionRes.version,
+      version: install.version,
       error: authRes.error,
     };
     if (result.authenticated === true) {

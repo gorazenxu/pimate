@@ -1325,6 +1325,7 @@ summary.pi-agent-skill-details-summary:hover {
 
 /* Nav row above input: tab badges + action icons */
 .pi-agent-composer-tools {
+  container-type: inline-size;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1339,9 +1340,11 @@ summary.pi-agent-skill-details-summary:hover {
   align-items: center;
   gap: 6px;
   margin-left: 0;
-  flex-shrink: 0;
+  flex: 0 1 auto;
   min-width: 0;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
 }
 
 .pi-agent-composer-tools::-webkit-scrollbar,
@@ -1374,11 +1377,44 @@ summary.pi-agent-skill-details-summary:hover {
   font-size: 12px;
   font-family: var(--font-monospace);
   cursor: pointer;
+  flex: 0 0 auto;
+  box-shadow: none;
+  background: transparent;
 }
+.pi-agent-session-tab-indicator {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+.pi-agent-session-tab.is-streaming .pi-agent-session-tab-indicator { background: var(--interactive-accent); }
+.pi-agent-session-tab.is-completed .pi-agent-session-tab-indicator { background: var(--color-green); }
+.pi-agent-session-tab.is-error .pi-agent-session-tab-indicator { background: var(--text-error); }
+.pi-agent-session-tab.is-attention .pi-agent-session-tab-indicator {
+  background: var(--color-orange);
+  width: 8px;
+  height: 8px;
+  flex-basis: 8px;
+}
+.pi-agent-session-tab:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: -2px; }
 .pi-agent-session-tab-label {
+  flex-shrink: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+.pi-agent-session-tab.is-active {
+  max-width: min(150px, 55cqi);
+}
+.pi-agent-session-tab-title {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-family: var(--font-interface);
+  padding-inline-start: 5px;
+  border-inline-start: 1px solid var(--background-modifier-border);
 }
 .pi-agent-session-tab-close {
   display: inline-flex;
@@ -1419,10 +1455,15 @@ summary.pi-agent-skill-details-summary:hover {
   transition: color 0.15s ease;
 }
 .pi-agent-mini-action:hover { color: var(--text-normal); }
+button.pi-agent-mini-action {
+  padding: 0;
+  box-shadow: none;
+}
 
 /* Input container/wrapper proportions from Claudian */
 .pi-agent-input-area {
   position: relative;
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   min-height: 140px;
@@ -1611,6 +1652,24 @@ summary.pi-agent-skill-details-summary:hover {
   min-width: 0;
 }
 .pi-agent-input-footer-right { margin-inline-start: auto; }
+.pi-agent-input-footer-left { flex: 1 1 auto; }
+.pi-agent-model-selector { min-width: 0; flex: 0 1 auto; }
+.pi-agent-model-btn { min-width: 0; }
+.pi-agent-model-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@container (max-width: 400px) {
+  .pi-agent-input-footer, .pi-agent-input-footer-left, .pi-agent-input-footer-right { gap: 3px; }
+  .pi-agent-model-btn { padding-inline: 4px; }
+  .pi-agent-thinking-label-text, .pi-agent-context-meter-percent { display: none; }
+  .pi-agent-thinking-current { padding-inline: 4px; }
+  .pi-agent-steer-btn span { display: none; }
+  .pi-agent-steer-btn { width: 26px; padding: 0; }
+}
+
+@container (max-width: 290px) {
+  .pi-agent-input-footer { flex-wrap: wrap; }
+  .pi-agent-input-footer-left { flex: 1 1 100%; }
+}
 
 /* =========================================================================
    Model Selector (Compat with Claudian)
@@ -1787,6 +1846,7 @@ summary.pi-agent-skill-details-summary:hover {
   background: var(--background-modifier-hover);
   color: var(--text-normal);
 }
+.pi-agent-smart-review-toggle.pi-agent-hidden { display: none; }
 .pi-agent-smart-review-toggle.is-enabled {
   color: var(--pi-brand);
   border-color: var(--pi-brand);
@@ -2372,6 +2432,32 @@ summary.pi-agent-skill-details-summary:hover {
 /* =========================================================================
    History Panel (CONVERSATIONS list)
    ========================================================================= */
+.pi-agent-conversation-pane {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  container: pimate-conversation / inline-size;
+}
+
+.pi-agent-conversation-pane.has-open-history > .pi-agent-chat {
+  display: none;
+}
+
+@container pimate-conversation (min-width: 720px) {
+  .pi-agent-conversation-pane.has-open-history > .pi-agent-chat {
+    display: flex;
+    min-width: 0;
+  }
+
+  .pi-agent-conversation-pane > .pi-agent-history-panel {
+    order: -1;
+    flex: 0 0 clamp(220px, 32%, 300px);
+    box-sizing: border-box;
+    border-inline-end: 1px solid var(--background-modifier-border);
+  }
+}
+
 .pi-agent-history-panel {
   flex: 1;
   min-height: 0;
@@ -3313,7 +3399,7 @@ summary.pi-agent-history-group-title:hover {
   margin: 0;
 }
 
-.agy-status-card-actions {
+.agy-status-card-actions:not(.pi-agent-hidden) {
   margin-top: 10px;
   display: flex;
   gap: 8px;
@@ -3422,9 +3508,14 @@ summary.pi-agent-history-group-title:hover {
 .pi-agent-engine-selector {
   display: flex;
   align-items: center;
+  flex: 0 0 auto;
 }
 
-.pi-agent-engine-btn {
+.pi-agent-engine-selector.pi-agent-hidden {
+  display: none;
+}
+
+button.pi-agent-engine-btn {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -3434,22 +3525,40 @@ summary.pi-agent-history-group-title:hover {
   user-select: none;
   font-size: 11px;
   font-weight: 600;
+  color: var(--text-normal);
   background: var(--background-modifier-form-field);
   border: 1px solid var(--background-modifier-border);
+  box-shadow: none;
+  height: auto;
+  white-space: nowrap;
   transition: all 0.15s ease;
 }
 
-.pi-agent-engine-btn:hover {
+button.pi-agent-engine-btn:hover {
   background: var(--background-modifier-hover);
   border-color: var(--interactive-accent);
 }
 
-.pi-agent-engine-label.is-antigravity {
-  color: #4285f4;
+.pi-agent-engine-icon {
+  display: inline-flex;
+  flex: 0 0 16px;
+  align-items: center;
+  justify-content: center;
 }
 
-.pi-agent-engine-label.is-pi {
-  color: var(--pi-brand, #8a2be2);
+.pi-agent-engine-icon > svg {
+  width: 16px;
+  height: 16px;
+}
+
+.pi-agent-engine-short-name {
+  display: none;
+}
+
+@container (max-width: 400px) {
+  button.pi-agent-engine-btn { padding-inline: 4px; }
+  .pi-agent-engine-name { display: none; }
+  .pi-agent-engine-short-name { display: inline; }
 }
 
 /* ─── Settings Property Pages (Tabs) Navigation ────────────── */
@@ -3488,6 +3597,128 @@ summary.pi-agent-history-group-title:hover {
   border-color: var(--interactive-accent);
   font-weight: 600;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.pimate-settings-engine-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: -4px 0 14px;
+}
+
+.pimate-settings-engine-nav > .pimate-settings-tab-btn {
+  padding-inline: 10px;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.pimate-settings-engine-nav > .pimate-settings-tab-btn:hover {
+  background: var(--background-modifier-hover);
+}
+
+.pimate-settings-engine-nav > .pimate-settings-tab-btn.is-active {
+  color: var(--text-normal);
+  background: var(--background-secondary);
+  border-color: var(--background-modifier-border);
+}
+
+.pimate-settings-page-content {
+  container-type: inline-size;
+}
+
+.pimate-settings-group {
+  min-width: 0;
+  margin-bottom: 16px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+}
+
+.pimate-settings-skills {
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+}
+
+.pimate-settings-skills > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.pimate-settings-group > .setting-item-heading {
+  margin: 0;
+  padding: 12px 16px;
+  border: 0;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.pimate-settings-group-body {
+  min-width: 0;
+  padding: 4px 16px;
+}
+
+.pimate-settings-group-body > .setting-item:first-child {
+  border-top: 0;
+}
+
+.pimate-cli-installation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 12px;
+  padding-block: 10px;
+}
+
+.pimate-cli-installation-status { font-weight: 600; }
+.pimate-cli-installation[data-state="ready"] .pimate-cli-installation-status { color: var(--color-green); }
+.pimate-cli-installation:is([data-state="missing"], [data-state="failed"]) .pimate-cli-installation-status {
+  color: var(--text-warning);
+}
+.pimate-cli-installation-path {
+  grid-column: 1;
+  color: var(--text-muted);
+  font: var(--font-ui-smaller) var(--font-monospace);
+  overflow-wrap: anywhere;
+}
+.pimate-cli-installation-path:empty { display: none; }
+.pimate-cli-installation > button { grid-column: 2; grid-row: 1 / span 2; }
+
+.pimate-dsh-model-list {
+  margin: 0 var(--size-4-3) var(--size-4-3);
+}
+
+.pimate-dsh-model-list > summary {
+  cursor: pointer;
+}
+
+.pimate-dsh-model-list > ul {
+  max-height: 14em;
+  overflow: auto;
+  margin-bottom: 0;
+  color: var(--text-muted);
+}
+
+@container (max-width: 420px) {
+  .pimate-settings-group-body > .setting-item:not(.setting-item-heading) {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .pimate-settings-group-body > .setting-item > .setting-item-info {
+    margin-inline-end: 0;
+  }
+
+  .pimate-settings-group-body > .setting-item > .setting-item-control {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
+  .pimate-settings-group-body > .setting-item > .setting-item-control > :is(input, select) {
+    min-width: 0;
+    max-width: 100%;
+  }
 }
 
 .agy-disabled-banner {

@@ -32,6 +32,14 @@ import type {
   AgyConversationIndexEntry,
   AgyConversationScopeOverride,
 } from "./PiAgentSettings";
+import type { AgentEngine } from "./PiAgentSettings";
+import { AGENT_BRANDS } from "./AgentBrandIcons";
+import { DshAgentClient } from "./DshAgentClient";
+import {
+  dshUsageCachePath,
+  scanDshUsageIncremental,
+  type DshUsageCacheFile,
+} from "./DshUsageStore";
 import {
   PiAgentClient,
   type RpcEvent,
@@ -144,7 +152,7 @@ interface ResumeSessionItem {
   label: string;
   mtime: number;
   preview?: string;
-  engine?: "pi" | "antigravity";
+  engine?: AgentEngine;
   conversationId?: string;
   agyHistoryScope?: "current" | "unassigned" | "other";
 }
@@ -188,10 +196,14 @@ interface ContextItem {
 interface ChatTab {
   id: string;
   label: string;
-  engine?: "pi" | "antigravity";
+  showNumberOnly?: boolean;
+  pendingManualTitle?: string;
+  engine?: AgentEngine;
   client: AgentClient | null;
   isStreaming: boolean;
+  activityNotice?: "completed" | "error";
   queueCount?: number;
+  pendingUIRequests?: Array<{ event: RpcEvent; client: AgentClient }>;
   steeringCount?: number;
   followUpCount?: number;
   modelProvider?: string;
@@ -277,6 +289,8 @@ export class PiAgentView extends ItemView {
   private viewClosed = false;
   private historyLoadSeq = 0;
   private sessionTabsEl: HTMLElement | null = null;
+  private readonly tabButtons = new Map<ChatTab, HTMLButtonElement>();
+  private extensionModal?: { modal: Modal; tab: ChatTab; client: AgentClient; eventId: string };
   private contextRowEl: HTMLElement | null = null;
   private imagePreviewEl: HTMLElement | null = null;
   private widgetEl: HTMLElement | null = null;
@@ -303,8 +317,7 @@ export class PiAgentView extends ItemView {
   private speedEstimatedTokens = 0;
   private speedTimer: number | null = null;
   private speedHideTimer: number | null = null;
-  private footerEngineSelector: HTMLElement | null = null;
-  private footerEngineLabel: HTMLElement | null = null;
+  private footerEngineButton: HTMLButtonElement | null = null;
   private footerModelLabel: HTMLElement | null = null;
   private footerModelDropdown: HTMLElement | null = null;
   private effortSelector: HTMLElement | null = null;
@@ -350,6 +363,8 @@ export class PiAgentView extends ItemView {
   private effortPopupSeq = 0;
   private effortPopupPending = false;
   private isHistoryOpen = false;
+  private historyPanelRevision = 0;
+  private historySearchQuery = "";
   // AGY's own cache is global. Keep a short-lived view cache after Pimate has
   // classified records by this vault, so reopening the history panel does not
   // repeatedly scan AGY metadata and the usage journal.
@@ -648,7 +663,8 @@ export class PiAgentView extends ItemView {
     };
 
     this.scrollFollower?.dispose();
-    this.chatContainer = container.createDiv("pi-agent-chat");
+    const conversationPane = container.createDiv("pi-agent-conversation-pane");
+    this.chatContainer = conversationPane.createDiv("pi-agent-chat");
     this.chatContainer.addEventListener("click", (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target || target.tagName !== "IMG") return;
@@ -668,7 +684,7 @@ export class PiAgentView extends ItemView {
     this.scrollFollower = new ChatScrollFollower(this.chatContainer, () => this.plugin.settings.autoScroll);
     this.renderEmptyState();
 
-    this.historyPanelEl = container.createDiv("pi-agent-history-panel");
+    this.historyPanelEl = conversationPane.createDiv("pi-agent-history-panel");
     this.historyPanelEl.addClass("pi-agent-hidden");
 
     this.widgetEl = container.createDiv("pi-agent-widget");
@@ -707,7 +723,8 @@ export class PiAgentView extends ItemView {
                 t.sessionId = undefined;
                 t.restored = false;
                 t.requiresBranchHistoryRpc = false;
-                t.label = t.id.split("-").pop() || "Tab";
+                t.label = "";
+                t.pendingManualTitle = undefined;
               }
               if (this.chatContainer) this.chatContainer.empty();
               this.renderedMessages = [];
@@ -751,7 +768,14 @@ export class PiAgentView extends ItemView {
       menu.showAtMouseEvent(e);
     });
 
-    const historyBtn = composerActions.createDiv("pi-agent-mini-action");
+    const historyBtn = composerActions.createEl("button", {
+      cls: "pi-agent-mini-action",
+      attr: {
+        type: "button",
+        "aria-expanded": "false",
+        "aria-label": isZh ? "会话历史" : "Conversation history",
+      },
+    });
     this.historyBtnEl = historyBtn;
     setIcon(historyBtn, "history");
     historyBtn.setAttribute("title", isZh ? "恢复会话/历史" : "History sessions");
@@ -760,6 +784,7 @@ export class PiAgentView extends ItemView {
     historyBtn.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (this.activeTab?.engine === "dsh") return;
       const menu = new Menu();
       menu.addItem((item: any) => {
         item.setTitle(isZh ? "打开历史会话保存目录" : "Open history sessions directory")
@@ -923,9 +948,15 @@ export class PiAgentView extends ItemView {
     const footerLeft = footer.createDiv("pi-agent-input-footer-left");
     
     // 0. Engine Selector Container
-    this.footerEngineSelector = footerLeft.createDiv("pi-agent-engine-selector");
-    const footerEngineBtn = this.footerEngineSelector.createDiv("pi-agent-engine-btn");
-    this.footerEngineLabel = footerEngineBtn.createSpan("pi-agent-engine-label");
+    const footerEngineSelector = footerLeft.createDiv("pi-agent-engine-selector");
+    const footerEngineBtn = footerEngineSelector.createEl("button", {
+      cls: "pi-agent-engine-btn",
+      attr: { type: "button", "aria-haspopup": "menu" },
+    });
+    this.footerEngineButton = footerEngineBtn;
+    footerEngineBtn.createSpan({ cls: "pi-agent-engine-icon", attr: { "aria-hidden": "true" } });
+    footerEngineBtn.createSpan("pi-agent-engine-name");
+    footerEngineBtn.createSpan("pi-agent-engine-short-name");
     this.updateEngineDisplay();
 
     footerEngineBtn.onclick = (e) => {
@@ -1057,6 +1088,17 @@ export class PiAgentView extends ItemView {
     return this.tabs.find((tab) => tab.id === this.activeTabId) ?? null;
   }
 
+  getActiveDshModel(): PiModelFromClient | undefined {
+    const tab = this.activeTab;
+    return tab?.engine === "dsh" && tab.client?.isRunning() ? tab.piModelMeta ?? undefined : undefined;
+  }
+
+  private preferredEngine(engine = this.plugin.settings.defaultEngine): AgentEngine {
+    return engine === "dsh" ? "dsh"
+      : engine === "antigravity" && this.plugin.settings.enableAntigravity !== false ? "antigravity"
+      : "pi";
+  }
+
   private saveActiveComposerState(): void {
     const tab = this.activeTab;
     if (!tab) return;
@@ -1086,21 +1128,18 @@ export class PiAgentView extends ItemView {
 
     for (let i = 1; i <= count; i++) {
       const pTab = persisted[i - 1];
-      const defaultEngine = this.plugin.settings.enableAntigravity === false
-        ? "pi"
-        : (this.plugin.settings.defaultEngine || "pi");
-      const engine = this.plugin.settings.enableAntigravity === false
-        ? "pi"
-        : (pTab?.engine || defaultEngine);
+      const engine = this.preferredEngine(pTab?.engine);
       this.tabs.push({
         id: `tab-static-${i}`,
-        label: String(i),
+        label: pTab?.label === String(i) ? "" : (pTab?.label || ""),
+        showNumberOnly: pTab?.showNumberOnly === true,
+        pendingManualTitle: pTab?.pendingManualTitle,
         client: null,
         isStreaming: false,
         engine,
-        modelProvider: pTab?.modelProvider || (engine === "antigravity" ? "antigravity" : this.plugin.settings.provider),
-        modelId: pTab?.modelId || (engine === "antigravity" ? this.plugin.settings.agyModel : this.plugin.settings.modelId),
-        thinkingLevel: pTab?.thinkingLevel || (engine === "antigravity" ? this.plugin.settings.agyEffort : this.plugin.settings.thinkingLevel),
+        modelProvider: engine === "dsh" ? "dsh" : pTab?.modelProvider || (engine === "antigravity" ? "antigravity" : this.plugin.settings.provider),
+        modelId: pTab?.modelId || (engine === "dsh" ? "" : engine === "antigravity" ? this.plugin.settings.agyModel : this.plugin.settings.modelId),
+        thinkingLevel: pTab?.thinkingLevel || (engine === "dsh" ? "" : engine === "antigravity" ? this.plugin.settings.agyEffort : this.plugin.settings.thinkingLevel),
         sessionFile: pTab?.sessionFile,
         sessionId: pTab?.sessionId,
         restored: !!pTab?.sessionFile || !!pTab?.sessionId,
@@ -1124,18 +1163,16 @@ export class PiAgentView extends ItemView {
   }
 
   private async createAndSwitchTab(): Promise<void> {
-    const defaultEngine = this.plugin.settings.enableAntigravity === false
-      ? "pi"
-      : (this.plugin.settings.defaultEngine || "pi");
+    const defaultEngine = this.preferredEngine();
     const tab: ChatTab = {
       id: `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`,
       label: "",
       client: null,
       isStreaming: false,
       engine: defaultEngine,
-      modelProvider: defaultEngine === "antigravity" ? "antigravity" : this.plugin.settings.provider,
-      modelId: defaultEngine === "antigravity" ? this.plugin.settings.agyModel : this.plugin.settings.modelId,
-      thinkingLevel: defaultEngine === "antigravity" ? this.plugin.settings.agyEffort : this.plugin.settings.thinkingLevel,
+      modelProvider: defaultEngine === "dsh" ? "dsh" : defaultEngine === "antigravity" ? "antigravity" : this.plugin.settings.provider,
+      modelId: defaultEngine === "dsh" ? "" : defaultEngine === "antigravity" ? this.plugin.settings.agyModel : this.plugin.settings.modelId,
+      thinkingLevel: defaultEngine === "dsh" ? "" : defaultEngine === "antigravity" ? this.plugin.settings.agyEffort : this.plugin.settings.thinkingLevel,
       requiresBranchHistoryRpc: false,
     };
     this.saveActiveComposerState();
@@ -1147,29 +1184,173 @@ export class PiAgentView extends ItemView {
     await this.persistSessionTabs();
   }
 
-  private renderTabs(): void {
+  private renderTabs(revealActive = false): void {
     if (!this.sessionTabsEl) return;
-    this.sessionTabsEl.empty();
+    const previousScroll = this.sessionTabsEl.scrollLeft;
+    const focused = this.sessionTabsEl.ownerDocument.activeElement;
+    for (const [tab, button] of this.tabButtons) {
+      if (this.tabs.includes(tab) && button.parentElement === this.sessionTabsEl) continue;
+      button.remove();
+      this.tabButtons.delete(tab);
+    }
     const isZh = this.plugin.settings.language === "zh";
     
-    // 1. 渲染固定选项卡 1, 2, 3
+    let activeButton: HTMLButtonElement | undefined;
     for (let index = 0; index < this.tabs.length; index++) {
       const tab = this.tabs[index];
-      const tabEl = this.sessionTabsEl.createSpan({
-        cls: `pi-agent-session-tab ${tab.id === this.activeTabId ? "is-active" : ""}`,
-        attr: { title: isZh ? `会话卡 ${index + 1}` : `Session ${index + 1}` },
-      });
-      tabEl.createSpan({ text: String(index + 1), cls: "pi-agent-session-tab-label" });
-      tabEl.onclick = () => this.runAsync(() => this.switchToTab(tab.id));
-      
-      // 选项卡右键功能：直接关闭，无需二级菜单
-      tabEl.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.runAsync(() => this.closeTab(tab.id));
-      });
+      const isActive = tab.id === this.activeTabId;
+      const awaitingInput = tab.pendingUIRequests?.some(request => request.client === tab.client);
+      const state = awaitingInput ? "attention" : tab.activityNotice === "error" ? "error" : tab.isStreaming ? "streaming" : tab.activityNotice;
+      const status = state === "attention" ? (isZh ? "等待你处理" : "Waiting for your input")
+        : state === "error" ? (isZh ? "出错" : "Error")
+        : state === "streaming" ? (isZh ? "生成中" : "Generating")
+        : state === "completed" ? (isZh ? "后台已完成" : "Completed in background") : "";
+      const savedTitle = tab.engine === "dsh" && tab.sessionId
+        ? this.getSessionTitle(`dsh:${tab.sessionId}`)
+        : tab.engine === "antigravity" && tab.sessionId
+        ? this.getAgySessionTitle(tab.sessionId)
+        : tab.sessionFile ? this.getSessionTitle(tab.sessionFile) : undefined;
+      const sessionLabel = (tab.pendingManualTitle || savedTitle || tab.label).replace(/\s+/g, " ").trim();
+      const title = `${isZh ? `会话卡 ${index + 1}` : `Session ${index + 1}`}${sessionLabel ? ` · ${sessionLabel}` : ""}${status ? ` · ${status}` : ""}`;
+      let tabEl = this.tabButtons.get(tab);
+      if (!tabEl) {
+        tabEl = this.sessionTabsEl.createEl("button", { attr: { type: "button" } });
+        this.tabButtons.set(tab, tabEl);
+        tabEl.createSpan({ cls: "pi-agent-session-tab-label" });
+        tabEl.createSpan({ cls: "pi-agent-session-tab-title", attr: { dir: "auto" } });
+        tabEl.createSpan({ cls: "pi-agent-session-tab-indicator", attr: { "aria-hidden": "true" } });
+        tabEl.onclick = () => this.runAsync(() => this.switchToTab(tab.id));
+        tabEl.addEventListener("contextmenu", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.showTabMenu(tab, e);
+        });
+        const button = tabEl;
+        tabEl.addEventListener("keydown", (event) => this.handleTabKeydown(event, tab, button));
+      }
+      const currentAtIndex = this.sessionTabsEl.children.item(index);
+      if (currentAtIndex !== tabEl) this.sessionTabsEl.insertBefore(tabEl, currentAtIndex);
+      tabEl.className = `pi-agent-session-tab ${isActive ? "is-active" : ""}${state ? ` is-${state}` : ""}`;
+      tabEl.setAttribute("title", title);
+      tabEl.setAttribute("aria-label", title);
+      tabEl.setAttribute("aria-pressed", String(isActive));
+      const [numberEl, titleEl, indicator] = Array.from(tabEl.children) as HTMLElement[];
+      numberEl.textContent = String(index + 1);
+      titleEl.textContent = sessionLabel;
+      titleEl.toggleClass("pi-agent-hidden", !isActive || !sessionLabel || !!tab.showNumberOnly);
+      indicator.toggleClass("pi-agent-hidden", !state);
+      if (isActive) activeButton = tabEl;
     }
+    if (focused && this.sessionTabsEl.contains(focused) && this.sessionTabsEl.ownerDocument.activeElement !== focused) {
+      (focused as HTMLElement).focus({ preventScroll: true });
+    }
+    this.sessionTabsEl.scrollLeft = previousScroll;
+    if (revealActive && activeButton) {
+      const viewport = this.sessionTabsEl.getBoundingClientRect();
+      const badge = activeButton.getBoundingClientRect();
+      if (badge.left < viewport.left) this.sessionTabsEl.scrollLeft += badge.left - viewport.left;
+      else if (badge.right > viewport.right) this.sessionTabsEl.scrollLeft += badge.right - viewport.right;
+    }
+  }
 
+  private handleTabKeydown(event: KeyboardEvent, tab: ChatTab, button: HTMLButtonElement): void {
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      event.preventDefault();
+      this.showTabMenu(tab);
+      return;
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const index = this.tabs.indexOf(tab);
+    let next: ChatTab | undefined;
+    if (event.key === "ArrowLeft") next = this.tabs[index - 1];
+    else if (event.key === "ArrowRight") next = this.tabs[index + 1];
+    else if (event.key === "Home") next = this.tabs[0];
+    else if (event.key === "End") next = this.tabs[this.tabs.length - 1];
+    else return;
+    event.preventDefault();
+    if (next) this.tabButtons.get(next)?.focus();
+    else button.focus();
+  }
+
+  private showTabMenu(tab: ChatTab, event?: MouseEvent): void {
+    const isZh = this.plugin.settings.language === "zh";
+    const menu = new Menu();
+    menu.addItem((item) => item
+      .setTitle(isZh ? "重命名标签页…" : "Rename tab…")
+      .setIcon("pencil")
+      .onClick(() => this.runAsync(() => this.renameTab(tab))));
+    menu.addItem((item) => item
+      .setTitle(isZh ? "显示编号" : "Show number only")
+      .setChecked(tab.showNumberOnly === true)
+      .onClick(() => this.runAsync(async () => {
+        if (!this.tabs.includes(tab)) return;
+        tab.showNumberOnly = !tab.showNumberOnly;
+        this.renderTabs(true);
+        await this.persistSessionTabs();
+      })));
+
+    const index = this.tabs.indexOf(tab);
+    if (index > 0) {
+      menu.addItem((item) => item
+        .setTitle(isZh ? "向左移动" : "Move left")
+        .setIcon("arrow-left")
+        .onClick(() => this.runAsync(() => this.moveTab(tab, -1))));
+    }
+    if (index >= 0 && index < this.tabs.length - 1) {
+      menu.addItem((item) => item
+        .setTitle(isZh ? "向右移动" : "Move right")
+        .setIcon("arrow-right")
+        .onClick(() => this.runAsync(() => this.moveTab(tab, 1))));
+    }
+    menu.addSeparator();
+    menu.addItem((item) => item
+      .setTitle(isZh ? "关闭标签页" : "Close tab")
+      .setIcon("x")
+      .onClick(() => this.runAsync(() => this.closeTab(tab.id))));
+    if (event) menu.showAtMouseEvent(event);
+    else {
+      const button = this.tabButtons.get(tab);
+      if (!button) return;
+      const rect = button.getBoundingClientRect();
+      menu.showAtPosition({ x: rect.left, y: rect.bottom }, button.ownerDocument);
+    }
+  }
+
+  private async moveTab(tab: ChatTab, direction: -1 | 1): Promise<void> {
+    const index = this.tabs.indexOf(tab);
+    const destination = index + direction;
+    if (index < 0 || destination < 0 || destination >= this.tabs.length) return;
+    this.tabs.splice(index, 1);
+    this.tabs.splice(destination, 0, tab);
+    this.renderTabs(true);
+    await this.persistSessionTabs();
+  }
+
+  private async renameTab(tab: ChatTab): Promise<void> {
+    if (!this.tabs.includes(tab)) return;
+    const isZh = this.plugin.settings.language === "zh";
+    const { engine, sessionFile, sessionId, client } = tab;
+    const savedTitle = engine === "dsh" && sessionId
+      ? this.getSessionTitle(`dsh:${sessionId}`)
+      : engine === "antigravity" && sessionId
+      ? this.getAgySessionTitle(sessionId)
+      : sessionFile ? this.getSessionTitle(sessionFile) : undefined;
+    const value = await new Promise<string | null>((resolve) => {
+      new PiAgentEditorModal(
+        this.app,
+        isZh ? "重命名标签页" : "Rename tab",
+        tab.pendingManualTitle || savedTitle || tab.label,
+        resolve
+      ).open();
+    });
+    const title = value?.replace(/\s+/g, " ").trim();
+    if (!title || this.viewClosed || !this.tabs.includes(tab) ||
+        tab.engine !== engine || tab.sessionFile !== sessionFile ||
+        tab.sessionId !== sessionId || tab.client !== client) return;
+
+    tab.pendingManualTitle = title;
+    await this.persistAutoSessionTitle(tab, title);
+    if (this.isHistoryOpen) await this.renderHistoryPanel();
   }
 
   private async resetTabSession(tab: ChatTab): Promise<void> {
@@ -1183,8 +1364,10 @@ export class PiAgentView extends ItemView {
     tab.sessionFile = undefined;
     tab.sessionId = undefined;
     tab.restored = false;
+    tab.activityNotice = undefined;
+    tab.pendingManualTitle = undefined;
     tab.requiresBranchHistoryRpc = false;
-    tab.label = tab.id.split("-").pop() || "Tab";
+    tab.label = "";
     
     if (tab.id === this.activeTabId) {
       if (this.chatContainer) this.chatContainer.empty();
@@ -1211,6 +1394,8 @@ export class PiAgentView extends ItemView {
     this.saveActiveComposerState();
     const switchSeq = ++this.tabSwitchSeq;
     this.activeTabId = tab.id;
+    tab.activityNotice = undefined;
+    if (this.isHistoryOpen) void this.renderHistoryPanel();
     this.client = tab.client;
     this.updateEngineDisplay();
     this.restoreComposerState(tab);
@@ -1220,7 +1405,8 @@ export class PiAgentView extends ItemView {
     this.availableCommands = [...PIMATE_BUILTIN_COMMANDS];
     this.commandCatalogClient = null;
     this.isStreaming = tab.isStreaming;
-    this.renderTabs();
+    this.renderTabs(true);
+    this.showPendingExtensionRequest();
     this.resetActiveRenderState();
     if (this.chatContainer) this.chatContainer.empty();
     this.renderedMessages = [];
@@ -1233,7 +1419,7 @@ export class PiAgentView extends ItemView {
     // Show an already-running Pi tab before waiting for preference/state RPCs.
     const cachedClient = tab.client;
     const snapshot = tab.historySnapshot;
-    const canShowSnapshot = tab.engine !== "antigravity" && !tab.isStreaming &&
+    const canShowSnapshot = (!tab.engine || tab.engine === "pi") && !tab.isStreaming &&
       !!cachedClient?.isRunning() && snapshot?.client === cachedClient &&
       snapshot.sessionFile === tab.sessionFile && snapshot.sessionId === tab.sessionId &&
       (!tab.sessionFile || this.isSessionFileInCurrentWorkspace(tab.sessionFile));
@@ -1267,6 +1453,7 @@ export class PiAgentView extends ItemView {
       this.updateButtons();
       return;
     }
+    if (tab.engine === "dsh" && this.isHistoryOpen) void this.renderHistoryPanel();
     if (tab.engine === "antigravity" && previousTab !== tab) {
       // AGY clients stay alive with their tabs. Re-read the native transcript
       // after a real tab change so a result flushed while another tab was
@@ -1284,7 +1471,7 @@ export class PiAgentView extends ItemView {
     // entry-tree RPC; asking it for one only adds a failed round trip before
     // its transcript-backed history is loaded.
     await this.loadMessages({
-      forceRpc: tab.engine !== "antigravity",
+      forceRpc: !tab.engine || tab.engine === "pi",
       expectedTab: tab,
       expectedClient: client,
       expectedSwitchSeq: switchSeq,
@@ -1303,6 +1490,7 @@ export class PiAgentView extends ItemView {
     const index = this.tabs.findIndex((tab) => tab.id === tabId);
     if (index === -1) return;
     const [tab] = this.tabs.splice(index, 1);
+    if (tab.client) this.clearExtensionRequests(tab, tab.client);
     await tab.client?.destroy();
     tab.client = null;
 
@@ -1401,20 +1589,30 @@ export class PiAgentView extends ItemView {
         tab.historySnapshot = undefined;
       }
       this.recordTabRuntimeState(tab, event);
+      if (event.type === "extension_ui_request" && this.queueExtensionRequest(tab, client, event)) return;
+      if (event.type === "extension_ui_cancelled" && typeof event.id === "string") {
+        this.clearExtensionRequests(tab, client, event.id);
+        return;
+      }
+      if (event.type === "agent_settled") this.clearExtensionRequests(tab, client);
       if (this.activeTabId !== tab.id) return;
       this.handleEvent(event, tab);
     });
 
     client.on("error", (err: Error) => {
       if (!ownsClient()) return;
+      tab.activityNotice = "error";
+      this.renderTabs();
       if (this.activeTabId === tab.id) this.setStatus(`❌ Error: ${err.message}`, "error");
     });
 
     client.on("close", () => {
       if (!ownsClient()) return;
+      this.clearExtensionRequests(tab, client);
       tab.isStreaming = false;
+      this.renderTabs();
       if (this.activeTabId === tab.id) {
-        const engineLabel = client.engine === "antigravity" ? "Antigravity CLI" : "Pi process";
+        const engineLabel = client.engine === "dsh" ? "DSH" : client.engine === "antigravity" ? "Antigravity CLI" : "Pi process";
         this.setStatus(`⚠️ ${engineLabel} disconnected`, "warning");
         this.isStreaming = false;
         this.updateButtons();
@@ -1429,6 +1627,8 @@ export class PiAgentView extends ItemView {
       }
       if (client.engine === "antigravity") {
         tab.sessionId = (client as AgyAgentClient).getConversationId() || tab.sessionId;
+      } else if (client instanceof DshAgentClient) {
+        tab.sessionId = client.getConversationId();
       } else if (tab.sessionFile) {
         const result = await client.switchSession(tab.sessionFile);
         if (!result.success || (result.data as any)?.cancelled) {
@@ -1447,7 +1647,7 @@ export class PiAgentView extends ItemView {
       }
     } catch (err) {
       if (ownsClient() && this.activeTabId === tab.id) {
-        const engineLabel = client.engine === "antigravity" ? "Antigravity CLI" : "pi";
+        const engineLabel = client.engine === "dsh" ? "DSH" : client.engine === "antigravity" ? "Antigravity CLI" : "pi";
         this.setStatus(
           `❌ Failed to start ${engineLabel}: ${(err as Error).message}`,
           "error"
@@ -1466,9 +1666,9 @@ export class PiAgentView extends ItemView {
     const vaultBasePath =
       adapter instanceof FileSystemAdapter ? adapter.getBasePath() : undefined;
 
-    let engine = tab?.engine || settings.defaultEngine || "antigravity";
-    if (settings.enableAntigravity === false) {
-      engine = "pi";
+    const engine = this.preferredEngine(tab?.engine);
+    if (engine === "dsh") {
+      return new DshAgentClient({ cliPath: settings.dshPath, cwd: vaultBasePath || "", sessionId: tab?.sessionId });
     }
 
     if (engine === "antigravity") {
@@ -1558,6 +1758,10 @@ export class PiAgentView extends ItemView {
 
   private async applyTabRuntimePreferences(tab: ChatTab): Promise<void> {
     if (!tab.client) return;
+    if (tab.client.engine === "dsh") {
+      await this.syncTabStateFromPi(tab);
+      return;
+    }
     try {
       if (tab.modelProvider && tab.modelId) {
         await tab.client.setModel(tab.modelProvider, tab.modelId);
@@ -1752,6 +1956,10 @@ export class PiAgentView extends ItemView {
       tab.piModelMeta = state.model;
       tab.modelProvider = state.model.provider;
       tab.modelId = state.model.id;
+    } else if (tab.engine === "dsh") {
+      tab.piModelMeta = null;
+      tab.modelProvider = "dsh";
+      tab.modelId = "";
     }
     if (typeof state.isCompacting === "boolean") {
       tab.isCompacting = state.isCompacting;
@@ -1763,7 +1971,7 @@ export class PiAgentView extends ItemView {
     if (typeof state.sessionId === "string") tab.sessionId = state.sessionId;
     if (typeof state.thinkingLevel === "string") {
       tab.thinkingLevel = state.thinkingLevel;
-    } else if (state.thinkingLevel == null && tab.piModelMeta?.reasoning === false) {
+    } else if (tab.engine === "dsh" || (state.thinkingLevel == null && tab.piModelMeta?.reasoning === false)) {
       // Reasoning-off models may report no level at all; clear stale values.
       tab.thinkingLevel = "";
     }
@@ -1788,7 +1996,7 @@ export class PiAgentView extends ItemView {
       modelChanged &&
       tab.modelProvider &&
       tab.modelId &&
-      tab === this.activeTab
+      tab === this.activeTab && tab.engine !== "dsh"
     ) {
       if (tab.engine === "antigravity") {
         this.plugin.settings.agyModel = tab.modelId;
@@ -1801,7 +2009,7 @@ export class PiAgentView extends ItemView {
     if (
       levelChanged &&
       tab.thinkingLevel !== undefined &&
-      tab === this.activeTab
+      tab === this.activeTab && tab.engine !== "dsh"
     ) {
       if (tab.engine === "antigravity") {
         this.plugin.settings.agyEffort = tab.thinkingLevel as any;
@@ -1815,6 +2023,10 @@ export class PiAgentView extends ItemView {
     if (modelChanged || levelChanged) {
       void this.persistSessionTabs();
       if (settingsChanged) void this.plugin.saveSettings();
+      if (tab.engine === "dsh" && tab === this.activeTab) {
+        this.renderActiveTabModelAndEffort();
+        return;
+      }
       if (
         modelChanged &&
         tab.modelProvider &&
@@ -1859,6 +2071,8 @@ export class PiAgentView extends ItemView {
     switch (event.type) {
       case "agent_start":
         tab.isStreaming = true;
+        tab.activityNotice = undefined;
+        this.renderTabs();
         break;
       case "agent_end":
         // A run can end while another queued run is about to start. Pi only
@@ -1866,7 +2080,17 @@ export class PiAgentView extends ItemView {
         break;
       case "agent_settled":
         tab.isStreaming = false;
+        if (this.activeTabId !== tab.id && tab.activityNotice !== "error") tab.activityNotice = "completed";
+        this.renderTabs();
         break;
+      case "message_update": {
+        const delta = event.assistantMessageEvent as AssistantMessageEvent | undefined;
+        if (delta?.type === "error" && delta.errorCategory !== "cancelled") {
+          tab.activityNotice = "error";
+          this.renderTabs();
+        }
+        break;
+      }
       case "compaction_start":
         tab.isCompacting = true;
         break;
@@ -1950,7 +2174,7 @@ export class PiAgentView extends ItemView {
         // A hard steer immediately follows this settled event with a fresh
         // prompt. Reloading history or starting Smart Review in between would
         // race that replacement prompt and can revive the old direction.
-        if (!this.hardSteerInFlight) {
+        if (!this.hardSteerInFlight && event.preserveDisplayedMessages !== true) {
           void this.refreshForkMessagesAndReloadHistory();
           void this.maybeAutoContinueSmartReview(tab || undefined);
         }
@@ -2772,77 +2996,95 @@ export class PiAgentView extends ItemView {
     this.renderActiveTabRuntimeStatus();
   }
 
-  private handleExtensionUIRequest(event: RpcEvent): void {
-    const id = event.id as string;
-    const method = event.method as string;
-
-    if (method === "confirm") {
-      const title = event.title as string;
-      const message = event.message as string;
-      new PiAgentConfirmModal(this.app, title, message, (confirmed) => {
-        this.client?.sendUIResponse(id, { confirmed });
-      }).open();
-    } else if (method === "select") {
-      const title = event.title as string;
-      const options = event.options as string[];
-      new PiAgentSelectModal(this.app, title, options, (value) => {
-        if (value) this.client?.sendUIResponse(id, { value });
-        else this.client?.sendUIResponse(id, { cancelled: true });
-      }).open();
-    } else if (method === "input") {
-      const title = event.title as string;
-      const placeholder = event.placeholder as string;
-      new PiAgentInputModal(this.app, title, placeholder || "", (value) => {
-        if (value !== null) this.client?.sendUIResponse(id, { value });
-        else this.client?.sendUIResponse(id, { cancelled: true });
-      }).open();
-    } else if (method === "editor") {
-      // Open in a new note for editing
-      const title = event.title as string;
-      const prefill = event.prefill as string;
-      this.openEditorModal(id, title, prefill);
-    } else {
-      // notify, setStatus, setWidget, setTitle, set_editor_text are fire-and-forget
-      if (method === "notify") {
-        new Notice(
-          `🔔 ${(event.message as string) || ""}`
-        );
-      } else if (method === "setStatus") {
-        const statusText = typeof event.statusText === "string" ? event.statusText.trim() : "";
-        if (statusText) {
-          this.setStatus(statusText, "thinking");
-        } else {
-          this.renderActiveTabRuntimeStatus();
-        }
-      } else if (method === "set_editor_text") {
-        if (this.inputEl && typeof event.text === "string") {
-          this.inputEl.value = event.text;
-          if (this.activeTab) this.activeTab.draft = event.text;
-          this.resizeInputEl();
-          this.updateButtons();
-        }
-      } else if (method === "setWidget") {
-        console.log("[pimate] setWidget event received:", event);
-        const widgetKey = event.widgetKey as string;
-        const widgetLines = event.widgetLines as string[] | undefined;
-        this.updateWidget(widgetKey, widgetLines);
-      }
-    }
+  private queueExtensionRequest(tab: ChatTab, client: AgentClient, event: RpcEvent): boolean {
+    if (!["confirm", "select", "input", "editor"].includes(String(event.method))) return false;
+    if (typeof event.id !== "string") return true;
+    const requests = tab.pendingUIRequests ??= [];
+    if (requests.some(request => request.client === client && request.event.id === event.id)) return true;
+    requests.push({ client, event });
+    this.renderTabs();
+    this.showPendingExtensionRequest();
+    return true;
   }
 
-  private async openEditorModal(
-    id: string,
-    title: string,
-    prefill: string
-  ): Promise<void> {
-    const value = await new Promise<string | null>((resolve) => {
-      new PiAgentEditorModal(this.app, title, prefill || "", resolve).open();
-    });
+  private clearExtensionRequests(tab: ChatTab, client: AgentClient, id?: string): void {
+    if (!tab.pendingUIRequests?.length) return;
+    const removed = tab.pendingUIRequests.filter(request => request.client === client &&
+      (id === undefined || request.event.id === id));
+    if (!removed.length) return;
+    tab.pendingUIRequests = tab.pendingUIRequests.filter(request => !removed.includes(request));
+    const current = this.extensionModal;
+    if (current?.tab === tab && current.client === client &&
+      (id === undefined || current.eventId === id)) current.modal.close();
+    this.renderTabs();
+  }
 
-    if (value === null) {
-      this.client?.sendUIResponse(id, { cancelled: true });
-    } else {
-      this.client?.sendUIResponse(id, { value });
+  private showPendingExtensionRequest(): void {
+    const tab = this.activeTab;
+    if (this.viewClosed || !tab || this.extensionModal) return;
+    const request = tab.pendingUIRequests?.find(item => item.client === tab.client);
+    if (!request) return;
+    const { client, event } = request;
+    const finish = (response: Record<string, unknown>) => {
+      if (this.extensionModal?.modal === modal) this.extensionModal = undefined;
+      const pending = tab.pendingUIRequests;
+      const index = pending?.indexOf(request) ?? -1;
+      if (pending && index >= 0) {
+        pending.splice(index, 1);
+        if (!this.viewClosed && this.tabs.includes(tab) && tab.client === client) {
+          client.sendUIResponse(event.id as string, response);
+        }
+        this.renderTabs();
+      }
+      queueMicrotask(() => this.showPendingExtensionRequest());
+    };
+    const finishValue = (value: string | null) =>
+      finish(value === null ? { cancelled: true } : { value });
+    const title = String(event.title ?? "");
+    let modal: Modal;
+    switch (event.method) {
+      case "confirm":
+        modal = new PiAgentConfirmModal(
+          this.app, title, String(event.message ?? ""),
+          confirmed => finish({ confirmed }), event.allowEnabled !== false
+        );
+        break;
+      case "select":
+        modal = new PiAgentSelectModal(
+          this.app,
+          title,
+          Array.isArray(event.options) ? event.options.filter((option): option is string => typeof option === "string") : [],
+          finishValue
+        );
+        break;
+      case "input":
+        modal = new PiAgentInputModal(this.app, title, String(event.placeholder ?? ""), finishValue);
+        break;
+      default:
+        modal = new PiAgentEditorModal(this.app, title, String(event.prefill ?? ""), finishValue);
+    }
+    this.extensionModal = { modal, tab, client, eventId: event.id as string };
+    modal.open();
+  }
+
+  private handleExtensionUIRequest(event: RpcEvent): void {
+    const method = event.method;
+    if (method === "notify") {
+      new Notice(`🔔 ${(event.message as string) || ""}`);
+    } else if (method === "setStatus") {
+      const statusText = typeof event.statusText === "string" ? event.statusText.trim() : "";
+      if (statusText) this.setStatus(statusText, "thinking");
+      else this.renderActiveTabRuntimeStatus();
+    } else if (method === "set_editor_text") {
+      if (this.inputEl && typeof event.text === "string") {
+        this.inputEl.value = event.text;
+        if (this.activeTab) this.activeTab.draft = event.text;
+        this.resizeInputEl();
+        this.updateButtons();
+      }
+    } else if (method === "setWidget") {
+      console.log("[pimate] setWidget event received:", event);
+      this.updateWidget(event.widgetKey as string, event.widgetLines as string[] | undefined);
     }
   }
 
@@ -2883,8 +3125,8 @@ export class PiAgentView extends ItemView {
 
   private async refreshForkMessagesAndReloadHistory(): Promise<void> {
     const tab = this.activeTab;
-    if (tab?.engine === "antigravity") {
-      // Antigravity streams live into chatContainer without Pi fork metadata.
+    if (tab?.engine === "antigravity" || tab?.engine === "dsh") {
+      // Antigravity and DSH stream live into chatContainer without Pi fork metadata.
       // Retain live DOM so turn completion does not wipe the displayed message.
       return;
     }
@@ -3501,7 +3743,11 @@ export class PiAgentView extends ItemView {
     const empty = this.chatContainer.createDiv("pi-agent-empty-state");
     empty.createDiv({ text: "π", cls: "pi-agent-empty-logo" });
     empty.createDiv({ text: "Pimate", cls: "pi-agent-empty-title" });
-    empty.createDiv({ text: "Ask Pi to read, write, explain, or refactor your vault.", cls: "pi-agent-empty-subtitle" });
+    const isZh = this.plugin.settings.language === "zh";
+    empty.createDiv({
+      text: isZh ? "让智能体阅读、整理或修改你的笔记。" : "Ask your agent to read, organize, or edit your notes.",
+      cls: "pi-agent-empty-subtitle",
+    });
     const prompts = empty.createDiv("pi-agent-empty-prompts");
     for (const prompt of [
       "总结当前笔记",
@@ -3704,6 +3950,10 @@ export class PiAgentView extends ItemView {
     const engine = tab?.engine || this.plugin.settings.defaultEngine || "pi";
     const isAgy = engine === "antigravity";
 
+    if (engine === "dsh") {
+      this.renderTopbarQuotaBadge(null);
+      return;
+    }
     if (isAgy) {
       const modelId = tab?.modelId || this.plugin.settings.agyModel || "gemini-3.8-flash-high";
       const cached = AgyAgentClient.getCachedQuotaStatus();
@@ -3791,6 +4041,17 @@ export class PiAgentView extends ItemView {
     const tab = this.activeTab;
     if (!tab) return;
     this.updateEngineDisplay();
+    this.smartReviewToggleEl?.toggleClass("pi-agent-hidden", tab.engine === "dsh");
+    if (tab.engine === "dsh") {
+      const name = tab.piModelMeta?.name || "DSH";
+      this.footerModelLabel?.setText(name);
+      this.footerModelLabel?.setAttribute("title", name);
+      this.effortSelector?.toggleClass("pi-agent-hidden", tab.piModelMeta?.reasoning !== true);
+      this.footerEffortCurrent?.setText(this.getThinkingLevelLabel(tab.thinkingLevel || ""));
+      void this.refreshTopbarQuota();
+      return;
+    }
+    this.effortSelector?.removeClass("pi-agent-hidden");
     const isAgy = (tab.engine || this.plugin.settings.defaultEngine) === "antigravity";
     const provider = tab.modelProvider || (isAgy ? "antigravity" : (this.plugin.settings.provider || ""));
     const modelId = tab.modelId || (isAgy ? (this.plugin.settings.agyModel || "gemini-3.8-flash-high") : (this.plugin.settings.modelId || ""));
@@ -4197,7 +4458,7 @@ export class PiAgentView extends ItemView {
     // a new message, preserving its conversation ID and avoiding background
     // work after an error.
     if (!client.isRunning()) {
-      if (client.engine !== "antigravity" || tab.isStreaming) {
+      if ((client.engine !== "antigravity" && client.engine !== "dsh") || tab.isStreaming) {
         new Notice(
           getPimateUiText(this.plugin.settings.language, "conversationNotReady")
         );
@@ -4206,13 +4467,13 @@ export class PiAgentView extends ItemView {
       const isZh = this.plugin.settings.language !== "en";
       try {
         this.setStatus(
-          isZh ? "↻ 正在恢复 AGY 会话…" : "↻ Restoring AGY session…",
+          isZh ? "↻ 正在恢复会话…" : "↻ Restoring session…",
           "thinking"
         );
         await client.start();
       } catch (err) {
         this.setStatus(
-          `❌ ${isZh ? "无法恢复 AGY 会话：" : "Could not restore AGY session: "}${(err as Error).message}`,
+          `❌ ${isZh ? "无法恢复会话：" : "Could not restore session: "}${(err as Error).message}`,
           "error"
         );
         return;
@@ -4236,6 +4497,21 @@ export class PiAgentView extends ItemView {
     const contextPrefix = this.buildContextPrefix();
     const images = this.getImagePayloads();
     const builtinCommand = this.parsePimateBuiltinCommand(rawMessage);
+    if (client instanceof DshAgentClient) {
+      const isZh = this.plugin.settings.language === "zh";
+      if (tab.isStreaming || client.isSwitchingSession()) {
+        new Notice(isZh ? "请等待 DSH 完成本轮回复，或先停止回复。" : "Wait for the DSH response to finish or stop it first.");
+        return;
+      }
+      if (images.length && !client.supportsImages()) {
+        new Notice(isZh ? "当前 DSH 配置不支持图片输入。" : "The current DSH configuration does not support images.");
+        return;
+      }
+      if (rawMessage.startsWith("!")) {
+        new Notice(isZh ? "DSH 不支持直接执行 ! 命令。" : "Direct ! commands are unavailable in DSH.");
+        return;
+      }
+    }
     if (builtinCommand) {
       this.inputEl.value = "";
       this.inputEl.setCssProps({ height: "auto" });
@@ -4369,7 +4645,7 @@ export class PiAgentView extends ItemView {
     const systemPrompt = (this.plugin.settings.systemPrompt || "").trim();
     if (systemPrompt) systemInstructions.push(systemPrompt);
 
-    const smartReviewPrompt = this.getSmartReviewPrompt();
+    const smartReviewPrompt = this.activeTab?.engine === "dsh" ? "" : this.getSmartReviewPrompt();
     if (smartReviewPrompt) systemInstructions.push(smartReviewPrompt);
 
     if (systemInstructions.length === 0) return message;
@@ -4461,7 +4737,7 @@ export class PiAgentView extends ItemView {
     const tab = expectedTab || this.activeTab;
     const client = tab?.client;
     if (this.plugin.settings.smartReviewEnabled !== true) return;
-    if (!tab || !client) return;
+    if (!tab || !client || client.engine === "dsh") return;
     if (tab.isStreaming) return;
     if (tab.smartReviewOriginalGoal == null) return;
 
@@ -4750,7 +5026,7 @@ export class PiAgentView extends ItemView {
       title: this.getAgySessionTitle(conversationId),
       preview: seed,
     });
-    const pendingTitle = this.pendingAutoTitles.get(tab.id);
+    const pendingTitle = tab.pendingManualTitle || this.pendingAutoTitles.get(tab.id);
     if (pendingTitle) {
       await this.persistAutoSessionTitle(tab, pendingTitle);
       return;
@@ -4851,7 +5127,13 @@ export class PiAgentView extends ItemView {
   private maybeTitleActiveTab(seed: string): void {
     if (this.plugin.settings.autoNameSessions === false) return;
     const tab = this.activeTab;
-    if (!tab || this.titleGenRequested.has(tab.id)) return;
+    if (!tab || tab.pendingManualTitle || this.titleGenRequested.has(tab.id)) return;
+    if (tab.engine === "dsh") {
+      if (tab.sessionId && !this.hasSessionTitle(`dsh:${tab.sessionId}`)) {
+        void this.persistAutoSessionTitle(tab, this.fallbackSessionTitle(seed));
+      }
+      return;
+    }
     if (tab.engine === "antigravity") {
       const conversationId = this.getAgyConversationId(tab);
       if (conversationId && this.hasAgySessionTitle(conversationId)) return;
@@ -5011,10 +5293,12 @@ export class PiAgentView extends ItemView {
   }
 
   private async persistAutoSessionTitle(tab: ChatTab, title: string): Promise<void> {
+    const manualTitle = tab.pendingManualTitle;
+    if (manualTitle) title = manualTitle;
     if (tab.engine === "antigravity") {
       const conversationId = this.getAgyConversationId(tab);
       if (!conversationId || !this.isAgyConversationTrackedInCurrentVault(conversationId)) {
-        this.pendingAutoTitles.set(tab.id, title);
+        if (!manualTitle) this.pendingAutoTitles.set(tab.id, title);
         tab.label = title;
         this.renderTabs();
         await this.persistSessionTabs();
@@ -5022,7 +5306,7 @@ export class PiAgentView extends ItemView {
       }
 
       tab.sessionId = conversationId;
-      const existing = this.getAgySessionTitle(conversationId);
+      const existing = manualTitle ? undefined : this.getAgySessionTitle(conversationId);
       if (!existing) {
         if (!this.plugin.settings.agySessionTitles) this.plugin.settings.agySessionTitles = {};
         this.plugin.settings.agySessionTitles[
@@ -5033,20 +5317,32 @@ export class PiAgentView extends ItemView {
         title: existing || title,
       });
       this.pendingAutoTitles.delete(tab.id);
+      tab.pendingManualTitle = undefined;
       tab.label = existing || title;
       this.renderTabs();
       await this.persistSessionTabs();
       return;
     }
 
-    if (!tab.sessionFile) {
-      this.pendingAutoTitles.set(tab.id, title);
+    const titleKey = tab.engine === "dsh" && tab.sessionId ? `dsh:${tab.sessionId}` : tab.sessionFile;
+    if (!titleKey) {
+      if (manualTitle) {
+        tab.label = manualTitle;
+        this.renderTabs();
+        await this.persistSessionTabs();
+      } else {
+        this.pendingAutoTitles.set(tab.id, title);
+      }
       return;
     }
-    if (this.hasSessionTitle(tab.sessionFile)) return;
+    if (!manualTitle && this.hasSessionTitle(titleKey)) return;
     if (!this.plugin.settings.sessionTitles) this.plugin.settings.sessionTitles = {};
-    this.plugin.settings.sessionTitles[this.normalizeSessionTitleKey(tab.sessionFile)] = title;
-    await this.plugin.saveSettings();
+    this.plugin.settings.sessionTitles[this.normalizeSessionTitleKey(titleKey)] = title;
+    this.pendingAutoTitles.delete(tab.id);
+    tab.pendingManualTitle = undefined;
+    tab.label = title;
+    this.renderTabs();
+    await this.persistSessionTabs();
   }
 
   private async raceTitleFetch(
@@ -5188,7 +5484,11 @@ export class PiAgentView extends ItemView {
     tab.smartReviewContinues = 0;
     tab.smartReviewOriginalGoal = null;
     tab.client = null;
+    tab.label = "";
+    tab.pendingManualTitle = undefined;
     tab.isStreaming = false;
+    tab.activityNotice = undefined;
+    this.renderTabs();
 
     // 清除聊天框 DOM 状态
     if (this.chatContainer) this.chatContainer.empty();
@@ -5584,13 +5884,14 @@ export class PiAgentView extends ItemView {
   private async showResumeSelector(): Promise<void> {
     try {
       const isAgy = this.activeTab?.engine === "antigravity";
+      const isDsh = this.activeTab?.engine === "dsh";
       const sessions = await this.listResumeSessionsForActiveEngine();
       if (sessions.length === 0) {
         new Notice("No previous sessions found");
         return;
       }
       new ResumeSessionSuggestModal(this.app, sessions, async (session) => {
-        if (isAgy) {
+        if (isAgy || isDsh) {
           await this.openResumeSession(session);
           return;
         }
@@ -5598,7 +5899,7 @@ export class PiAgentView extends ItemView {
           if (action === "open") await this.openResumeSession(session);
           if (action === "delete") await this.deleteResumeSession(session);
         }).open();
-      }, isAgy ? "Resume which Antigravity conversation?" : "Resume which Pi session?").open();
+      }, isDsh ? "Resume which DSH session?" : isAgy ? "Resume which Antigravity conversation?" : "Resume which Pi session?").open();
     } catch (err) {
       new Notice(`Resume failed: ${(err as Error).message}`);
     }
@@ -5797,12 +6098,40 @@ export class PiAgentView extends ItemView {
     if (this.activeTab?.engine === "antigravity") {
       return (await this.listAgyHistoryBuckets()).current;
     }
+    if (this.activeTab?.engine === "dsh") {
+      const client = this.activeTab.client;
+      if (!(client instanceof DshAgentClient) || !client.isRunning()) return [];
+      return (await client.listNativeSessions()).map(({ sessionId: conversationId, title, updatedAt }) => ({
+        path: `dsh:${conversationId}`, engine: "dsh", conversationId, mtime: updatedAt ?? 0,
+        label: this.getSessionTitle(`dsh:${conversationId}`) || title || `DSH · ${conversationId.slice(0, 8)}`,
+      }));
+    }
 
     const directory = this.getSessionDirectory();
     return directory ? this.listResumeSessions(directory) : [];
   }
 
   private async openResumeSession(session: ResumeSessionItem): Promise<void> {
+    if (session.engine === "dsh") {
+      const tab = this.activeTab;
+      const client = tab?.client;
+      const id = session.conversationId;
+      if (!tab || !(client instanceof DshAgentClient) || !id || tab.isStreaming) return;
+      const existing = this.tabs.find(item => item.engine === "dsh" && item.sessionId === id);
+      if (existing) { await this.switchToTab(existing.id); return; }
+      const result = await client.switchSession(id);
+      if (!result.success) throw new Error(result.error || "Failed to resume DSH session.");
+      if (tab.client !== client || !this.tabs.includes(tab)) return;
+      tab.sessionId = id;
+      tab.label = session.label;
+      tab.restored = true;
+      tab.pendingManualTitle = undefined;
+      await this.syncTabStateFromPi(tab);
+      if (tab.client !== client || tab.sessionId !== id || !this.tabs.includes(tab)) return;
+      await this.persistSessionTabs();
+      if (tab === this.activeTab) await this.switchToTab(tab.id);
+      return;
+    }
     if (session.engine === "antigravity" || session.conversationId) {
       await this.openAgyResumeSession(session);
       return;
@@ -5839,12 +6168,15 @@ export class PiAgentView extends ItemView {
           return;
         }
         active.sessionFile = session.path;
+        active.label = session.label;
+        active.pendingManualTitle = undefined;
         active.sessionId = undefined;
         active.restored = true;
 
         await this.applyTabRuntimePreferences(active);
 
         await this.reloadAfterSessionRebind();
+        this.renderTabs();
         this.setStatus("Ready", "ok");
         this.updateButtons();
         await this.persistSessionTabs();
@@ -5861,6 +6193,8 @@ export class PiAgentView extends ItemView {
     }
 
     active.sessionFile = session.path;
+    active.label = session.label;
+    active.pendingManualTitle = undefined;
     active.sessionId = undefined;
     active.restored = true;
 
@@ -5930,11 +6264,14 @@ export class PiAgentView extends ItemView {
 
         active.sessionFile = undefined;
         active.sessionId = conversationId;
+        active.label = session.label;
+        active.pendingManualTitle = undefined;
         active.restored = true;
         this.client = active.client;
         await this.applyTabRuntimePreferences(active);
         await this.recordAgyConversationResume(conversationId, session.preview);
         await this.reloadAfterSessionRebind();
+        this.renderTabs();
         this.setStatus("Ready", "ok");
         this.updateButtons();
         await this.persistSessionTabs();
@@ -5955,6 +6292,8 @@ export class PiAgentView extends ItemView {
     }
     active.sessionFile = undefined;
     active.sessionId = conversationId;
+    active.label = session.label;
+    active.pendingManualTitle = undefined;
     active.restored = true;
     this.resetActiveRenderState();
     if (this.chatContainer) this.chatContainer.empty();
@@ -6258,6 +6597,13 @@ export class PiAgentView extends ItemView {
     note?: string;
   } {
     const isZh = this.plugin.settings.language === "zh";
+    if (tab?.engine === "dsh") {
+      return {
+        options: Object.entries(tab.piModelMeta?.thinkingLevelMap ?? {}).flatMap(([id, label]) =>
+          typeof label === "string" ? [{ id, name: label, desc: "" }] : []),
+        note: isZh ? "当前 DSH 模型未提供思考强度选项" : "This DSH model does not expose reasoning options",
+      };
+    }
     const isAgy = (tab?.engine || this.plugin.settings.defaultEngine) === "antigravity";
     const meta =
       tab?.piModelMeta ||
@@ -6396,20 +6742,17 @@ export class PiAgentView extends ItemView {
   }
 
   private async toggleHistoryPanel(): Promise<void> {
-    this.isHistoryOpen = !this.isHistoryOpen;
-    
-    this.historyBtnEl?.toggleClass("is-active", this.isHistoryOpen);
+    this.setHistoryPanelOpen(!this.isHistoryOpen);
+    if (this.isHistoryOpen) await this.renderHistoryPanel();
+  }
 
-    if (this.isHistoryOpen) {
-      if (this.chatContainer) this.chatContainer.addClass("pi-agent-hidden");
-      if (this.historyPanelEl) {
-        this.historyPanelEl.removeClass("pi-agent-hidden");
-        await this.renderHistoryPanel();
-      }
-    } else {
-      if (this.chatContainer) this.chatContainer.removeClass("pi-agent-hidden");
-      if (this.historyPanelEl) this.historyPanelEl.addClass("pi-agent-hidden");
-    }
+  private setHistoryPanelOpen(open: boolean): void {
+    this.isHistoryOpen = open;
+    if (!open) this.historyPanelRevision++;
+    this.historyBtnEl?.toggleClass("is-active", open);
+    this.historyBtnEl?.setAttribute("aria-expanded", String(open));
+    this.historyPanelEl?.toggleClass("pi-agent-hidden", !open);
+    this.historyPanelEl?.parentElement?.toggleClass("has-open-history", open);
   }
 
   private getShortPath(pathText: string): string {
@@ -6498,11 +6841,12 @@ export class PiAgentView extends ItemView {
 
   private async renderHistoryPanel(): Promise<void> {
     if (!this.historyPanelEl) return;
+    const revision = ++this.historyPanelRevision;
     this.historyPanelEl.empty();
 
     const isZh = this.plugin.settings.language === "zh";
     const header = this.historyPanelEl.createDiv("pi-agent-history-header");
-    header.createDiv({ text: "CONVERSATIONS", cls: "pi-agent-history-title" });
+    header.createDiv({ text: isZh ? "会话历史" : "Conversations", cls: "pi-agent-history-title" });
 
     try {
       const isAgy = this.activeTab?.engine === "antigravity";
@@ -6513,6 +6857,7 @@ export class PiAgentView extends ItemView {
       const sessions = agyBuckets
         ? agyBuckets[this.agyHistoryScope]
         : await this.listResumeSessionsForActiveEngine();
+      if (revision !== this.historyPanelRevision || this.viewClosed) return;
 
       if (agyBuckets) {
         const scopeRow = this.historyPanelEl.createDiv("pi-agent-history-scope");
@@ -6595,7 +6940,8 @@ export class PiAgentView extends ItemView {
           return;
         }
 
-        const currentConversationId = isAgy
+        const isDsh = this.activeTab?.engine === "dsh";
+        const currentConversationId = isDsh ? this.activeTab?.sessionId : isAgy
           ? this.activeTab?.sessionId ||
             (this.activeTab?.client?.engine === "antigravity"
               ? (this.activeTab.client as AgyAgentClient).getConversationId() || ""
@@ -6607,7 +6953,7 @@ export class PiAgentView extends ItemView {
 
         for (const session of filtered) {
           const sessionPath = session.path?.replace(/\\/g, "/").toLowerCase();
-          const isCurrentSession = isAgy
+          const isCurrentSession = isAgy || isDsh
             ? !!currentConversationId && session.conversationId === currentConversationId
             : !!currentSessionPath && sessionPath === currentSessionPath;
           const itemEl = listContainer.createDiv(
@@ -6626,7 +6972,7 @@ export class PiAgentView extends ItemView {
               text: "Current session",
               cls: "pi-agent-history-item-current",
             });
-          } else {
+          } else if (session.mtime > 0) {
             const timeText = this.formatHistoryTime(session.mtime);
             contentEl.createDiv({ text: timeText, cls: "pi-agent-history-item-time" });
           }
@@ -6667,11 +7013,12 @@ export class PiAgentView extends ItemView {
           itemEl.onclick = () => {
             this.runAsync(async () => {
               await this.openResumeSession(session);
-              this.isHistoryOpen = false;
-            if (this.chatContainer) this.chatContainer.removeClass("pi-agent-hidden");
-            this.historyPanelEl!.addClass("pi-agent-hidden");
-            const historyBtn = this.containerEl.querySelector(".pi-agent-mini-action.is-active");
-              historyBtn?.removeClass("is-active");
+              if (!this.isHistoryOpen || this.viewClosed) return;
+              if ((this.historyPanelEl?.parentElement?.clientWidth ?? 0) >= 720) {
+                await this.renderHistoryPanel();
+              } else {
+                this.setHistoryPanelOpen(false);
+              }
             });
           };
 
@@ -6700,7 +7047,7 @@ export class PiAgentView extends ItemView {
                   .onClick(runAgyScopeAction);
               });
             }
-            if (session.engine !== "antigravity") {
+            if (session.engine !== "antigravity" && session.engine !== "dsh") {
               menu.addItem((item: any) => {
                 item
                   .setTitle(isZh ? "删除此会话" : "Delete session")
@@ -6716,9 +7063,14 @@ export class PiAgentView extends ItemView {
         }
       };
 
-      searchInput.addEventListener("input", () => renderList(searchInput.value));
-      renderList();
+      searchInput.value = this.historySearchQuery;
+      searchInput.addEventListener("input", () => {
+        this.historySearchQuery = searchInput.value;
+        renderList(searchInput.value);
+      });
+      renderList(searchInput.value);
     } catch (err) {
+      if (revision !== this.historyPanelRevision || this.viewClosed) return;
       this.historyPanelEl.createDiv({
         text: `Failed to load: ${(err as Error).message}`,
         cls: "pi-agent-history-error",
@@ -6854,6 +7206,7 @@ export class PiAgentView extends ItemView {
   }
 
   private async deleteResumeSession(session: ResumeSessionItem): Promise<void> {
+    if (session.engine === "dsh") return;
     if (session.engine === "antigravity") {
       const isZh = this.plugin.settings.language === "zh";
       new Notice(
@@ -7193,7 +7546,7 @@ export class PiAgentView extends ItemView {
     if (this.chatContainer) this.chatContainer.empty();
     this.renderedMessages = [];
     this.activeBranchHistory = null;
-    await this.loadMessages({ forceRpc: tab.engine !== "antigravity" });
+    await this.loadMessages({ forceRpc: !tab.engine || tab.engine === "pi" });
     if (
       this.activeTab !== tab ||
       this.client !== client ||
@@ -8038,14 +8391,14 @@ export class PiAgentView extends ItemView {
     if (!tab || !data) return;
     if (typeof data.sessionFile === "string") tab.sessionFile = data.sessionFile;
     if (typeof data.sessionId === "string") tab.sessionId = data.sessionId;
-    const pendingTitle = this.pendingAutoTitles.get(tab.id);
+    const pendingTitle = tab.pendingManualTitle || this.pendingAutoTitles.get(tab.id);
     const agyConversationId = tab.engine === "antigravity" ? this.getAgyConversationId(tab) : "";
-    if (pendingTitle && (tab.sessionFile || agyConversationId)) {
+    if (pendingTitle && (tab.sessionFile || agyConversationId || (tab.engine === "dsh" && tab.sessionId))) {
       this.pendingAutoTitles.delete(tab.id);
       void this.persistAutoSessionTitle(tab, pendingTitle);
     }
     const maybeName = data.name || data.sessionName || data.title;
-    if (typeof maybeName === "string" && maybeName.trim()) {
+    if (!pendingTitle && typeof maybeName === "string" && maybeName.trim()) {
       tab.label = maybeName.trim().slice(0, 24);
       this.renderTabs();
     }
@@ -8054,6 +8407,8 @@ export class PiAgentView extends ItemView {
   private async persistSessionTabs(): Promise<void> {
     this.plugin.settings.sessionTabs = this.tabs.map((tab) => ({
       label: tab.label,
+      showNumberOnly: tab.showNumberOnly,
+      pendingManualTitle: tab.pendingManualTitle,
       sessionFile: tab.sessionFile,
       sessionId: tab.sessionId,
       engine: tab.engine,
@@ -8091,71 +8446,48 @@ export class PiAgentView extends ItemView {
   }
 
   private updateEngineDisplay(): void {
-    if (this.plugin.settings.enableAntigravity === false) {
-      if (this.footerEngineSelector) {
-        this.footerEngineSelector.setCssProps({ display: "none" });
-      }
-      return;
-    }
-    if (this.footerEngineSelector) {
-      this.footerEngineSelector.setCssProps({ display: "" });
-    }
-    if (!this.footerEngineLabel) return;
+    const button = this.footerEngineButton;
+    if (!button) return;
     const isZh = this.plugin.settings.language === "zh";
-    const engine = this.activeTab?.engine || this.plugin.settings.defaultEngine || "antigravity";
-    if (engine === "antigravity") {
-      this.footerEngineLabel.setText("✦ Antigravity");
-      this.footerEngineLabel.setAttribute(
-        "title",
-        isZh ? "当前引擎：Antigravity CLI (点击切换)" : "Engine: Antigravity CLI (Click to switch)"
-      );
-      this.footerEngineLabel.addClass("is-antigravity");
-      this.footerEngineLabel.removeClass("is-pi");
-    } else {
-      this.footerEngineLabel.setText("π Pi Agent");
-      this.footerEngineLabel.setAttribute(
-        "title",
-        isZh ? "当前引擎：Pi Coding Agent (点击切换)" : "Engine: Pi Coding Agent (Click to switch)"
-      );
-      this.footerEngineLabel.addClass("is-pi");
-      this.footerEngineLabel.removeClass("is-antigravity");
+    const brand = AGENT_BRANDS[this.preferredEngine(this.activeTab?.engine)];
+    const label = isZh ? `切换智能体（当前为 ${brand.fullName}）` : `Switch agent (current: ${brand.fullName})`;
+    const [icon, name, shortName] = button.children;
+    if (button.dataset.agentIcon !== brand.icon) {
+      setIcon(icon as HTMLElement, brand.icon);
+      button.dataset.agentIcon = brand.icon;
     }
+    name.textContent = brand.label;
+    shortName.textContent = brand.shortLabel;
+    button.setAttribute("title", label);
+    button.setAttribute("aria-label", label);
   }
 
   private toggleEngineMenu(anchorEl: HTMLElement): void {
-    const isZh = this.plugin.settings.language === "zh";
     const tab = this.activeTab;
     if (!tab) return;
-    const currentEngine = tab.engine || this.plugin.settings.defaultEngine || "antigravity";
+    const currentEngine = this.preferredEngine(tab.engine);
+    const menu = new Menu().setUseNativeMenu(false);
 
-    const menu = new Menu();
-
-    menu.addItem((item) => {
-      item.setTitle(isZh ? "✦ Antigravity CLI (Google 免密生态)" : "✦ Antigravity CLI (Google OAuth)")
-        .setChecked(currentEngine === "antigravity")
-        .onClick(async () => {
-          if (currentEngine === "antigravity") return;
-          await this.switchTabEngine(tab, "antigravity");
-        });
-    });
-
-    menu.addItem((item) => {
-      item.setTitle(isZh ? "π Pi Coding Agent (多 Provider/Key)" : "π Pi Coding Agent (Providers/Key)")
-        .setChecked(currentEngine === "pi")
-        .onClick(async () => {
-          if (currentEngine === "pi") return;
-          await this.switchTabEngine(tab, "pi");
-        });
-    });
+    for (const engine of ["pi", "antigravity", "dsh"] as const) {
+      if (engine === "antigravity" && this.plugin.settings.enableAntigravity === false) continue;
+      const brand = AGENT_BRANDS[engine];
+      menu.addItem((item) => item
+        .setTitle(brand.label)
+        .setIcon(brand.icon)
+        .setChecked(currentEngine === engine)
+        .onClick(() => {
+          if (currentEngine !== engine) this.runAsync(() => this.switchTabEngine(tab, engine));
+        }));
+    }
 
     const rect = anchorEl.getBoundingClientRect();
-    menu.showAtPosition({ x: rect.left, y: rect.top - 10 });
+    menu.showAtPosition({ x: rect.left, y: rect.top - 10 }, anchorEl.ownerDocument);
   }
 
-  private async switchTabEngine(tab: ChatTab, newEngine: "pi" | "antigravity"): Promise<void> {
+  private async switchTabEngine(tab: ChatTab, newEngine: AgentEngine): Promise<void> {
     const isZh = this.plugin.settings.language === "zh";
     if (tab.isStreaming) {
-      new Notice(isZh ? "当前会话正在生成中，请先等待或停止" : "Cannot switch engine while generating");
+      new Notice(isZh ? "请等当前回复结束，或停止回复后再切换智能体。" : "Wait for the current response to finish or stop it before switching agents.");
       return;
     }
 
@@ -8167,12 +8499,19 @@ export class PiAgentView extends ItemView {
     }
 
     // Reset session bindings when switching engines so the new engine starts cleanly
+    tab.label = "";
+    tab.pendingManualTitle = undefined;
     tab.sessionFile = undefined;
     tab.sessionId = undefined;
     tab.restored = false;
     tab.requiresBranchHistoryRpc = false;
 
-    if (newEngine === "antigravity") {
+    if (newEngine === "dsh") {
+      tab.modelProvider = "dsh";
+      tab.modelId = "";
+      tab.thinkingLevel = "";
+      tab.piModelMeta = null;
+    } else if (newEngine === "antigravity") {
       const clamped = clampAgyEffortForModel(
         this.plugin.settings.agyModel || "gemini-3.8-flash-high",
         this.plugin.settings.agyEffort || "high",
@@ -8196,21 +8535,28 @@ export class PiAgentView extends ItemView {
       this.renderedMessages = [];
       this.pendingQueuedMessages = [];
       this.renderEmptyState();
-      this.setStatus(isZh ? `正在连接 ${newEngine === "antigravity" ? "Antigravity CLI" : "Pi Agent"}…` : `Starting ${newEngine}…`, "thinking");
+      if (this.isHistoryOpen) void this.renderHistoryPanel();
+      this.setStatus(isZh ? `正在连接 ${newEngine}…` : `Starting ${newEngine}…`, "thinking");
     }
 
     await this.ensureTabClient(tab);
     if (this.activeTab === tab) {
       this.client = tab.client;
-      await this.refreshStateDisplay();
-      await this.loadAvailableCommands();
-      this.renderActiveTabRuntimeStatus();
+      if (this.client) {
+        await this.refreshStateDisplay();
+        await this.loadAvailableCommands();
+        this.renderActiveTabRuntimeStatus();
+        if (tab.engine === "dsh" && this.isHistoryOpen) void this.renderHistoryPanel();
+      }
       this.renderActiveTabSpeed();
       this.renderActiveTabModelAndEffort();
     }
     this.updateButtons();
     this.renderTabs();
-    new Notice(isZh ? `已切换引擎为 ${newEngine === "antigravity" ? "✦ Antigravity CLI" : "π Pi Agent"}` : `Switched to ${newEngine === "antigravity" ? "Antigravity CLI" : "Pi Agent"}`);
+    if (tab.client) {
+      const name = newEngine === "dsh" ? "DeepSeek Harness" : newEngine === "antigravity" ? "Antigravity CLI" : "Pi Agent";
+      new Notice(isZh ? `已切换到 ${name}` : `Switched to ${name}`);
+    }
   }
 
   private updateModelDisplay(provider: string, modelId: string): void {
@@ -8365,7 +8711,7 @@ export class PiAgentView extends ItemView {
           // complete transcript snapshot for paging, but render only the last
           // N records initially. Do not feed AGY transcript paths to Pi's
           // JSONL parser when loading earlier records.
-          if (client.engine === "antigravity") branchHistory = rpcMessages;
+          if (client.engine !== "pi") branchHistory = rpcMessages;
           const reportedTotal = Number((result.data as any).totalMessages);
           total = Number.isFinite(reportedTotal) && reportedTotal >= rpcMessages.length
             ? reportedTotal
@@ -8551,6 +8897,8 @@ export class PiAgentView extends ItemView {
           : this.resolveAgyVaultImagesFromText(visibleContent);
       const rendered = this.addMessage("user", this.stripRecentContextGuard(visibleContent), messageOptions);
       if (images.length > 0) this.renderUserMessageImages(rendered, images);
+    } else if (msg.role === "system" && typeof msg.content === "string") {
+      this.addSystemMessage(msg.content);
     } else if (msg.role === "compactionSummary") {
       this.addCompactionSummaryMessage(msg.summary || "", msg.tokensBefore, "Context compacted", options);
     } else if (msg.role === "branchSummary") {
@@ -8626,7 +8974,7 @@ export class PiAgentView extends ItemView {
     for (const message of this.renderedMessages) {
       if (!message.steerBtn) continue;
       const canSteer =
-        this.isStreaming &&
+        this.isStreaming && this.activeTab?.engine !== "dsh" &&
         (message.el.hasClass("is-queued") || message === latestUserMessage);
       if (canSteer) {
         message.steerBtn.removeClass("pi-agent-hidden");
@@ -8637,7 +8985,7 @@ export class PiAgentView extends ItemView {
       }
     }
     if (this.steerBtn) {
-      if (this.isStreaming) {
+      if (this.isStreaming && this.activeTab?.engine !== "dsh") {
         this.steerBtn.removeClass("pi-agent-hidden");
         this.steerBtn.disabled = redirectBusy;
       } else {
@@ -8796,6 +9144,7 @@ export class PiAgentView extends ItemView {
 
   async onClose(): Promise<void> {
     this.viewClosed = true;
+    this.extensionModal?.modal.close();
     this.unsubQuotaCalibrated?.();
     this.unsubQuotaCalibrated = null;
     this.closeModelPopup();
@@ -9512,19 +9861,16 @@ export class PiAgentView extends ItemView {
       this.tabs = this.tabs.slice(0, maxTabs);
     } else {
       while (this.tabs.length < maxTabs) {
-        const i = this.tabs.length + 1;
-        const defaultEngine = this.plugin.settings.enableAntigravity === false
-          ? "pi"
-          : (this.plugin.settings.defaultEngine || "pi");
+        const defaultEngine = this.preferredEngine();
         this.tabs.push({
-          id: `tab-static-${i}`,
-          label: String(i),
+          id: `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          label: "",
           client: null,
           isStreaming: false,
           engine: defaultEngine,
-          modelProvider: defaultEngine === "antigravity" ? "antigravity" : this.plugin.settings.provider,
-          modelId: defaultEngine === "antigravity" ? this.plugin.settings.agyModel : this.plugin.settings.modelId,
-          thinkingLevel: defaultEngine === "antigravity" ? this.plugin.settings.agyEffort : this.plugin.settings.thinkingLevel,
+          modelProvider: defaultEngine === "dsh" ? "dsh" : defaultEngine === "antigravity" ? "antigravity" : this.plugin.settings.provider,
+          modelId: defaultEngine === "dsh" ? "" : defaultEngine === "antigravity" ? this.plugin.settings.agyModel : this.plugin.settings.modelId,
+          thinkingLevel: defaultEngine === "dsh" ? "" : defaultEngine === "antigravity" ? this.plugin.settings.agyEffort : this.plugin.settings.thinkingLevel,
         });
       }
     }
@@ -9543,14 +9889,17 @@ export class PiAgentView extends ItemView {
   private activeDropdownEl: HTMLElement | null = null;
   private piModelsCache: PiModel[] | null = null;
   private agyModelsCache: PiModel[] | null = null;
+  private dshModelsCache: PiModel[] | null = null;
 
   private getModelsCacheForEngine(engine?: string): PiModel[] | null {
     const eng = engine || this.activeTab?.engine || this.plugin.settings.defaultEngine || "pi";
-    return eng === "antigravity" ? this.agyModelsCache : this.piModelsCache;
+    return eng === "dsh" ? this.dshModelsCache : eng === "antigravity" ? this.agyModelsCache : this.piModelsCache;
   }
 
   private setModelsCacheForEngine(engine: string, models: PiModel[]): void {
-    if (engine === "antigravity") {
+    if (engine === "dsh") {
+      this.dshModelsCache = models;
+    } else if (engine === "antigravity") {
       this.agyModelsCache = models;
       for (const tab of this.tabs) {
         if (tab.engine === "antigravity") {
@@ -9932,7 +10281,8 @@ class PiAgentConfirmModal extends Modal {
     app: App,
     title: string,
     private readonly message: string,
-    private readonly done: (confirmed: boolean) => void
+    private readonly done: (confirmed: boolean) => void,
+    private readonly allowEnabled = true
   ) {
     super(app);
     this.titleEl.setText(title || "Pimate confirmation");
@@ -9948,12 +10298,14 @@ class PiAgentConfirmModal extends Modal {
     const buttons = contentEl.createDiv("pi-agent-editor-modal-buttons");
     const deny = buttons.createEl("button", { text: "Deny" });
     const allow = buttons.createEl("button", { text: "Allow", cls: "mod-cta" });
+    allow.disabled = !this.allowEnabled;
     deny.onclick = () => {
       this.answered = true;
       this.done(false);
       this.close();
     };
     allow.onclick = () => {
+      if (!this.allowEnabled) return;
       this.answered = true;
       this.done(true);
       this.close();
@@ -11365,6 +11717,107 @@ function mergeUsageResults(results: UsageResult[]): UsageResult {
   };
 }
 
+function aggregateDshUsage(
+  perFile: Record<string, DshUsageCacheFile>,
+  from: number | null,
+  to: number | null
+): UsageResult {
+  const byModel = new Map<string, UsageModelRow>();
+  const totals: UsageTotals = {
+    input: 0,
+    output: 0,
+    thinking: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cacheTotal: 0,
+    totalTokens: 0,
+    cost: 0,
+    costKnownMessages: 0,
+    estimatedCostMessages: 0,
+    unknownCostMessages: 0,
+    requestCount: 0,
+    requestCountExact: true,
+    unknownAgyUsageRequests: 0,
+  };
+  let sessionCount = 0;
+  for (const cacheFile of Object.values(perFile)) {
+    let touched = false;
+    for (const r of cacheFile.records || []) {
+      const ts = r[0];
+      if (ts && ((from != null && ts < from) || (to != null && ts > to))) {
+        continue;
+      }
+      const provider = r[1] || "deepseek-official";
+      const model = r[2] || "unknown";
+      const row = getUsageModelRow(byModel, provider, model);
+      const input = r[3];
+      const output = r[4];
+      const thinking = r[5];
+      const cacheRead = r[6];
+      const cacheWrite = r[7];
+      const total = r[8];
+      const cost = r[9];
+      row.input += input;
+      row.output += output;
+      row.thinking += thinking;
+      row.cacheRead += cacheRead;
+      row.cacheWrite += cacheWrite;
+      row.cacheTotal += cacheRead + cacheWrite;
+      row.totalTokens += total;
+      if (cost >= 0) {
+        row.cost += cost;
+        totals.cost += cost;
+        totals.costKnownMessages += 1;
+      } else {
+        row.costKnown = false;
+        totals.unknownCostMessages += 1;
+      }
+      if (ts) {
+        if (row.firstUsed == null || ts < row.firstUsed) row.firstUsed = ts;
+        if (row.lastUsed == null || ts > row.lastUsed) row.lastUsed = ts;
+      }
+      totals.input += input;
+      totals.output += output;
+      totals.thinking += thinking;
+      totals.cacheRead += cacheRead;
+      totals.cacheWrite += cacheWrite;
+      totals.totalTokens += total;
+      touched = true;
+    }
+    for (const req of cacheFile.requestRecords || []) {
+      const ts = req[0];
+      if (ts && ((from != null && ts < from) || (to != null && ts > to))) {
+        continue;
+      }
+      const row = getUsageModelRow(byModel, req[1] || "deepseek-official", req[2] || "unknown");
+      row.requestCount += 1;
+      if (ts) {
+        if (row.firstUsed == null || ts < row.firstUsed) row.firstUsed = ts;
+        if (row.lastUsed == null || ts > row.lastUsed) row.lastUsed = ts;
+      }
+      totals.requestCount += 1;
+      touched = true;
+    }
+    if (touched) sessionCount += 1;
+  }
+  for (const row of byModel.values()) {
+    row.hitRate = computeHitRate(row.input, row.cacheRead, row.cacheWrite);
+  }
+  totals.cacheTotal = totals.cacheRead + totals.cacheWrite;
+  return {
+    from,
+    to,
+    sessionCount,
+    byModel: Array.from(byModel.values()).sort((a, b) => b.totalTokens - a.totalTokens),
+    totals,
+  };
+}
+
+function scanDshUsageRange(from: number | null, to: number | null): UsageResult {
+  const cache = scanDshUsageIncremental();
+  return aggregateDshUsage(cache.perFile, from, to);
+}
+
 async function scanUnifiedUsageRange(
   sessionsBaseDir: string,
   from: number | null,
@@ -11377,6 +11830,9 @@ async function scanUnifiedUsageRange(
   }
   if (engineScope === "all" || engineScope === "agy") {
     parts.push(await scanAgyUsageRange(from, to));
+  }
+  if (engineScope === "all" || engineScope === "dsh") {
+    parts.push(scanDshUsageRange(from, to));
   }
   return mergeUsageResults(parts);
 }
@@ -11471,6 +11927,7 @@ class UsageStatsModal extends Modal {
       { id: "all", label: isZh ? "全部" : "All" },
       { id: "agy", label: "AGY" },
       { id: "pi", label: "Pi" },
+      { id: "dsh", label: "DSH" },
     ];
     for (const sc of scopeOpts) {
       const btn = scopeTabsEl.createEl("button", {
@@ -11548,15 +12005,15 @@ class UsageStatsModal extends Modal {
       text:
         this.boardTab === "overview"
           ? (isZh
-            ? "数据源：Pi 本地会话日志 + AGY 实时增量账本 · 悬停或点击热力格查看当日明细"
-            : "Sources: Pi session logs + AGY usage journal · Hover or click cells for daily breakdown")
+            ? "数据源：Pi 本地会话日志 + AGY 实时增量账本 + DSH 会话日志 · 悬停或点击热力格查看当日明细"
+            : "Sources: Pi session logs + AGY usage journal + DSH session logs · Hover or click cells for daily breakdown")
           : (isZh
             ? "点击列标题排序 · 请求数按用户提交统计；历史 AGY 未回填"
             : "Click a column to sort · request count is based on submitted prompts; historical AGY is not backfilled"),
     });
     source.setAttribute(
       "title",
-      `${usageCachePath()}\n${getAgyUsageStorePath()}\n${getAgyRequestStorePath()}\n${AGY_GEMINI_PRICING_SOURCE}`
+      `${usageCachePath()}\n${getAgyUsageStorePath()}\n${getAgyRequestStorePath()}\n${dshUsageCachePath()}\n${AGY_GEMINI_PRICING_SOURCE}`
     );
     footer.createSpan({ text: "Esc", cls: "pi-agent-usage-foot-hint" });
     this.scan();
@@ -11575,6 +12032,7 @@ class UsageStatsModal extends Modal {
           const sessionsBaseDir = `${home}/.pi/agent/sessions`;
           if (this.boardTab === "overview") {
             const piCache = scanUsageIncremental(sessionsBaseDir, usageCachePath());
+            const dshCache = scanDshUsageIncremental();
             const [snapshots, requestRecords] = await Promise.all([
               AgyUsageStore.readAll(),
               AgyRequestStore.readAll(),
@@ -11584,6 +12042,7 @@ class UsageStatsModal extends Modal {
               piPerFile: piCache.perFile,
               agyDeltas: deriveAgyUsageDeltas(snapshots),
               agyRequests: requestRecords,
+              dshPerFile: dshCache.perFile,
               engineScope: this.engineScope,
             });
             this.loading = false;

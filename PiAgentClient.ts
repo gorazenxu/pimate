@@ -3,6 +3,7 @@ import { StringDecoder } from "string_decoder";
 import { EventEmitter } from "events";
 import * as path from "path";
 import * as fs from "fs";
+import { inspectAgentCli, type AgentCliInstallation } from "./AgentCliInstallation";
 import {
   isPiCommandFromPath,
   type PiCommandInfo,
@@ -404,7 +405,14 @@ export interface ReloadExtensionsResult {
 
 
 export class PiAgentClient extends EventEmitter {
-  readonly engine: "pi" = "pi";
+  static inspectInstallation(piPath = "pi"): Promise<AgentCliInstallation> {
+    const resolved = resolvePiSpawn(piPath);
+    const env = resolved?.nodePath && process.platform !== "win32"
+      ? { ...process.env, PATH: piChildPath(process.env.PATH || "", resolved.nodePath) }
+      : process.env;
+    return inspectAgentCli(resolved?.cmd ?? piPath, resolved?.scriptArgs ?? [], env);
+  }
+  readonly engine: "pi" | "dsh" = "pi";
   private process: ChildProcess | null = null;
   private buffer = "";
   private decoder = new StringDecoder("utf8");
@@ -669,7 +677,7 @@ export class PiAgentClient extends EventEmitter {
   /**
    * Send a command and wait for response
    */
-  private async sendCommand<T = unknown>(
+  protected async sendCommand<T = unknown>(
     command: RpcRequest
   ): Promise<RpcResponse<T>> {
     if (!this.process || this.process.killed) {
