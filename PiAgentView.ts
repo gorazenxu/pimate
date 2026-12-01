@@ -78,6 +78,12 @@ import {
   AgyRequestStore,
   getAgyRequestStorePath,
 } from "./AgyRequestStore";
+import {
+  buildActivityDashboardDataset,
+  renderPimateUsageDashboard,
+  type ActivityDashboardDataset,
+  type DashboardEngineScope,
+} from "./PimateUsageDashboard";
 import { normalizeAgyFileLinks } from "./AgyFileLinkUtils";
 import {
   extractAgyVaultImagePaths,
@@ -11362,29 +11368,40 @@ function mergeUsageResults(results: UsageResult[]): UsageResult {
 async function scanUnifiedUsageRange(
   sessionsBaseDir: string,
   from: number | null,
-  to: number | null
+  to: number | null,
+  engineScope: DashboardEngineScope = "all"
 ): Promise<UsageResult> {
-  const piResult = scanUsageRange(sessionsBaseDir, from, to);
-  const agyResult = await scanAgyUsageRange(from, to);
-  return mergeUsageResults([piResult, agyResult]);
+  const parts: UsageResult[] = [];
+  if (engineScope === "all" || engineScope === "pi") {
+    parts.push(scanUsageRange(sessionsBaseDir, from, to));
+  }
+  if (engineScope === "all" || engineScope === "agy") {
+    parts.push(await scanAgyUsageRange(from, to));
+  }
+  return mergeUsageResults(parts);
 }
 
 class UsageStatsModal extends Modal {
+  private boardTab: "overview" | "models" = "overview";
+  private engineScope: DashboardEngineScope = "all";
   private preset: UsageRangePreset = "last7";
   private customFrom: string = toLocalInputValue(
     startOfLocalDay(new Date(new Date().setDate(new Date().getDate() - 6)))
   );
   private customTo: string = toLocalInputValue(new Date());
   private data: UsageResult | null = null;
+  private dashData: ActivityDashboardDataset | null = null;
   private loading = false;
   private error: string | null = null;
   private sortKey: UsageSortKey = "totalTokens";
   private sortDir: "asc" | "desc" = "desc";
   private bodyEl: HTMLElement | null = null;
+  private dashboardWrapEl: HTMLElement | null = null;
   private summaryEl: HTMLElement | null = null;
   private tableEl: HTMLElement | null = null;
   private statusEl: HTMLElement | null = null;
   private rangeLabelEl: HTMLElement | null = null;
+  private disposeDashboard: (() => void) | null = null;
   private reqId = 0;
   private lang: "zh" | "en" = "zh";
 
@@ -11402,13 +11419,22 @@ class UsageStatsModal extends Modal {
   }
 
   onClose(): void {
+    this.disposeDashboard?.();
+    this.disposeDashboard = null;
     this.contentEl.empty();
     this.modalEl.removeClass("pi-agent-usage-modal");
+    this.modalEl.removeClass("is-overview");
   }
 
   private render(): void {
     const { contentEl } = this;
+    this.modalEl.toggleClass("is-overview", this.boardTab === "overview");
+    this.disposeDashboard?.();
+    this.disposeDashboard = null;
     contentEl.empty();
+    this.dashboardWrapEl = null;
+    this.summaryEl = null;
+    this.tableEl = null;
     const isZh = this.lang === "zh";
     const range = buildRange(this.preset, this.customFrom, this.customTo);
     // Header
@@ -11418,67 +11444,115 @@ class UsageStatsModal extends Modal {
     setIcon(titleIcon, "bar-chart-3");
     const titleText = titleWrap.createSpan({ text: isZh ? "Token 用量" : "Token Usage" });
     titleText.addClass("pi-agent-title-text-spaced");
-    this.rangeLabelEl = titleWrap.createSpan({ text: " · " + range.label, cls: "pi-agent-usage-range-label" });
+    this.rangeLabelEl = titleWrap.createSpan({
+      text: this.boardTab === "models" ? ` · ${range.label}` : "",
+      cls: "pi-agent-usage-range-label",
+    });
+
+    const boardTabsEl = header.createDiv("pi-agent-usage-board-tabs");
+    const boardTabs: Array<{ id: "overview" | "models"; label: string }> = [
+      { id: "overview", label: isZh ? "活动看板" : "Activity" },
+      { id: "models", label: isZh ? "模型明细" : "Models" },
+    ];
+    for (const bt of boardTabs) {
+      const btn = boardTabsEl.createEl("button", {
+        text: bt.label,
+        cls: `pi-agent-usage-board-tab${this.boardTab === bt.id ? " is-active" : ""}`,
+      });
+      btn.onclick = () => {
+        if (this.boardTab === bt.id) return;
+        this.boardTab = bt.id;
+        this.render();
+      };
+    }
+
+    const scopeTabsEl = header.createDiv("pi-agent-usage-scope-tabs");
+    const scopeOpts: Array<{ id: DashboardEngineScope; label: string }> = [
+      { id: "all", label: isZh ? "全部" : "All" },
+      { id: "agy", label: "AGY" },
+      { id: "pi", label: "Pi" },
+    ];
+    for (const sc of scopeOpts) {
+      const btn = scopeTabsEl.createEl("button", {
+        text: sc.label,
+        cls: `pi-agent-usage-scope-tab${this.engineScope === sc.id ? " is-active" : ""}`,
+      });
+      btn.onclick = () => {
+        if (this.engineScope === sc.id) return;
+        this.engineScope = sc.id;
+        this.render();
+      };
+    }
+
+    this.statusEl = header.createDiv("pi-agent-usage-status");
+
     const refreshBtn = header.createEl("button", { cls: "pi-agent-usage-btn-icon", attr: { title: isZh ? "刷新" : "Refresh", "aria-label": "Refresh" } });
     setIcon(refreshBtn, "refresh-cw");
     refreshBtn.onclick = () => this.scan();
     const closeBtn = header.createEl("button", { cls: "pi-agent-usage-btn-icon", attr: { title: isZh ? "关闭" : "Close", "aria-label": "Close" } });
     setIcon(closeBtn, "x");
     closeBtn.onclick = () => this.close();
-    // Range selector
-    const rangeBar = contentEl.createDiv("pi-agent-usage-rangebar");
-    const presets: { id: UsageRangePreset; label: string }[] = [
-      { id: "today", label: isZh ? "今天" : "Today" },
-      { id: "yesterday", label: isZh ? "昨天" : "Yesterday" },
-      { id: "last7", label: isZh ? "最近 7 天" : "Last 7d" },
-      { id: "last30", label: isZh ? "最近 30 天" : "Last 30d" },
-      { id: "thisMonth", label: isZh ? "本月" : "This month" },
-      { id: "all", label: isZh ? "全部" : "All time" },
-      { id: "custom", label: isZh ? "自定义…" : "Custom…" },
-    ];
-    for (const p of presets) {
-      const btn = rangeBar.createEl("button", {
-        text: p.label,
-        cls: "pi-agent-usage-preset" + (this.preset === p.id ? " is-active" : ""),
-      });
-      btn.onclick = () => {
-        this.preset = p.id;
-        this.render();
-        // render() 末尾已调用 scan()，无需重复扫描。
-      };
-    }
-    if (this.preset === "custom") {
-      const wrap = rangeBar.createDiv("pi-agent-usage-custom-range");
-      const fromInp = wrap.createEl("input", {
-        attr: { type: "datetime-local", value: this.customFrom },
-      });
-      wrap.createSpan({ text: "→" });
-      const toInp = wrap.createEl("input", {
-        attr: { type: "datetime-local", value: this.customTo },
-      });
-      fromInp.onchange = () => {
-        this.customFrom = fromInp.value;
-        this.scan();
-      };
-      toInp.onchange = () => {
-        this.customTo = toInp.value;
-        this.scan();
-      };
-    }
-    this.statusEl = rangeBar.createDiv("pi-agent-usage-status");
-    // Summary
-    this.summaryEl = contentEl.createDiv("pi-agent-usage-summary");
-    // Table area
-    this.tableEl = contentEl.createDiv("pi-agent-usage-table");
-    this.tableEl.addClass("pi-agent-usage-table-scroll");
 
+    if (this.boardTab === "overview") {
+      this.dashboardWrapEl = contentEl.createDiv("pi-agent-usage-dashboard-wrap");
+    } else {
+      // Range selector (legacy model breakdown board)
+      const rangeBar = contentEl.createDiv("pi-agent-usage-rangebar");
+      const presets: { id: UsageRangePreset; label: string }[] = [
+        { id: "today", label: isZh ? "今天" : "Today" },
+        { id: "yesterday", label: isZh ? "昨天" : "Yesterday" },
+        { id: "last7", label: isZh ? "最近 7 天" : "Last 7d" },
+        { id: "last30", label: isZh ? "最近 30 天" : "Last 30d" },
+        { id: "thisMonth", label: isZh ? "本月" : "This month" },
+        { id: "all", label: isZh ? "全部" : "All time" },
+        { id: "custom", label: isZh ? "自定义…" : "Custom…" },
+      ];
+      for (const p of presets) {
+        const btn = rangeBar.createEl("button", {
+          text: p.label,
+          cls: "pi-agent-usage-preset" + (this.preset === p.id ? " is-active" : ""),
+        });
+        btn.onclick = () => {
+          this.preset = p.id;
+          this.render();
+        };
+      }
+      if (this.preset === "custom") {
+        const wrap = rangeBar.createDiv("pi-agent-usage-custom-range");
+        const fromInp = wrap.createEl("input", {
+          attr: { type: "datetime-local", value: this.customFrom },
+        });
+        wrap.createSpan({ text: "→" });
+        const toInp = wrap.createEl("input", {
+          attr: { type: "datetime-local", value: this.customTo },
+        });
+        fromInp.onchange = () => {
+          this.customFrom = fromInp.value;
+          this.scan();
+        };
+        toInp.onchange = () => {
+          this.customTo = toInp.value;
+          this.scan();
+        };
+      }
+      // Summary
+      this.summaryEl = contentEl.createDiv("pi-agent-usage-summary");
+      // Table area
+      this.tableEl = contentEl.createDiv("pi-agent-usage-table");
+      this.tableEl.addClass("pi-agent-usage-table-scroll");
+    }
 
     // Footer
     const footer = contentEl.createDiv("pi-agent-usage-footer");
     const source = footer.createSpan({
-      text: isZh
-        ? "点击列标题排序 · 请求数按用户提交统计；历史 AGY 未回填"
-        : "Click a column to sort · request count is based on submitted prompts; historical AGY is not backfilled",
+      text:
+        this.boardTab === "overview"
+          ? (isZh
+            ? "数据源：Pi 本地会话日志 + AGY 实时增量账本 · 悬停或点击热力格查看当日明细"
+            : "Sources: Pi session logs + AGY usage journal · Hover or click cells for daily breakdown")
+          : (isZh
+            ? "点击列标题排序 · 请求数按用户提交统计；历史 AGY 未回填"
+            : "Click a column to sort · request count is based on submitted prompts; historical AGY is not backfilled"),
     });
     source.setAttribute(
       "title",
@@ -11499,15 +11573,39 @@ class UsageStatsModal extends Modal {
         try {
           const home = homedir().replace(/\\/g, "/");
           const sessionsBaseDir = `${home}/.pi/agent/sessions`;
-          const range = buildRange(this.preset, this.customFrom, this.customTo);
-          const result = await scanUnifiedUsageRange(sessionsBaseDir, range.from, range.to);
-          if (reqId !== this.reqId) return;
-          this.data = result;
-          this.loading = false;
-          this.updateRangeLabel();
-          this.renderSummary();
-          this.renderTable();
-          this.updateStatus();
+          if (this.boardTab === "overview") {
+            const piCache = scanUsageIncremental(sessionsBaseDir, usageCachePath());
+            const [snapshots, requestRecords] = await Promise.all([
+              AgyUsageStore.readAll(),
+              AgyRequestStore.readAll(),
+            ]);
+            if (reqId !== this.reqId) return;
+            this.dashData = buildActivityDashboardDataset({
+              piPerFile: piCache.perFile,
+              agyDeltas: deriveAgyUsageDeltas(snapshots),
+              agyRequests: requestRecords,
+              engineScope: this.engineScope,
+            });
+            this.loading = false;
+            this.updateRangeLabel();
+            this.renderOverviewDashboard();
+            this.updateStatus();
+          } else {
+            const range = buildRange(this.preset, this.customFrom, this.customTo);
+            const result = await scanUnifiedUsageRange(
+              sessionsBaseDir,
+              range.from,
+              range.to,
+              this.engineScope
+            );
+            if (reqId !== this.reqId) return;
+            this.data = result;
+            this.loading = false;
+            this.updateRangeLabel();
+            this.renderSummary();
+            this.renderTable();
+            this.updateStatus();
+          }
         } catch (err) {
           if (reqId !== this.reqId) return;
           this.error = (err as Error).message;
@@ -11518,8 +11616,24 @@ class UsageStatsModal extends Modal {
     }, 0);
   }
 
+  private renderOverviewDashboard(): void {
+    if (!this.dashboardWrapEl) return;
+    this.disposeDashboard?.();
+    this.disposeDashboard = null;
+    if (!this.dashData) return;
+    this.disposeDashboard = renderPimateUsageDashboard(
+      this.dashboardWrapEl,
+      this.dashData,
+      this.lang === "zh"
+    );
+  }
+
   private updateRangeLabel(): void {
     if (!this.rangeLabelEl) return;
+    if (this.boardTab === "overview") {
+      this.rangeLabelEl.setText("");
+      return;
+    }
     const range = buildRange(this.preset, this.customFrom, this.customTo);
     this.rangeLabelEl.setText(" · " + range.label);
   }
@@ -11534,6 +11648,14 @@ class UsageStatsModal extends Modal {
     }
     if (this.loading) {
       this.statusEl.setText(isZh ? "扫描中…" : "Scanning…");
+      this.statusEl.removeClass("pi-agent-text-error");
+      this.statusEl.addClass("pi-agent-text-muted");
+      return;
+    }
+    if (this.boardTab === "overview" && this.dashData) {
+      this.statusEl.setText(
+        `${isZh ? "已扫描" : "scanned"} ${this.dashData.totalSessions} ${isZh ? "个会话" : "session" + (this.dashData.totalSessions === 1 ? "" : "s")}`
+      );
       this.statusEl.removeClass("pi-agent-text-error");
       this.statusEl.addClass("pi-agent-text-muted");
       return;

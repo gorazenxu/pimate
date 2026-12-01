@@ -15,7 +15,7 @@ const bundle = await build({
 });
 const compiled = new Module(`${root}agy-pricing-test.cjs`);
 compiled._compile(bundle.outputFiles[0].text, `${root}agy-pricing-test.cjs`);
-const { calculateAgyCost, getAgyAccountingTotal } = compiled.exports;
+const { calculateAgyCost, calculateReferenceFallbackCost, getAgyAccountingTotal } = compiled.exports;
 
 test("AGY accounting total adds cache reads to the raw total", () => {
   // Official headless docs show a per-step payload where total_tokens is
@@ -95,4 +95,22 @@ test("Gemini 3.8 Flash pricing follows its 2027 standard-rate cutover", () => {
 test("Gemini 3.1 Pro estimate uses the official <=200K standard tier", () => {
   const usage = { input: 1_000_000, output: 1_000_000, thinking: 0, cacheRead: 1_000_000, total: 2_000_000 };
   assert.equal(calculateAgyCost("gemini-3.1-pro-preview", usage), 14.2);
+});
+
+test("AGY pricing aligns with desktop plugin for Claude 5.5, Flash Lite, GPT-OSS, and fallback", () => {
+  const usage = { input: 1_000_000, output: 1_000_000, thinking: 0, cacheRead: 1_000_000, total: 2_000_000 };
+  // Claude Opus 5.5 ($4 / $20 / $0.20) = 24.2
+  assert.ok(Math.abs(calculateAgyCost("claude-opus-5-5-medium", usage) - 24.2) < 1e-9);
+  // Claude Sonnet 5.5 ($2 / $10 / $0.10) = 12.1
+  assert.ok(Math.abs(calculateAgyCost("claude-sonnet-5-5-medium", usage) - 12.1) < 1e-9);
+  // -sonar / -tiered variants
+  assert.equal(calculateAgyCost("gemini-4-hydrogen-sonar", usage), calculateAgyCost("gemini-4-hydrogen-high", usage));
+  assert.equal(calculateAgyCost("gemini-3.8-flash-tiered", usage), calculateAgyCost("gemini-3.8-flash-high", usage));
+  // Flash Lite ($0.30 / $2.50 / $0.03) = 2.83
+  assert.ok(Math.abs(calculateAgyCost("gemini-3.5-flash-lite", usage) - 2.83) < 1e-9);
+  // GPT-OSS 120B ($0.15 / $0.60 / $0.075) = 0.825
+  assert.ok(Math.abs(calculateAgyCost("gpt-oss-120b", usage) - 0.825) < 1e-9);
+  // Reference fallback uses Gemini 3.8 Flash rates
+  const beforeCutover = Date.UTC(2026, 11, 1);
+  assert.ok(Math.abs(calculateReferenceFallbackCost({ input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000 }, beforeCutover) - 4.575) < 1e-9);
 });
