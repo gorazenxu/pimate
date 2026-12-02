@@ -17,10 +17,31 @@ export function skillsArgs(action: "add" | "find", input: string, global = false
 }
 
 export function resolveSkillsRunner(options: {
-  platform?: string; pathValue?: string; exists?: (candidate: string) => boolean;
-} = {}): { cmd: string; prefix: string[] } {
-  if ((options.platform || process.platform) !== "win32") return { cmd: "npx", prefix: [] };
+  platform?: string;
+  pathValue?: string;
+  homeDir?: string;
+  exists?: (candidate: string) => boolean;
+} = {}): { cmd: string; prefix: string[]; envPathDir?: string } {
   const exists = options.exists || fs.existsSync;
+  if ((options.platform || process.platform) !== "win32") {
+    const homeDir = options.homeDir ?? process.env.HOME;
+    const dirs = [
+      ...(options.pathValue ?? process.env.PATH ?? "").split(":"),
+      homeDir ? path.posix.join(homeDir, ".local", "bin") : "",
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+    ];
+    const seen = new Set<string>();
+    for (const dir of dirs) {
+      if (!path.posix.isAbsolute(dir) || seen.has(dir)) continue;
+      seen.add(dir);
+      const candidate = path.posix.join(dir, "npx");
+      if (exists(candidate)) {
+        return { cmd: candidate, prefix: [], envPathDir: dir };
+      }
+    }
+    return { cmd: "npx", prefix: [] };
+  }
   const dirs = (options.pathValue ?? process.env.PATH ?? process.env.Path ?? "").split(";").map(d => d.trim().replace(/^"|"$/g, "")).filter(Boolean);
   const node = dirs.map(d => path.win32.join(d, "node.exe")).find(exists);
   const script = dirs.map(d => path.win32.join(d, "node_modules", "npm", "bin", "npx-cli.js")).find(exists);
@@ -34,8 +55,17 @@ export function runSkillsCommand(action: "add" | "find", input: string,
   try {
     const args = skillsArgs(action, input, options.global);
     const runner = resolveSkillsRunner();
+    const env = runner.envPathDir
+      ? {
+          ...process.env,
+          PATH: [
+            runner.envPathDir,
+            ...(process.env.PATH || "").split(":").filter(dir => dir && dir !== runner.envPathDir),
+          ].join(":"),
+        }
+      : process.env;
     execFile(runner.cmd, [...runner.prefix, ...args], {
-      cwd: options.cwd, shell: false, windowsHide: true,
+      cwd: options.cwd, env, shell: false, windowsHide: true,
       timeout: action === "add" ? 120_000 : 15_000, maxBuffer: 2 * 1024 * 1024,
     }, callback);
   } catch (error) {

@@ -38,12 +38,7 @@ export default class PiAgentPlugin extends Plugin {
     super(app, manifest);
   }
 
-  /**
-   * Cached file-explorer multi-selection. Refreshed on every
-   * `active-leaf-change` and `click` event. The right-click context menu
-   * reads this when the user invokes "Send to Pimate".
-   */
-  private explorerSelection: TAbstractFile[] = [];
+  private explorerMenuSelection?: TAbstractFile[];
 
   /**
    * Try to read the file-explorer selection. The FileExplorer view exposes
@@ -51,22 +46,19 @@ export default class PiAgentPlugin extends Plugin {
    * CSS class indicating selection. Both sources are undocumented but
    * have been stable across many Obsidian releases.
    */
-  private refreshExplorerSelection(): void {
+  public getExplorerSelectionForContext(): TAbstractFile[] {
     const view = this.app.workspace.getLeavesOfType("file-explorer")[0]?.view as
       | (ItemView & {
           selection?: Set<TAbstractFile>;
           fileItems?: Map<TAbstractFile, { el?: HTMLElement }> | Record<string, { el?: HTMLElement }>;
         })
       | undefined;
-    if (!view) {
-      this.explorerSelection = [];
-      return;
-    }
+    if (!view) return [];
 
     const out: TAbstractFile[] = [];
     const seen = new Set<TAbstractFile>();
     const addOne = (af: TAbstractFile | null | undefined) => {
-      if (af && !seen.has(af)) {
+      if (af && !seen.has(af) && this.app.vault.getAbstractFileByPath(af.path) === af) {
         seen.add(af);
         out.push(af);
       }
@@ -98,42 +90,24 @@ export default class PiAgentPlugin extends Plugin {
       }
     }
 
-    if (out.length > 0) this.explorerSelection = out;
-  }
-
-  public getExplorerSelectionForContext(): TAbstractFile[] {
-    this.refreshExplorerSelection();
-    return [...this.explorerSelection];
-  }
-
-  /**
-   * Build the multi-selection at the moment of right-click. Combines the
-   * cached selection with the anchor (the right-clicked file/folder).
-   * Falls back to just the anchor if the cache is empty.
-   */
-  private getRightClickMultiSelection(anchor: TAbstractFile): TAbstractFile[] {
-    if (this.explorerSelection.length === 0) return [anchor];
-    const seen = new Set<TAbstractFile>();
-    const out: TAbstractFile[] = [];
-    for (const f of this.explorerSelection) {
-      if (!seen.has(f)) {
-        seen.add(f);
-        out.push(f);
-      }
-    }
-    if (!seen.has(anchor)) out.push(anchor);
     return out;
   }
 
-  /**
-   * Get the multi-selection at the moment of right-click.
-   * Multi-selection in Obsidian's file explorer works like this:
-   *   - Alt+click a file/folder: add to selection
-   *   - Right-click on a selected item: Obsidian's context menu fires
-   * For folders, Obsidian doesn't expose a public multi-selection API,
-   * so we fall back to just the right-clicked anchor. Users can right-click
-   * each folder separately if they want to add multiple.
-   */
+  public captureExplorerMenuSelection(target: EventTarget | null): void {
+    const explorer = this.app.workspace.getLeavesOfType("file-explorer")[0]?.view;
+    const inExplorer = Boolean(target && explorer?.containerEl?.contains(target as Node));
+    const selection = inExplorer ? this.getExplorerSelectionForContext() : [];
+    this.explorerMenuSelection = selection;
+    window.setTimeout(() => {
+      if (this.explorerMenuSelection === selection) this.explorerMenuSelection = undefined;
+    }, 0);
+  }
+
+  private getRightClickMultiSelection(anchor: TAbstractFile): TAbstractFile[] {
+    const selection = (this.explorerMenuSelection ?? this.getExplorerSelectionForContext())
+      .filter(file => this.app.vault.getAbstractFileByPath(file.path) === file);
+    return selection.includes(anchor) ? selection : [anchor];
+  }
 
   async onload(): Promise<void> {
     registerAgentBrandIcons();
@@ -417,23 +391,16 @@ export default class PiAgentPlugin extends Plugin {
       },
     });
 
-    // Right-click multi-select support: track selection via active-leaf-change
-    // and document click events, then read the cache in the right-click menu.
-    this.registerEvent(
-      this.app.workspace.on("active-leaf-change", () => {
-        this.refreshExplorerSelection();
-      })
-    );
-    this.registerDomEvent(activeDocument, "click", () => {
-      this.refreshExplorerSelection();
+    // Capture before Obsidian's context-menu handler can blur the selection.
+    // Non-explorer menus snapshot [] so tab headers/links ignore background multi-select.
+    this.registerDomEvent(activeDocument, "contextmenu", (event) => {
+      this.captureExplorerMenuSelection(event.target);
     }, true);
 
     // Right-click on file: add to Pimate context (multi-select aware).
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu: Menu, file: TAbstractFile) => {
         if (!(file instanceof TFile)) return; // skip folder-menu leakage etc.
-        // Refresh at right-click time so we have the freshest cache.
-        this.refreshExplorerSelection();
         const multi = this.getRightClickMultiSelection(file);
         const isMulti = multi.length > 1;
         const title = isMulti
@@ -468,7 +435,6 @@ export default class PiAgentPlugin extends Plugin {
     // Multi-select aware (works for both single and multi folder selection).
     // `folder-menu` is supported by Obsidian at runtime but not in the .d.ts.
     const folderMenuHandler = (menu: Menu, folder: TFolder) => {
-      this.refreshExplorerSelection();
       const multi = this.getRightClickMultiSelection(folder);
       const isMulti = multi.length > 1;
       const title = isMulti

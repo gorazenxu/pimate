@@ -343,7 +343,7 @@ export function buildActivityDashboardDataset(params: {
     for (const fileEntry of Object.values(params.dshPerFile || {})) {
       const records = fileEntry?.records || [];
       const reqs = fileEntry?.requestRecords || [];
-      if (records.length > 0 || reqs.length > 0) {
+      if (!fileEntry?.isSubagent && (records.length > 0 || reqs.length > 0)) {
         dshSessions += 1;
       }
       for (const r of records) {

@@ -93,6 +93,7 @@ export class AgyUsageStore {
   private static loadPromise: Promise<void> | null = null;
   private static writeTail: Promise<void> = Promise.resolve();
   private static pending = new Map<string, AgyUsageSnapshot>();
+  private static inFlight = new Map<string, AgyUsageSnapshot>();
   private static flushTimer: ReturnType<typeof setTimeout> | null = null;
 
   private static async ensureLoaded(): Promise<void> {
@@ -132,11 +133,19 @@ export class AgyUsageStore {
     this.records = records;
   }
 
+  private static mergedSnapshots(): AgyUsageSnapshot[] {
+    const merged = new Map<string, AgyUsageSnapshot>();
+    for (const record of this.records || []) merged.set(snapshotKey(record), record);
+    for (const [key, record] of this.inFlight) merged.set(key, record);
+    for (const [key, record] of this.pending) merged.set(key, record);
+    return [...merged.values()];
+  }
+
   static getLatest(conversationId: string): Promise<AgyUsageSnapshot | null> {
     const id = conversationId.trim();
     if (!id) return Promise.resolve(null);
     return this.ensureLoaded().then(() => {
-      const matches = [...(this.records || []), ...this.pending.values()].filter(
+      const matches = this.mergedSnapshots().filter(
         (record) => record.conversationId === id
       );
       matches.sort((a, b) => {
@@ -149,10 +158,7 @@ export class AgyUsageStore {
   }
 
   static readAll(): Promise<AgyUsageSnapshot[]> {
-    return this.ensureLoaded().then(() => [
-      ...(this.records || []),
-      ...this.pending.values(),
-    ]);
+    return this.ensureLoaded().then(() => this.mergedSnapshots());
   }
 
   static record(snapshot: AgyUsageSnapshot): void {
@@ -178,22 +184,33 @@ export class AgyUsageStore {
       return;
     }
 
-    const pending = new Map(this.pending);
+    const batch = new Map(this.pending);
     this.pending.clear();
+    for (const [key, snapshot] of batch) {
+      this.inFlight.set(key, snapshot);
+    }
     this.writeTail = this.writeTail.then(async () => {
       await this.ensureLoaded();
       const existingKeys = new Set((this.records || []).map(snapshotKey));
-      const fresh = [...pending.values()].filter((snapshot) => !existingKeys.has(snapshotKey(snapshot)));
-      if (fresh.length === 0) return;
-
-      const storePath = getAgyUsageStorePath();
-      await fs.mkdir(path.dirname(storePath), { recursive: true });
-      const payload = fresh
-        .map((snapshot) => JSON.stringify({ version: STORE_VERSION, snapshot }))
-        .join("\n") + "\n";
-      await fs.appendFile(storePath, payload, "utf8");
-      this.records = [...(this.records || []), ...fresh];
+      const fresh = [...batch.values()].filter((snapshot) => !existingKeys.has(snapshotKey(snapshot)));
+      if (fresh.length > 0) {
+        const storePath = getAgyUsageStorePath();
+        await fs.mkdir(path.dirname(storePath), { recursive: true });
+        const payload = fresh
+          .map((snapshot) => JSON.stringify({ version: STORE_VERSION, snapshot }))
+          .join("\n") + "\n";
+        await fs.appendFile(storePath, payload, "utf8");
+        this.records = [...(this.records || []), ...fresh];
+      }
+      for (const [key, snapshot] of batch) {
+        if (this.inFlight.get(key) === snapshot) this.inFlight.delete(key);
+      }
     }).catch((err) => {
+      for (const [key, snapshot] of batch) {
+        if (this.inFlight.get(key) !== snapshot) continue;
+        this.inFlight.delete(key);
+        if (!this.pending.has(key)) this.pending.set(key, snapshot);
+      }
       // Usage persistence is best effort. Keep the chat path independent from
       // permissions, transient disk errors, or a locked home directory.
       console.warn("[agy] Could not persist usage snapshot:", err);

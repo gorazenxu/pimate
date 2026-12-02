@@ -61,6 +61,7 @@ export class AgyRequestStore {
   private static loadPromise: Promise<void> | null = null;
   private static writeTail: Promise<void> = Promise.resolve();
   private static pending = new Map<string, AgyRequestRecord>();
+  private static inFlight = new Map<string, AgyRequestRecord>();
   private static flushTimer: ReturnType<typeof setTimeout> | null = null;
   private static nextRequestId = 0;
 
@@ -104,7 +105,8 @@ export class AgyRequestStore {
     return this.ensureLoaded().then(() => {
       const merged = new Map<string, AgyRequestRecord>();
       for (const record of this.records || []) merged.set(recordKey(record), record);
-      for (const record of this.pending.values()) merged.set(recordKey(record), record);
+      for (const [key, record] of this.inFlight) merged.set(key, record);
+      for (const [key, record] of this.pending) merged.set(key, record);
       return [...merged.values()];
     });
   }
@@ -138,22 +140,33 @@ export class AgyRequestStore {
       return;
     }
 
-    const pending = new Map(this.pending);
+    const batch = new Map(this.pending);
     this.pending.clear();
+    for (const [key, record] of batch) {
+      this.inFlight.set(key, record);
+    }
     this.writeTail = this.writeTail.then(async () => {
       await this.ensureLoaded();
       const existingKeys = new Set((this.records || []).map(recordKey));
-      const fresh = [...pending.values()].filter((record) => !existingKeys.has(recordKey(record)));
-      if (fresh.length === 0) return;
-
-      const storePath = getAgyRequestStorePath();
-      await fs.mkdir(path.dirname(storePath), { recursive: true });
-      const payload = fresh
-        .map((record) => JSON.stringify({ version: STORE_VERSION, record }))
-        .join("\n") + "\n";
-      await fs.appendFile(storePath, payload, "utf8");
-      this.records = [...(this.records || []), ...fresh];
+      const fresh = [...batch.values()].filter((record) => !existingKeys.has(recordKey(record)));
+      if (fresh.length > 0) {
+        const storePath = getAgyRequestStorePath();
+        await fs.mkdir(path.dirname(storePath), { recursive: true });
+        const payload = fresh
+          .map((record) => JSON.stringify({ version: STORE_VERSION, record }))
+          .join("\n") + "\n";
+        await fs.appendFile(storePath, payload, "utf8");
+        this.records = [...(this.records || []), ...fresh];
+      }
+      for (const [key, record] of batch) {
+        if (this.inFlight.get(key) === record) this.inFlight.delete(key);
+      }
     }).catch((err) => {
+      for (const [key, record] of batch) {
+        if (this.inFlight.get(key) !== record) continue;
+        this.inFlight.delete(key);
+        if (!this.pending.has(key)) this.pending.set(key, record);
+      }
       // A request ledger failure must never delay or fail a prompt.
       console.warn("[agy] Could not persist request record:", err);
     });

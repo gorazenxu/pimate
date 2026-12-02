@@ -228,6 +228,59 @@ test("selecting a replacement model for a dead Pi client preserves the session",
   assert.equal(tab.modelProvider, "new-provider"); assert.equal(tab.modelId, "new-model");
 });
 
+test("updating thinking level for a dead Pi client preserves session and saves locally", async () => {
+  const client = fakeClient(); let destroys = 0;
+  client.destroy = async () => { destroys++; };
+  client.setThinkingLevel = async () => { throw new Error("Pi process is not running"); };
+  const { v, tab } = view(client);
+  tab.sessionFile = "session.jsonl";
+  v.plugin.saveSettings = async () => {};
+  v.persistSessionTabs = async () => {};
+  v.renderActiveTabModelAndEffort = () => {};
+  await v.updateActiveTabThinkingLevel("high");
+  assert.equal(destroys, 1);
+  assert.equal(tab.client, null);
+  assert.equal(tab.sessionFile, "session.jsonl");
+  assert.equal(tab.thinkingLevel, "high");
+  assert.equal(v.plugin.settings.thinkingLevel, "high");
+});
+
+test("updating thinking level for a disconnected DSH tab reconnects without polluting Pi settings", async () => {
+  const deadClient = fakeClient();
+  let deadDestroys = 0;
+  deadClient.engine = "dsh";
+  deadClient.destroy = async () => { deadDestroys++; };
+
+  const liveClient = fakeClient();
+  liveClient.engine = "dsh";
+  liveClient.isRunning = () => true;
+  const setLevels = [];
+  liveClient.setThinkingLevel = async (level) => {
+    setLevels.push(level);
+    return { type: "response", command: "set_thinking_level", success: true };
+  };
+
+  const { v, tab } = view(deadClient);
+  tab.engine = "dsh";
+  tab.sessionId = "dsh-sess-1";
+  v.plugin.settings.thinkingLevel = "medium";
+  v.plugin.saveSettings = async () => {};
+  v.persistSessionTabs = async () => {};
+  v.renderActiveTabModelAndEffort = () => {};
+  v.syncTabStateFromPi = async (t) => { t.thinkingLevel = "high"; };
+  v.ensureTabClient = async (t, options) => {
+    assert.equal(options.requireSessionRestore, true);
+    t.client = liveClient;
+  };
+
+  await v.updateActiveTabThinkingLevel("high");
+  assert.equal(deadDestroys, 1);
+  assert.equal(tab.client, liveClient);
+  assert.deepEqual(setLevels, ["high"]);
+  assert.equal(tab.thinkingLevel, "high");
+  assert.equal(v.plugin.settings.thinkingLevel, "medium");
+});
+
 test("AGY model recovery propagates startup failure rather than reporting success", async () => {
   const { v, tab } = view();
   tab.engine = "antigravity"; tab.sessionId = "synthetic-session";

@@ -157,7 +157,10 @@ export class DshAgentClient extends PiAgentClient {
     const startup = this.startup;
     const hadLease = !!this.lease;
     const turn = this.turn;
-    if (turn) turn.cancelled = true;
+    if (turn) {
+      turn.cancelled = true;
+      this.clearPendingApprovals(turn, this.web);
+    }
     this.shutdown = Promise.resolve().then(async () => {
       if (turn && this.web && this.sessionId) {
         await turn.submission?.catch(() => {});
@@ -302,6 +305,7 @@ export class DshAgentClient extends PiAgentClient {
       if (turn.cancelled) await this.cancelTurn(web, sessionId, turn);
       deadline = setTimeout(() => {
         turn.cancelled = true;
+        this.clearPendingApprovals(turn, web);
         void this.cancelTurn(web, sessionId, turn).catch(() => {}).finally(() => {
           turn.finish("DSH did not complete this turn in time.");
         });
@@ -315,6 +319,7 @@ export class DshAgentClient extends PiAgentClient {
       clearTimeout(deadline);
       stopFollowing?.();
       turn.finished = true;
+      this.clearPendingApprovals(turn, web);
       // A late cancel RPC still targets this session. Keep it busy until that
       // request settles so a new turn cannot start under the old cancellation.
       await turn.stop?.catch(() => {});
@@ -434,6 +439,19 @@ export class DshAgentClient extends PiAgentClient {
     }
   }
 
+  private clearPendingApprovals(turn: Turn, web = this.web): void {
+    if (!turn.pendingApprovals.size) return;
+    for (const [eventId, approval] of [...turn.pendingApprovals]) {
+      turn.pendingApprovals.delete(eventId);
+      if (approval.decision) {
+        this.event({ type: "extension_ui_cancelled", id: `ui:${eventId}` });
+      }
+      if (web) {
+        void web.answer(eventId, "rejected").catch(() => {});
+      }
+    }
+  }
+
   sendUIResponse(id: string, response: Record<string, unknown>): void {
     const turn = this.turn;
     if (!id.startsWith("ui:") || !turn) return;
@@ -491,6 +509,7 @@ export class DshAgentClient extends PiAgentClient {
           const turn = this.turn;
           if (!turn || turn.cancelled) return ok();
           turn.cancelled = true;
+          this.clearPendingApprovals(turn, web);
           if (turn.admitted) {
             try { await this.cancelTurn(web, sessionId, turn); }
             catch (error) { turn.cancelled = false; throw error; }

@@ -2660,6 +2660,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
         isZh ? "正在请求 device code..." : "Requesting device code..."
       );
       const device = await this.requestOpenAICodexUserCode(controller.signal);
+      if (controller.signal.aborted) return;
       modal.setDeviceCode({
         userCode: device.userCode,
         verificationUri: OPENAI_CODEX_VERIFICATION_URI,
@@ -2687,6 +2688,8 @@ export class PiAgentSettingTab extends PluginSettingTab {
         controller.signal
       );
 
+      if (controller.signal.aborted) return;
+
       // 4) Persist the exact OAuth shape expected by Pi/AuthStorage.
       this.writeOAuthCredentials(
         "openai-codex",
@@ -2712,12 +2715,11 @@ export class PiAgentSettingTab extends PluginSettingTab {
       }
     } catch (err) {
       const message = (err as Error)?.message || String(err);
-      if (!controller.signal.aborted) {
-        new Notice(
-          isZh ? `登录失败：${message}` : `Login failed: ${message}`,
-          8000
-        );
-      }
+      if (controller.signal.aborted) return;
+      new Notice(
+        isZh ? `登录失败：${message}` : `Login failed: ${message}`,
+        8000
+      );
       modal.closeWithError(message);
     }
   }
@@ -3219,6 +3221,10 @@ class OpenAICodexDeviceCodeModal extends Modal {
   }
 
   onClose(): void {
+    if (this.state !== "success" && this.state !== "error" && this.state !== "cancelled") {
+      this.state = "cancelled";
+      this.onCancelSignal?.();
+    }
     this.contentEl.empty();
   }
 

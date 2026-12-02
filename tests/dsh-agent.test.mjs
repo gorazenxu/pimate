@@ -39,6 +39,8 @@ test("DSH Web hydrates fixed-cut history across pages and keeps new output separ
   let promptCount = 0;
   let promptAccepted;
   let stopRpcStarted;
+  const stopApprovalAnswers = [];
+  const stopApprovalEvents = [];
   let finishStopRpc;
   class WebFixture {
     async start(_launch, workspace, _patch, interaction) {
@@ -56,6 +58,10 @@ test("DSH Web hydrates fixed-cut history across pages and keeps new output separ
     }
     event(seq, type, data) { this.receive({ type: "event", event: entry(seq, type, data).event }); }
     async answer(id, value) {
+      if (id === "stop-permit") {
+        stopApprovalAnswers.push(value);
+        return;
+      }
       assert.equal(id, "permit");
       assert.equal(value, "rejected");
       this.event(11, "tool/result", { message: { toolCallId: "read", isError: true, content: [{ type: "text", text: "Rejected" }] } });
@@ -92,6 +98,9 @@ test("DSH Web hydrates fixed-cut history across pages and keeps new output separ
           promptCount++;
           this.event(9, "user/message", { source: { kind: "user", rpcId: request.requestId } });
           if (request.content[0].text === "Stop this request") {
+            this.interaction({ type: "waterfall", eventId: "stop-permit", agentId: "previous",
+              event: "approval/request", request: { callId: "stop-tool" } });
+            this.event(10, "tool/call", { callId: "stop-tool", name: "read", arguments: { path: "note.md" } });
             promptAccepted();
             return { accepted: true };
           }
@@ -99,7 +108,7 @@ test("DSH Web hydrates fixed-cut history across pages and keeps new output separ
           this.event(10, "tool/call", { callId: "read", name: "read", arguments: { path: "note.md" } });
           return { accepted: true };
         case "session/cancel":
-          this.event(10, "turn/end", { reason: { kind: "cancelled" } });
+          this.event(11, "turn/end", { reason: { kind: "cancelled" } });
           return new Promise(resolve => {
             finishStopRpc = () => resolve({ accepted: true });
             stopRpcStarted();
@@ -126,7 +135,9 @@ test("DSH Web hydrates fixed-cut history across pages and keeps new output separ
   const events = [];
   const complete = new Promise(resolve => client.on("event", event => {
     events.push(event);
-    if (event.type === "extension_ui_request") client.sendUIResponse(event.id, { confirmed: false });
+    if (event.type === "extension_ui_request" && event.id === "ui:permit") {
+      client.sendUIResponse(event.id, { confirmed: false });
+    }
     if (event.type === "agent_settled") resolve();
   }));
   assert.equal((await client.prompt("A new question")).success, true);
@@ -134,6 +145,9 @@ test("DSH Web hydrates fixed-cut history across pages and keeps new output separ
   assert.equal(events.find(event => event.type === "extension_ui_request").allowEnabled, true);
   assert.equal((await client.getLastAssistantText()).data.text, "Replies");
 
+  client.on("event", event => {
+    if (event.id === "ui:stop-permit") stopApprovalEvents.push(event.type);
+  });
   const stopStarted = new Promise(resolve => { stopRpcStarted = resolve; });
   const stopPromptAccepted = new Promise(resolve => { promptAccepted = resolve; });
   const turnAfterStop = new Promise(resolve => {
@@ -152,6 +166,8 @@ test("DSH Web hydrates fixed-cut history across pages and keeps new output separ
   finishStopRpc();
   await stop;
   await turnAfterStop;
+  assert.deepEqual(stopApprovalAnswers, ["rejected"]);
+  assert.deepEqual(stopApprovalEvents, ["extension_ui_request", "extension_ui_cancelled"]);
 
   const promptsBeforeDisconnect = promptCount;
   disconnectBeforeSend = true;

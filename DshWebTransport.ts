@@ -68,6 +68,9 @@ export class DshWebTransport {
     }
     this.origin = url.origin;
     this.cookie = response.cookies.map(cookie => cookie.split(";")[0]).join("; ");
+    if (this.lifetime.signal.aborted) {
+      throw new Error("DSH Web disconnected.");
+    }
     if (!onEvent) {
       this.launchUrl = url.href;
       return;
@@ -170,18 +173,31 @@ export class DshWebTransport {
   }
 
   private receive(raw: Buffer): void {
+    let frame: any;
     try {
-      const frame = JSON.parse(raw.toString());
-      const stream = this.streams.get(frame.streamId);
-      if (!stream) return;
-      if (frame.type === "item") stream.receive(frame.value);
-      else {
-        this.streams.delete(frame.streamId);
-        stream.fail(new Error("DSH Web event stream ended."));
-        // Both subscriptions are required to observe turns and handle approvals.
-        this.disconnected();
+      frame = JSON.parse(raw.toString());
+    } catch {
+      this.disconnected();
+      return;
+    }
+    const stream = this.streams.get(frame?.streamId);
+    if (!stream) return;
+    if (frame.type === "item") {
+      try {
+        stream.receive(frame.value);
+      } catch (error) {
+        console.error("[dsh] event stream handler threw:", error);
       }
-    } catch { this.disconnected(); }
+    } else {
+      this.streams.delete(frame.streamId);
+      try {
+        stream.fail(new Error("DSH Web event stream ended."));
+      } catch {
+        /* ignore listener failure during teardown */
+      }
+      // Both subscriptions are required to observe turns and handle approvals.
+      this.disconnected();
+    }
   }
 
   private request(url: URL, method: "GET" | "POST", body?: string): Promise<{ status: number; cookies?: string[]; body: string }> {

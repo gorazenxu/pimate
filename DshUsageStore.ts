@@ -6,7 +6,8 @@ import { calculateAgyCost } from "./AgyPricing";
 
 const MILLION = 1_000_000;
 const ZSTD_MAGIC = 4247762216;
-export const DSH_USAGE_CACHE_VERSION = 1;
+// Version 1 could cache empty results when native Zstd was unavailable.
+export const DSH_USAGE_CACHE_VERSION = 2;
 
 // [ts, provider, model, uncachedInput, output, reasoning, cacheRead, cacheWrite, total, cost]
 export type DshUsageRecord = [
@@ -104,6 +105,11 @@ export function scanZstdFrames(buffer: Buffer): Array<{ start: number; end: numb
     frames.push({ start, end: offset });
   }
   return frames;
+}
+
+export function canDecompressDshZstd(): boolean {
+  const zstdDecompress = (zlib as unknown as { zstdDecompressSync?: (input: Buffer) => Buffer }).zstdDecompressSync;
+  return typeof zstdDecompress === "function";
 }
 
 export function decompressDshZstdJsonl(buffer: Buffer): string {
@@ -345,49 +351,62 @@ function saveDshUsageCache(cachePath: string, cache: DshUsageCache): void {
 
 export function scanDshUsageIncremental(
   baseDir = dshSessionsBaseDir(),
-  cachePath = dshUsageCachePath()
+  cachePath = dshUsageCachePath(),
+  options?: { decompress?: (buffer: Buffer) => string; canDecompress?: boolean }
 ): DshUsageCache {
   const cache = loadDshUsageCache(cachePath) || { version: DSH_USAGE_CACHE_VERSION, perFile: {} };
   let dirty = false;
+  const seenRelPaths = new Set<string>();
+  const canDecompress = options?.canDecompress ?? (options?.decompress ? true : canDecompressDshZstd());
+  const decompress = options?.decompress ?? decompressDshZstdJsonl;
 
-  if (existsSync(baseDir)) {
-    let workspaceDirs: string[] = [];
+  let scanComplete = true;
+  function recordScanError(error: unknown): void {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") scanComplete = false;
+  }
+
+  function listChildren(directory: string): string[] {
     try {
-      workspaceDirs = readdirSync(baseDir).map((name) => join(baseDir, name));
-    } catch {
-      workspaceDirs = [];
+      return readdirSync(directory).map(name => join(directory, name));
+    } catch (error) {
+      recordScanError(error);
+      return [];
     }
-    for (const wsDir of workspaceDirs) {
-      let sessionDirs: string[] = [];
+  }
+
+  for (const workspaceDir of listChildren(baseDir)) {
+    for (const sessionDir of listChildren(workspaceDir)) {
+      const logPath = join(sessionDir, "session.v4.jsonl.zstd");
+      let st;
       try {
-        if (!statSync(wsDir).isDirectory()) continue;
-        sessionDirs = readdirSync(wsDir).map((name) => join(wsDir, name));
-      } catch {
+        st = statSync(logPath);
+        if (!st.isFile()) continue;
+      } catch (error) {
+        recordScanError(error);
         continue;
       }
-      for (const sDir of sessionDirs) {
-        const logPath = join(sDir, "session.v4.jsonl.zstd");
-        let st: { size: number; mtimeMs: number };
-        try {
-          if (!existsSync(logPath)) continue;
-          const s = statSync(logPath);
-          if (!s.isFile()) continue;
-          st = { size: s.size, mtimeMs: s.mtimeMs };
-        } catch {
-          continue;
-        }
-        const rel = relative(baseDir, logPath).replace(/\\/g, "/");
-        const cached = cache.perFile[rel];
-        if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
-          continue;
-        }
-        try {
-          const text = decompressDshZstdJsonl(readFileSync(logPath));
-          cache.perFile[rel] = parseDshSessionJsonl(text, st);
-          dirty = true;
-        } catch {
-          // ignore unreadable log
-        }
+      const rel = relative(baseDir, logPath).replace(/\\/g, "/");
+      seenRelPaths.add(rel);
+      const cached = cache.perFile[rel];
+      if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) continue;
+      if (!canDecompress) continue;
+
+      try {
+        const contents = decompress(readFileSync(logPath));
+        cache.perFile[rel] = parseDshSessionJsonl(contents, st);
+        dirty = true;
+      } catch {
+        // Keep any existing entry when the log cannot be read or decoded.
+      }
+    }
+  }
+
+  if (scanComplete) {
+    for (const rel of Object.keys(cache.perFile)) {
+      if (!seenRelPaths.has(rel)) {
+        delete cache.perFile[rel];
+        dirty = true;
       }
     }
   }

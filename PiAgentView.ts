@@ -1812,7 +1812,7 @@ export class PiAgentView extends ItemView {
         if (clamped.effort) {
           this.plugin.settings.agyEffort = clamped.effort;
         }
-      } else {
+      } else if (tab?.engine !== "dsh") {
         this.plugin.settings.provider = provider;
         this.plugin.settings.modelId = modelId;
       }
@@ -1866,22 +1866,55 @@ export class PiAgentView extends ItemView {
 
   private async updateActiveTabThinkingLevel(level: string): Promise<void> {
     const tab = this.activeTab;
-    if (!tab?.client) {
+    if (tab?.engine === "dsh" && (!tab.client || !tab.client.isRunning())) {
+      if (tab.client) {
+        const deadClient = tab.client;
+        tab.client = null;
+        if (this.client === deadClient) this.client = null;
+        await deadClient.destroy().catch(() => undefined);
+      }
+      await this.ensureTabClient(tab, { requireSessionRestore: true });
+      const recoveredClient = (tab as ChatTab).client;
+      if (this.activeTab !== tab || !recoveredClient?.isRunning()) {
+        throw new Error("DSH session did not start");
+      }
+      this.client = recoveredClient;
+    } else if (!tab?.client || (tab.engine !== "antigravity" && !tab.client.isRunning())) {
+      const hadDeadClient = Boolean(tab?.client);
+      if (tab?.client) {
+        const deadClient = tab.client;
+        tab.client = null;
+        if (this.client === deadClient) this.client = null;
+        await deadClient.destroy().catch(() => undefined);
+      }
       if (tab) tab.thinkingLevel = level;
       if (tab?.engine === "antigravity") {
         this.plugin.settings.agyEffort = level as any;
-      } else {
+      } else if (tab?.engine !== "dsh") {
         this.plugin.settings.thinkingLevel = level;
       }
       await this.plugin.saveSettings();
       await this.persistSessionTabs();
       this.renderActiveTabModelAndEffort();
+      if (hadDeadClient && tab && tab.engine !== "antigravity") {
+        this.setStatus(
+          this.plugin.settings.language === "zh"
+            ? "思考强度已保存，切换到其他会话再切回以重试。"
+            : "Thinking level saved. Switch away and back to retry this session.",
+          "warning"
+        );
+      }
       return;
+    }
+
+    const activeClient = tab.client;
+    if (!activeClient) {
+      throw new Error("Session client is not available");
     }
 
     let response;
     try {
-      response = await tab.client.setThinkingLevel(level);
+      response = await activeClient.setThinkingLevel(level);
     } catch (err) {
       console.error("[pimate] setThinkingLevel failed", err);
       throw err;
@@ -11798,7 +11831,7 @@ function aggregateDshUsage(
       totals.requestCount += 1;
       touched = true;
     }
-    if (touched) sessionCount += 1;
+    if (touched && !cacheFile.isSubagent) sessionCount += 1;
   }
   for (const row of byModel.values()) {
     row.hitRate = computeHitRate(row.input, row.cacheRead, row.cacheWrite);
