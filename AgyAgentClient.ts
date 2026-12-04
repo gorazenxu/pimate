@@ -1339,7 +1339,8 @@ export class AgyAgentClient extends EventEmitter {
       AgyAgentClient.lastPostTurnQuotaRefreshAt = Date.now();
       void (async () => {
         try {
-          await AgyAgentClient.getQuotaStatus(agyPath, { force: true });
+          const quota = await AgyAgentClient.getQuotaStatus(agyPath, { force: true });
+          if (!quota.success) return;
           const sw = await evaluateAgyAutoSwitch();
           if (sw.switched && sw.toEmail) {
             AgyAgentClient.clearModelsCache();
@@ -3175,7 +3176,7 @@ export class AgyAgentClient extends EventEmitter {
     resolved: { cmd: string; scriptArgs: string[] },
     expectedEmail: string
   ): Promise<RpcResponse<AgyQuotaStatus>> {
-    if (resolveActiveAgyAccountEmail() !== expectedEmail) {
+    if (resolveActiveAgyAccountEmail({}, true) !== expectedEmail) {
       return Promise.resolve({
         type: "response",
         command: "usage",
@@ -3244,7 +3245,7 @@ export class AgyAgentClient extends EventEmitter {
               .filter((group: AgyQuotaGroup) => group.buckets.length > 0);
             if (groups.length === 0) throw new Error("AGY returned no quota buckets");
 
-            if (resolveActiveAgyAccountEmail() !== expectedEmail) {
+            if (resolveActiveAgyAccountEmail({}, true) !== expectedEmail) {
               resolve({
                 type: "response",
                 command: "usage",
@@ -3291,7 +3292,7 @@ export class AgyAgentClient extends EventEmitter {
           res.success &&
           res.data &&
           res.data.groups.length > 0 &&
-          resolveActiveAgyAccountEmail() === expectedEmail
+          resolveActiveAgyAccountEmail({}, true) === expectedEmail
         ) {
           this.quotaCache = {
             path: cacheKey,
@@ -3329,7 +3330,7 @@ export class AgyAgentClient extends EventEmitter {
     options: { force?: boolean; manual?: boolean } = {}
   ): Promise<RpcResponse<AgyQuotaStatus>> {
     const resolved = resolveAgySpawn(userAgyPath);
-    const activeEmail = resolveActiveAgyAccountEmail();
+    const activeEmail = resolveActiveAgyAccountEmail({}, options.force === true);
     const quotaCacheKey = (email: string) =>
       [resolved.cmd, ...resolved.scriptArgs, email].join("\u0000");
     const cacheKey = quotaCacheKey(activeEmail);
@@ -3354,8 +3355,9 @@ export class AgyAgentClient extends EventEmitter {
     const promise = (async (): Promise<RpcResponse<AgyQuotaStatus>> => {
       try {
         const direct = await fetchDirectAgyQuotaStatus();
-        if (direct.ok && direct.data && direct.data.groups.length > 0) {
-          const directEmail = direct.email || activeEmail;
+        if (direct.ok && direct.email && direct.data && direct.data.groups.length > 0
+          && direct.email === activeEmail && resolveActiveAgyAccountEmail({}, true) === activeEmail) {
+          const directEmail = direct.email;
           const directCacheKey = quotaCacheKey(directEmail);
           this.quotaCache = {
             path: directCacheKey,
@@ -3382,6 +3384,9 @@ export class AgyAgentClient extends EventEmitter {
 
       const cliRes = await this.queryCliUsageGroups(resolved, activeEmail);
       if (cliRes.success && cliRes.data) {
+        if (resolveActiveAgyAccountEmail({}, true) !== activeEmail) {
+          return { type: "response", command: "usage", success: false, error: "AGY account changed while reading quota" };
+        }
         this.quotaCache = {
           path: cacheKey,
           email: activeEmail,

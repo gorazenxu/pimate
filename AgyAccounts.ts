@@ -272,9 +272,9 @@ function extractTokensFromCredPayload(payload: Record<string, unknown> | null | 
   return { accessToken, refreshToken, expiresAt, idToken };
 }
 
-export function resolveLiveActiveAgyEmail(options: AgyAccountsOptions = {}): string {
+export function resolveLiveActiveAgyEmail(options: AgyAccountsOptions = {}, fresh = false): string {
   const useCache = hasDefaultPathsOptions(options);
-  if (useCache && cachedLiveEmail && Date.now() < cachedLiveEmail.expiresAtMs) {
+  if (!fresh && useCache && cachedLiveEmail && Date.now() < cachedLiveEmail.expiresAtMs) {
     return cachedLiveEmail.email;
   }
 
@@ -306,8 +306,8 @@ export function resolveLiveActiveAgyEmail(options: AgyAccountsOptions = {}): str
   return resolved;
 }
 
-export function resolveActiveAgyAccountEmail(options: AgyAccountsOptions = {}): string {
-  return resolveLiveActiveAgyEmail(options) || normalizeEmail(loadAgyAccountsStore(options).activeEmail);
+export function resolveActiveAgyAccountEmail(options: AgyAccountsOptions = {}, fresh = false): string {
+  return resolveLiveActiveAgyEmail(options, fresh) || normalizeEmail(loadAgyAccountsStore(options).activeEmail);
 }
 
 export interface AgySyncResult {
@@ -1792,6 +1792,27 @@ export function clearCachedAgyQuotaStatus(options: AgyAccountsOptions = {}): voi
   }
 }
 
+function readDirectQuotaCredentials(options: AgyAccountsOptions) {
+  const paths = getAgyPaths(options);
+  const sources = [
+    () => readSystemCredPayload(options),
+    () => readJsonSafe<Record<string, unknown> | null>(paths.cliTokenPath, null),
+    () => readJsonSafe<Record<string, unknown> | null>(paths.oauthCredsPath, null),
+  ];
+
+  for (const read of sources) {
+    const payload = read();
+    const email = extractEmailFromCredPayload(payload);
+    const tokens = extractTokensFromCredPayload(payload);
+    if (!email && !tokens) continue;
+    // A higher priority source with missing identity or credentials is ambiguous.
+    // Let the CLI resolve its own login instead of combining accounts here.
+    if (!email || !tokens?.refreshToken) return null;
+    return { ...tokens, email };
+  }
+  return null;
+}
+
 export async function fetchDirectAgyQuotaStatus(
   options: AgyAccountsOptions = {}
 ): Promise<{
@@ -1803,98 +1824,49 @@ export async function fetchDirectAgyQuotaStatus(
   fullCalibratedAtMs?: number;
 }> {
   try {
-    const paths = getAgyPaths(options);
-    const sysCred = options.readSystemCred
-      ? options.readSystemCred()
-      : (process.platform === "darwin" ? readMacKeychainCred() : (process.platform === "win32" ? readWinCred() : null));
-    const cliTok = readJsonSafe<Record<string, unknown> | null>(paths.cliTokenPath, null);
-    const oauthCreds = readJsonSafe<Record<string, unknown> | null>(paths.oauthCredsPath, null);
-    const googleAccounts = readJsonSafe<{ active?: string } | null>(paths.googleAccountsPath, null);
-    const statusCache = readJsonSafe<{ email?: string } | null>(paths.statusCachePath, null);
-
-    const primary = sysCred || cliTok;
-    const tokObj = (primary?.token && typeof primary.token === "object" ? primary.token : primary) as Record<string, unknown> | null;
-
-    let accessToken = String(tokObj?.access_token || oauthCreds?.access_token || "");
-    let refreshToken = String(tokObj?.refresh_token || oauthCreds?.refresh_token || "");
-    const expiryRaw = tokObj?.expiry || oauthCreds?.expiry_date;
-    let expiresAt = typeof expiryRaw === "number"
-      ? new Date(expiryRaw).toISOString()
-      : (typeof expiryRaw === "string" && expiryRaw ? expiryRaw : "");
-    let idToken = typeof primary?.id_token === "string"
-      ? primary.id_token
-      : (typeof oauthCreds?.id_token === "string" ? oauthCreds.id_token : undefined);
-
-    let email = normalizeEmail(
-      extractEmailFromCredPayload(sysCred) ||
-      extractEmailFromCredPayload(cliTok) ||
-      extractEmailFromCredPayload(oauthCreds) ||
-      statusCache?.email ||
-      googleAccounts?.active
-    );
-
-    const store = loadAgyAccountsStore(options);
-    if (!refreshToken && store.activeEmail && store.accounts[store.activeEmail]) {
-      const activeAcc = store.accounts[store.activeEmail];
-      accessToken = activeAcc.accessToken;
-      refreshToken = activeAcc.refreshToken;
-      expiresAt = activeAcc.expiresAt;
-      email = activeAcc.email;
+    const credentials = readDirectQuotaCredentials(options);
+    if (!credentials) {
+      return { ok: false, error: "No identifiable direct AGY OAuth credentials available" };
     }
 
-    if (!refreshToken) {
-      return { ok: false, error: "No direct AGY OAuth credentials available" };
-    }
-
+    const { email, refreshToken, expiresAt } = credentials;
+    let accessToken = credentials.accessToken;
     const expMs = Date.parse(expiresAt);
     if (!accessToken || !Number.isFinite(expMs) || expMs - Date.now() < 60_000) {
       const refreshed = await refreshAccessToken(refreshToken, options);
+      const refreshedEmail = extractEmailFromCredPayload({ id_token: refreshed.idToken });
+      if (refreshedEmail && refreshedEmail !== email) {
+        return { ok: false, error: "AGY OAuth refresh returned a different account" };
+      }
       accessToken = refreshed.accessToken;
-      expiresAt = refreshed.expiresAt;
-      if (refreshed.idToken) idToken = refreshed.idToken;
     }
 
     const q = await fetchQuotaSnapshot(accessToken, options);
+    const currentCredentials = readDirectQuotaCredentials(options);
     const latestStore = loadAgyAccountsStore(options);
-    const prevQuota = email ? latestStore.accounts[email]?.quota : undefined;
-    const mergedQuota = mergeAgyQuotaSnapshot(q.quota, prevQuota);
+    const existing = latestStore.accounts[email];
+    const mergedQuota = mergeAgyQuotaSnapshot(q.quota, existing?.quota);
     const completeGroups = synthesizeCompleteDirectQuotaGroups(q.groups, mergedQuota);
     if (!completeGroups.length) {
       return { ok: false, error: "Direct quota summary returned no groups" };
     }
 
     const data: AgyDirectQuotaStatus = { groups: completeGroups, fetchedAt: Date.now() };
-    writeCachedAgyQuotaStatus(data, email, options);
-
-    if (email && latestStore.accounts[email]) {
-      latestStore.accounts[email] = {
-        ...latestStore.accounts[email],
-        accessToken,
-        expiresAt,
-        ...(idToken ? { idToken } : {}),
-        quota: mergedQuota,
-        projectId: q.projectId || latestStore.accounts[email].projectId,
-        tierId: q.tierId || latestStore.accounts[email].tierId,
-        updatedAtMs: Date.now(),
-      };
-      if (latestStore.activeEmail !== email) {
-        latestStore.activeEmail = email;
-      }
+    if (existing) {
+      latestStore.accounts[email] = { ...existing, quota: mergedQuota };
       saveAgyAccountsStore(latestStore, options);
+    }
+
+    if (currentCredentials?.email !== email || currentCredentials.refreshToken !== refreshToken) {
       invalidateLiveActiveEmailCache();
+      return { ok: false, error: "AGY account changed while reading quota" };
     }
-    if (email && fs.existsSync(paths.statusCachePath) && normalizeEmail(statusCache?.email) !== email) {
-      try {
-        atomicWriteJson(paths.statusCachePath, { email, capturedAt: Date.now() }, 0o600);
-      } catch {
-        /* ignore */
-      }
-    }
+    writeCachedAgyQuotaStatus(data, email, options);
 
     return {
       ok: true,
       data,
-      ...(email ? { email } : {}),
+      email,
       missingAuthoritativeGemini7d: q.quota.gemini7d === null,
       ...(typeof mergedQuota.fullCalibratedAtMs === "number"
         ? { fullCalibratedAtMs: mergedQuota.fullCalibratedAtMs }
@@ -1911,7 +1883,7 @@ export function applyCliUsageGroupsToAccountStore(
   expectedEmail?: string
 ): AgyDirectQuotaStatus {
   const data: AgyDirectQuotaStatus = { groups, fetchedAt: Date.now() };
-  const liveEmail = resolveActiveAgyAccountEmail(options);
+  const liveEmail = resolveActiveAgyAccountEmail(options, true);
   if (expectedEmail !== undefined && liveEmail !== expectedEmail) return data;
   const email = expectedEmail ?? liveEmail;
   writeCachedAgyQuotaStatus(data, email, options);

@@ -375,3 +375,96 @@ test("AgyAccounts: import, refresh quota, switch, and remove account in isolated
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test("direct quota refresh keeps the new current account and its cache after an old request returns", async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pimate-quota-race-"));
+  const baseDir = path.join(tempDir, ".gemini", "antigravity-cli");
+  const alice = "alice@example.com";
+  const bob = "bob@example.com";
+  const expiresAt = new Date(Date.now() + 3600_000).toISOString();
+  let liveEmail = alice;
+  let oldRequestStarted;
+  let releaseOldRequest;
+  const started = new Promise(resolve => { oldRequestStarted = resolve; });
+  const deferred = new Promise(resolve => { releaseOldRequest = resolve; });
+  const reply = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
+  try {
+    const mod = await loadAgyAccountsModule(tempDir);
+    const opts = {
+      homeDir: tempDir, baseDir,
+      readSystemCred: () => ({
+        id_token_email: liveEmail,
+        token: { access_token: liveEmail, refresh_token: liveEmail, expiry: expiresAt },
+      }),
+      writeSystemCred: () => assert.fail("quota refresh must not write system credentials"),
+      fetchFn: async (url, init) => {
+        const forAlice = init.headers.Authorization === `Bearer ${alice}`;
+        if (String(url).includes("loadCodeAssist") && forAlice) {
+          oldRequestStarted();
+          await deferred;
+        }
+        return reply({ groups: [{ displayName: "Gemini", buckets: [
+          { window: "5h", remainingFraction: forAlice ? 0.22 : 0.94 },
+        ] }] });
+      },
+    };
+    const account = email => ({ email, refreshToken: email, accessToken: email, expiresAt, addedAtMs: 1, updatedAtMs: 1 });
+    mod.saveAgyAccountsStore({ version: 1, activeEmail: alice, accounts: {
+      [alice]: account(alice), [bob]: account(bob),
+    } }, opts);
+    const statusPath = path.join(baseDir, "cache", "pimate-account-status.json");
+    fs.mkdirSync(path.dirname(statusPath), { recursive: true });
+    fs.writeFileSync(statusPath, JSON.stringify({ email: alice }));
+    const old = mod.fetchDirectAgyQuotaStatus(opts);
+    await started;
+    liveEmail = bob;
+    mod.syncAgyAccountsStoreWithSystem(opts);
+    const current = await mod.fetchDirectAgyQuotaStatus(opts);
+    releaseOldRequest();
+    const previous = await old;
+    assert.equal(current.ok, true);
+    assert.equal(previous.ok, false);
+    const store = mod.loadAgyAccountsStore(opts);
+    assert.equal(store.activeEmail, bob);
+    assert.equal(store.accounts[alice].quota.gemini5h, 22);
+    assert.equal(store.accounts[bob].quota.gemini5h, 94);
+    assert.equal(JSON.parse(fs.readFileSync(statusPath, "utf8")).email, bob);
+    assert.deepEqual(mod.readCachedAgyQuotaStatus(opts), current.data);
+  } finally {
+    releaseOldRequest?.();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("direct quota refresh never pairs a system email with another OAuth file's token", async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pimate-quota-identity-"));
+  const baseDir = path.join(tempDir, ".gemini", "antigravity-cli");
+  try {
+    fs.mkdirSync(baseDir, { recursive: true });
+    fs.writeFileSync(path.join(tempDir, ".gemini", "oauth_creds.json"), JSON.stringify({
+      email: "bob@example.com", access_token: "bob-access", refresh_token: "bob-refresh",
+      expiry_date: Date.now() + 3600_000,
+    }));
+    const mod = await loadAgyAccountsModule(tempDir);
+    let requests = 0;
+    const opts = {
+      homeDir: tempDir, baseDir,
+      readSystemCred: () => ({ id_token_email: "alice@example.com" }),
+      fetchFn: async (_url, init) => {
+        requests++;
+        assert.equal(init.headers.Authorization, "Bearer bob-access");
+        return { ok: true, status: 200, text: async () => JSON.stringify({
+          groups: [{ displayName: "Gemini", buckets: [{ window: "5h", remainingFraction: 0.50 }] }],
+        }) };
+      },
+    };
+    assert.equal((await mod.fetchDirectAgyQuotaStatus(opts)).ok, false);
+    assert.equal(requests, 0);
+    const verified = await mod.fetchDirectAgyQuotaStatus({ ...opts, readSystemCred: () => null });
+    assert.equal(verified.ok, true);
+    assert.equal(verified.email, "bob@example.com");
+    assert.ok(requests > 0);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
