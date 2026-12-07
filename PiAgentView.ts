@@ -170,6 +170,7 @@ interface ResumeSessionPreviewCacheEntry {
 }
 
 const SESSION_PREVIEW_MAX_BYTES = 128 * 1024;
+const PI_HISTORY_TAIL_BYTES = 2 * 1024 * 1024;
 const AGY_HISTORY_LIST_CACHE_MS = 10_000;
 // AGY's stream-json input currently accepts text content blocks only. Pasted
 // images are materialized here so AGY can read them from the active vault.
@@ -227,7 +228,7 @@ interface ChatTab {
   // Such sessions must keep using branch-aware RPC reloads after each turn.
   requiresBranchHistoryRpc?: boolean;
   // Last authoritative Pi branch, kept only while its client/session is alive.
-  historySnapshot?: { client: AgentClient; sessionFile?: string; sessionId?: string; messages: any[]; total: number; complete: boolean };
+  historySnapshot?: { client: AgentClient; sessionFile?: string; sessionId?: string; messages: any[]; total: number; complete: boolean; partialHistory?: boolean };
   isCompacting?: boolean;
   reloadInFlight?: boolean;
   // Composer state belongs to the tab even though the view reuses one visible
@@ -339,6 +340,7 @@ export class PiAgentView extends ItemView {
   // History paging (used for fast file-based load of large sessions).
   private historyShownCount = 0;     // currently displayed
   private historyTotalCount = 0;     // total messages in file
+  private historyHasMoreRemote = false;
   private historyBannerEl: HTMLElement | null = null;
   private historyPrependAnchorEl: HTMLElement | null = null;
   private historyPrependInsertIndex = 0;
@@ -365,6 +367,7 @@ export class PiAgentView extends ItemView {
   private isHistoryOpen = false;
   private historyPanelRevision = 0;
   private historySearchQuery = "";
+  private historySearchTimer: ReturnType<typeof setTimeout> | null = null;
   // AGY's own cache is global. Keep a short-lived view cache after Pimate has
   // classified records by this vault, so reopening the history panel does not
   // repeatedly scan AGY metadata and the usage journal.
@@ -1397,7 +1400,7 @@ export class PiAgentView extends ItemView {
     tab.activityNotice = undefined;
     if (this.isHistoryOpen) void this.renderHistoryPanel();
     this.client = tab.client;
-    this.updateEngineDisplay();
+    this.renderActiveTabModelAndEffort();
     this.restoreComposerState(tab);
     this.forkMessagesByEntryId.clear();
     this.forkScopeVersion++;
@@ -1413,13 +1416,14 @@ export class PiAgentView extends ItemView {
     this.activeBranchHistory = null;
     this.historyShownCount = 0;
     this.historyTotalCount = 0;
+    this.historyHasMoreRemote = false;
     this.historyBannerEl = null;
     this.renderEmptyState();
     this.updateWidget("tasks", undefined);
-    // Show an already-running Pi tab before waiting for preference/state RPCs.
+    // Show an already-running tab snapshot before waiting for preference/state RPCs.
     const cachedClient = tab.client;
     const snapshot = tab.historySnapshot;
-    const canShowSnapshot = (!tab.engine || tab.engine === "pi") && !tab.isStreaming &&
+    const canShowSnapshot = (!tab.engine || tab.engine === "pi" || tab.engine === "antigravity") && !tab.isStreaming &&
       !!cachedClient?.isRunning() && snapshot?.client === cachedClient &&
       snapshot.sessionFile === tab.sessionFile && snapshot.sessionId === tab.sessionId &&
       (!tab.sessionFile || this.isSessionFileInCurrentWorkspace(tab.sessionFile));
@@ -1429,23 +1433,63 @@ export class PiAgentView extends ItemView {
       this.activeBranchHistory = snapshot.complete ? snapshot.messages : null;
       this.historyShownCount = messages.length;
       this.historyTotalCount = snapshot.total;
+      this.historyHasMoreRemote = tab.engine === "antigravity" && Boolean(snapshot.partialHistory);
       for (const message of messages) this.renderMessageFromHistory(message);
       this.renderHistoryBanner();
       this.scrollToBottom(true, true);
       this.updateButtons();
+    }
+    let showedLocalPreview = false;
+    if (!canShowSnapshot && !tab.isStreaming) {
+      const limit = this.plugin.settings.maxHistoryDisplay;
+      if (tab.engine === "antigravity" && tab.sessionId) {
+        const preview = AgyAgentClient.readTranscriptSnapshot(
+          tab.sessionId,
+          limit > 0 ? limit : 0
+        );
+        if (preview.messages.length > 0) {
+          this.activeBranchHistory = preview.hasMore ? null : preview.messages;
+          this.historyShownCount = preview.messages.length;
+          this.historyTotalCount = preview.messages.length;
+          this.historyHasMoreRemote = preview.hasMore;
+          for (const message of preview.messages) this.renderMessageFromHistory(message);
+          this.renderHistoryBanner();
+          this.scrollToBottom(true, true);
+          showedLocalPreview = true;
+        }
+      } else if (
+        (!tab.engine || tab.engine === "pi") &&
+        tab.sessionFile &&
+        this.isSessionFileInCurrentWorkspace(tab.sessionFile)
+      ) {
+        const preview = this.readLastMessagesFromFile(
+          tab.sessionFile,
+          limit > 0 ? limit : 100
+        );
+        if (preview.messages.length > 0) {
+          this.historyShownCount = preview.messages.length;
+          this.historyTotalCount = preview.total;
+          this.historyHasMoreRemote = Boolean(preview.truncated);
+          for (const message of preview.messages) this.renderMessageFromHistory(message);
+          this.renderHistoryBanner();
+          this.scrollToBottom(true, true);
+          showedLocalPreview = true;
+        }
+      }
     }
     await this.ensureTabClient(tab);
     if (this.tabSwitchSeq !== switchSeq || this.activeTab !== tab) return;
 
     const client = tab.client;
     this.client = client;
-    if (canShowSnapshot && client !== cachedClient) {
+    if ((canShowSnapshot || showedLocalPreview) && client !== cachedClient && !showedLocalPreview) {
       this.resetActiveRenderState();
       this.chatContainer?.empty();
       this.renderedMessages = [];
       this.activeBranchHistory = null;
       this.historyShownCount = 0;
       this.historyTotalCount = 0;
+      this.historyHasMoreRemote = false;
       this.historyBannerEl = null;
       this.renderEmptyState();
     }
@@ -1454,11 +1498,16 @@ export class PiAgentView extends ItemView {
       return;
     }
     if (tab.engine === "dsh" && this.isHistoryOpen) void this.renderHistoryPanel();
-    if (tab.engine === "antigravity" && previousTab !== tab) {
-      // AGY clients stay alive with their tabs. Re-read the native transcript
-      // after a real tab change so a result flushed while another tab was
-      // active cannot remain hidden behind the old in-memory snapshot.
-      (client as AgyAgentClient).invalidateHistoryCache();
+    let skipAgyReload = false;
+    if (tab.engine === "antigravity") {
+      // AGY clients stay alive with their tabs. Check transcript stat before
+      // discarding the cached snapshot so unchanged tabs switch instantaneously.
+      const agyStale = (client as AgyAgentClient).invalidateHistoryCacheIfStale();
+      if (canShowSnapshot && client === cachedClient && !agyStale && previousTab !== tab) {
+        skipAgyReload = true;
+      } else if (canShowSnapshot && client === cachedClient && !agyStale) {
+        skipAgyReload = true;
+      }
     }
     this.renderActiveTabRuntimeStatus();
     this.renderActiveTabSpeed();
@@ -1470,13 +1519,15 @@ export class PiAgentView extends ItemView {
     // so calibrate once against Pi's authoritative active leaf. AGY has no
     // entry-tree RPC; asking it for one only adds a failed round trip before
     // its transcript-backed history is loaded.
-    await this.loadMessages({
-      forceRpc: !tab.engine || tab.engine === "pi",
-      expectedTab: tab,
-      expectedClient: client,
-      expectedSwitchSeq: switchSeq,
-      replace: canShowSnapshot,
-    });
+    if (!skipAgyReload) {
+      await this.loadMessages({
+        forceRpc: !tab.engine || tab.engine === "pi",
+        expectedTab: tab,
+        expectedClient: client,
+        expectedSwitchSeq: switchSeq,
+        replace: canShowSnapshot || showedLocalPreview,
+      });
+    }
     if (this.tabSwitchSeq !== switchSeq || this.activeTab !== tab || this.client !== client) return;
     void this.refreshForkMessages();
     this.renderActiveTabRuntimeStatus();
@@ -1861,7 +1912,7 @@ export class PiAgentView extends ItemView {
 
     // If an effort popup is open, the displayed model just changed; close it
     // so the user reopens with the new model's options.
-    if (this.effortPopupEl) this.closeEffortPopup();
+    if (this.activeTab === tab && this.effortPopupEl) this.closeEffortPopup();
   }
 
   private async updateActiveTabThinkingLevel(level: string): Promise<void> {
@@ -3835,6 +3886,10 @@ export class PiAgentView extends ItemView {
       window.clearTimeout(this.speedHideTimer);
       this.speedHideTimer = null;
     }
+    if (this.historySearchTimer) {
+      clearTimeout(this.historySearchTimer);
+      this.historySearchTimer = null;
+    }
     if (this.topbarTokensTimer) {
       window.clearTimeout(this.topbarTokensTimer);
       this.topbarTokensTimer = null;
@@ -3927,6 +3982,10 @@ export class PiAgentView extends ItemView {
     if (this.speedHideTimer) {
       window.clearTimeout(this.speedHideTimer);
       this.speedHideTimer = null;
+    }
+    if (this.historySearchTimer) {
+      clearTimeout(this.historySearchTimer);
+      this.historySearchTimer = null;
     }
     if (this.topbarTokensTimer) {
       window.clearTimeout(this.topbarTokensTimer);
@@ -6191,12 +6250,41 @@ export class PiAgentView extends ItemView {
       active.client = null;
     }
 
-    // 核心优化：若进程已运行，直接热切换 session 文件，避免拉起子进程的庞大开销，实现秒开
+    // 核心优化：若进程已运行，先秒开渲染本地尾部记录，再热切换 session 文件并校准分支树
     if (active.client && active.client.isRunning()) {
+      const switchSeq = ++this.tabSwitchSeq;
+      const limit = this.plugin.settings.maxHistoryDisplay;
+      const preview = this.readLastMessagesFromFile(
+        session.path,
+        limit > 0 ? limit : 100
+      );
+      if (preview.messages.length > 0) {
+        this.resetActiveRenderState();
+        if (this.chatContainer) this.chatContainer.empty();
+        this.renderedMessages = [];
+        this.historyBannerEl = null;
+        this.renderEmptyState();
+        this.activeBranchHistory = null;
+        this.historyShownCount = preview.messages.length;
+        this.historyTotalCount = preview.total;
+        this.historyHasMoreRemote = Boolean(preview.truncated);
+        for (const msg of preview.messages) {
+          this.renderMessageFromHistory(msg);
+        }
+        this.renderHistoryBanner();
+        this.scrollToBottom(true, true);
+      }
       try {
         this.setStatus(isZh ? "正在载入历史会话..." : "Restoring session...", "thinking");
         const result = await active.client.switchSession(session.path);
+        if (this.viewClosed || this.tabSwitchSeq !== switchSeq || this.activeTab !== active) {
+          return;
+        }
         if (!result.success || (result.data as any)?.cancelled) {
+          if (preview.messages.length > 0) {
+            await this.reloadAfterSessionRebind().catch(() => undefined);
+          }
+          this.setStatus("Ready", "ok");
           new Notice(isZh ? "切换历史会话失败" : "Failed to switch session");
           return;
         }
@@ -6207,6 +6295,9 @@ export class PiAgentView extends ItemView {
         active.restored = true;
 
         await this.applyTabRuntimePreferences(active);
+        if (this.viewClosed || this.tabSwitchSeq !== switchSeq || this.activeTab !== active) {
+          return;
+        }
 
         await this.reloadAfterSessionRebind();
         this.renderTabs();
@@ -6215,6 +6306,13 @@ export class PiAgentView extends ItemView {
         await this.persistSessionTabs();
         return;
       } catch (err) {
+        if (this.viewClosed || this.tabSwitchSeq !== switchSeq || this.activeTab !== active) {
+          return;
+        }
+        if (preview.messages.length > 0) {
+          await this.reloadAfterSessionRebind().catch(() => undefined);
+        }
+        this.setStatus("Ready", "ok");
         new Notice(isZh ? `切换历史会话出错: ${(err as Error).message}` : `Switch error: ${(err as Error).message}`);
         // 异常则降级到传统的销毁重建流程
       }
@@ -6283,10 +6381,69 @@ export class PiAgentView extends ItemView {
 
     const client = active.client;
     if (client?.engine === "antigravity" && client.isRunning()) {
+      const previousSessionFile = active.sessionFile;
+      const previousSessionId = active.sessionId;
+      const previousLabel = active.label;
+      const previousPendingManualTitle = active.pendingManualTitle;
+      const previousRestored = active.restored;
+      const previousSnapshot = active.historySnapshot;
+      const switchSeq = ++this.tabSwitchSeq;
+      const restorePreviousTabState = () => {
+        active.sessionFile = previousSessionFile;
+        active.sessionId = previousSessionId;
+        active.label = previousLabel;
+        active.pendingManualTitle = previousPendingManualTitle;
+        active.restored = previousRestored;
+        active.historySnapshot = previousSnapshot;
+        this.renderTabs();
+      };
+
+      active.sessionFile = undefined;
+      active.sessionId = conversationId;
+      active.label = session.label;
+      active.pendingManualTitle = undefined;
+      active.restored = true;
+      active.historySnapshot = undefined;
+
+      const limit = this.plugin.settings.maxHistoryDisplay;
+      const preview = AgyAgentClient.readTranscriptSnapshot(
+        conversationId,
+        limit > 0 ? limit : 0
+      );
+      this.resetActiveRenderState();
+      if (this.chatContainer) this.chatContainer.empty();
+      this.renderedMessages = [];
+      this.historyBannerEl = null;
+      this.renderEmptyState();
+      this.activeBranchHistory = preview.hasMore ? null : preview.messages;
+      this.historyShownCount = preview.messages.length;
+      this.historyTotalCount = preview.messages.length;
+      this.historyHasMoreRemote = preview.hasMore;
+      for (const message of preview.messages) {
+        this.renderMessageFromHistory(message);
+      }
+      this.renderHistoryBanner();
+      this.scrollToBottom(true, true);
+      this.renderTabs();
+
       try {
-        this.setStatus(isZh ? "正在载入历史会话..." : "Restoring session...", "thinking");
-        const result = await (client as AgyAgentClient).switchSession(conversationId);
+        this.setStatus(isZh ? "正在连接历史会话..." : "Connecting session...", "thinking");
+        const result = await (client as AgyAgentClient).switchSession(conversationId, {
+          modelId: active.modelId,
+          effort: active.thinkingLevel,
+        });
+        if (
+          this.viewClosed ||
+          this.tabSwitchSeq !== switchSeq ||
+          this.activeTab !== active ||
+          active.client !== client
+        ) {
+          return;
+        }
         if (!result.success || (result.data as any)?.cancelled) {
+          restorePreviousTabState();
+          await this.reloadAfterSessionRebind();
+          this.setStatus("Ready", "ok");
           new Notice(
             isZh
               ? result.error || "切换历史会话失败"
@@ -6295,21 +6452,41 @@ export class PiAgentView extends ItemView {
           return;
         }
 
-        active.sessionFile = undefined;
-        active.sessionId = conversationId;
-        active.label = session.label;
-        active.pendingManualTitle = undefined;
-        active.restored = true;
         this.client = active.client;
         await this.applyTabRuntimePreferences(active);
+        if (this.viewClosed || this.tabSwitchSeq !== switchSeq || this.activeTab !== active) {
+          return;
+        }
         await this.recordAgyConversationResume(conversationId, session.preview);
-        await this.reloadAfterSessionRebind();
+        const needsReload =
+          preview.messages.length === 0 ||
+          (client as AgyAgentClient).invalidateHistoryCacheIfStale();
+        if (needsReload) {
+          await this.reloadAfterSessionRebind();
+        } else {
+          active.historySnapshot = {
+            client,
+            sessionFile: active.sessionFile,
+            sessionId: active.sessionId,
+            messages: preview.messages,
+            total: preview.messages.length,
+            complete: !preview.hasMore,
+            partialHistory: preview.hasMore,
+          };
+          await this.refreshStateDisplay();
+          await this.persistSessionTabs();
+        }
         this.renderTabs();
         this.setStatus("Ready", "ok");
         this.updateButtons();
-        await this.persistSessionTabs();
         return;
       } catch (err) {
+        if (this.viewClosed || this.tabSwitchSeq !== switchSeq || this.activeTab !== active) {
+          return;
+        }
+        restorePreviousTabState();
+        await this.reloadAfterSessionRebind().catch(() => undefined);
+        this.setStatus("Ready", "ok");
         new Notice(
           isZh
             ? `切换历史会话出错: ${(err as Error).message}`
@@ -6781,7 +6958,13 @@ export class PiAgentView extends ItemView {
 
   private setHistoryPanelOpen(open: boolean): void {
     this.isHistoryOpen = open;
-    if (!open) this.historyPanelRevision++;
+    if (!open) {
+      this.historyPanelRevision++;
+      if (this.historySearchTimer) {
+        clearTimeout(this.historySearchTimer);
+        this.historySearchTimer = null;
+      }
+    }
     this.historyBtnEl?.toggleClass("is-active", open);
     this.historyBtnEl?.setAttribute("aria-expanded", String(open));
     this.historyPanelEl?.toggleClass("pi-agent-hidden", !open);
@@ -6951,12 +7134,13 @@ export class PiAgentView extends ItemView {
         },
       });
 
+      const HISTORY_PAGE_SIZE = 80;
       const listContainer = this.historyPanelEl.createDiv("pi-agent-history-list");
       const renderList = (query = "") => {
         listContainer.empty();
         const q = query.trim().toLowerCase();
         const filtered = q
-            ? sessions.filter((session) => {
+          ? sessions.filter((session) => {
               const haystack = [session.label, session.preview, session.path, session.conversationId]
                 .filter(Boolean)
                 .join(" ")
@@ -6984,122 +7168,151 @@ export class PiAgentView extends ItemView {
           ? this.activeTab?.sessionFile?.replace(/\\/g, "/").toLowerCase()
           : "";
 
-        for (const session of filtered) {
-          const sessionPath = session.path?.replace(/\\/g, "/").toLowerCase();
-          const isCurrentSession = isAgy || isDsh
-            ? !!currentConversationId && session.conversationId === currentConversationId
-            : !!currentSessionPath && sessionPath === currentSessionPath;
-          const itemEl = listContainer.createDiv(
-            isCurrentSession
-              ? "pi-agent-history-item is-current-session"
-              : "pi-agent-history-item"
-          );
-          const iconEl = itemEl.createDiv("pi-agent-history-item-icon");
-          setIcon(iconEl, isCurrentSession ? "message-square-dot" : "message-square");
-
-          const contentEl = itemEl.createDiv("pi-agent-history-item-content");
-          const nameText = session.label || (isZh ? "未命名对话" : "Untitled Session");
-          contentEl.createDiv({ text: nameText, cls: "pi-agent-history-item-name" });
-          if (isCurrentSession) {
-            contentEl.createDiv({
-              text: "Current session",
-              cls: "pi-agent-history-item-current",
-            });
-          } else if (session.mtime > 0) {
-            const timeText = this.formatHistoryTime(session.mtime);
-            contentEl.createDiv({ text: timeText, cls: "pi-agent-history-item-time" });
+        let renderedCount = 0;
+        let loadMoreWrap: HTMLElement | null = null;
+        const appendBatch = (limitCount: number) => {
+          if (loadMoreWrap) {
+            loadMoreWrap.remove();
+            loadMoreWrap = null;
           }
+          const end = Math.min(filtered.length, renderedCount + limitCount);
+          for (let i = renderedCount; i < end; i++) {
+            const session = filtered[i];
+            const sessionPath = session.path?.replace(/\\/g, "/").toLowerCase();
+            const isCurrentSession = isAgy || isDsh
+              ? !!currentConversationId && session.conversationId === currentConversationId
+              : !!currentSessionPath && sessionPath === currentSessionPath;
+            const itemEl = listContainer.createDiv(
+              isCurrentSession
+                ? "pi-agent-history-item is-current-session"
+                : "pi-agent-history-item"
+            );
+            const iconEl = itemEl.createDiv("pi-agent-history-item-icon");
+            setIcon(iconEl, isCurrentSession ? "message-square-dot" : "message-square");
 
-          const agyScopeAction: AgyConversationScopeOverride | null =
-            isAgy && session.engine === "antigravity" && session.agyHistoryScope === "current"
-              ? "unassigned"
-              : isAgy && session.engine === "antigravity" && session.agyHistoryScope === "unassigned"
-                ? "current"
-                : null;
-          const runAgyScopeAction = () => {
-            if (!agyScopeAction) return;
-            this.runAsync(async () => {
-              await this.setAgyConversationHistoryScope(session, agyScopeAction);
-              await this.renderHistoryPanel();
-            });
-          };
-          if (agyScopeAction) {
-            const actionsEl = itemEl.createDiv("pi-agent-history-item-actions");
-            const actionBtn = actionsEl.createEl("button", {
-              cls: "pi-agent-history-item-action",
-              attr: {
-                "aria-label": agyScopeAction === "unassigned"
-                  ? (isZh ? "移至未归属" : "Move to unassigned")
-                  : (isZh ? "归入当前空间" : "Assign to this vault"),
-                title: agyScopeAction === "unassigned"
-                  ? (isZh ? "移至未归属" : "Move to unassigned")
-                  : (isZh ? "归入当前空间" : "Assign to this vault"),
-              },
-            });
-            setIcon(actionBtn, agyScopeAction === "unassigned" ? "archive" : "folder-plus");
-            actionBtn.onclick = (event) => {
-              event.stopPropagation();
-              runAgyScopeAction();
-            };
-          }
-
-          itemEl.onclick = () => {
-            this.runAsync(async () => {
-              await this.openResumeSession(session);
-              if (!this.isHistoryOpen || this.viewClosed) return;
-              if ((this.historyPanelEl?.parentElement?.clientWidth ?? 0) >= 720) {
-                await this.renderHistoryPanel();
-              } else {
-                this.setHistoryPanelOpen(false);
-              }
-            });
-          };
-
-          itemEl.addEventListener("contextmenu", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            const menu = new Menu();
-            menu.addItem((item: any) => {
-              item
-                .setTitle(isZh ? "重命名" : "Rename")
-                .setIcon("pencil")
-                .onClick(() => this.runAsync(async () => {
-                  await this.renameResumeSession(session);
-                  await this.renderHistoryPanel();
-                }));
-            });
-            if (agyScopeAction) {
-              menu.addItem((item: any) => {
-                item
-                  .setTitle(
-                    agyScopeAction === "unassigned"
-                      ? (isZh ? "移至未归属" : "Move to unassigned")
-                      : (isZh ? "归入当前空间" : "Assign to this vault")
-                  )
-                  .setIcon(agyScopeAction === "unassigned" ? "archive" : "folder-plus")
-                  .onClick(runAgyScopeAction);
+            const contentEl = itemEl.createDiv("pi-agent-history-item-content");
+            const nameText = session.label || (isZh ? "未命名对话" : "Untitled Session");
+            contentEl.createDiv({ text: nameText, cls: "pi-agent-history-item-name" });
+            if (isCurrentSession) {
+              contentEl.createDiv({
+                text: "Current session",
+                cls: "pi-agent-history-item-current",
               });
+            } else if (session.mtime > 0) {
+              const timeText = this.formatHistoryTime(session.mtime);
+              contentEl.createDiv({ text: timeText, cls: "pi-agent-history-item-time" });
             }
-            if (session.engine !== "antigravity" && session.engine !== "dsh") {
+
+            const agyScopeAction: AgyConversationScopeOverride | null =
+              isAgy && session.engine === "antigravity" && session.agyHistoryScope === "current"
+                ? "unassigned"
+                : isAgy && session.engine === "antigravity" && session.agyHistoryScope === "unassigned"
+                  ? "current"
+                  : null;
+            const runAgyScopeAction = () => {
+              if (!agyScopeAction) return;
+              this.runAsync(async () => {
+                await this.setAgyConversationHistoryScope(session, agyScopeAction);
+                await this.renderHistoryPanel();
+              });
+            };
+            if (agyScopeAction) {
+              const actionsEl = itemEl.createDiv("pi-agent-history-item-actions");
+              const actionBtn = actionsEl.createEl("button", {
+                cls: "pi-agent-history-item-action",
+                attr: {
+                  "aria-label": agyScopeAction === "unassigned"
+                    ? (isZh ? "移至未归属" : "Move to unassigned")
+                    : (isZh ? "归入当前空间" : "Assign to this vault"),
+                  title: agyScopeAction === "unassigned"
+                    ? (isZh ? "移至未归属" : "Move to unassigned")
+                    : (isZh ? "归入当前空间" : "Assign to this vault"),
+                },
+              });
+              setIcon(actionBtn, agyScopeAction === "unassigned" ? "archive" : "folder-plus");
+              actionBtn.onclick = (event) => {
+                event.stopPropagation();
+                runAgyScopeAction();
+              };
+            }
+
+            itemEl.onclick = () => {
+              this.runAsync(async () => {
+                await this.openResumeSession(session);
+                if (!this.isHistoryOpen || this.viewClosed) return;
+                if ((this.historyPanelEl?.parentElement?.clientWidth ?? 0) >= 720) {
+                  await this.renderHistoryPanel();
+                } else {
+                  this.setHistoryPanelOpen(false);
+                }
+              });
+            };
+
+            itemEl.addEventListener("contextmenu", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              const menu = new Menu();
               menu.addItem((item: any) => {
                 item
-                  .setTitle(isZh ? "删除此会话" : "Delete session")
-                  .setIcon("trash-2")
+                  .setTitle(isZh ? "重命名" : "Rename")
+                  .setIcon("pencil")
                   .onClick(() => this.runAsync(async () => {
-                    await this.deleteResumeSession(session);
+                    await this.renameResumeSession(session);
                     await this.renderHistoryPanel();
                   }));
               });
-            }
-            menu.showAtMouseEvent(e);
-          });
-        }
+              if (agyScopeAction) {
+                menu.addItem((item: any) => {
+                  item
+                    .setTitle(
+                      agyScopeAction === "unassigned"
+                        ? (isZh ? "移至未归属" : "Move to unassigned")
+                        : (isZh ? "归入当前空间" : "Assign to this vault")
+                    )
+                    .setIcon(agyScopeAction === "unassigned" ? "archive" : "folder-plus")
+                    .onClick(runAgyScopeAction);
+                });
+              }
+              if (session.engine !== "antigravity" && session.engine !== "dsh") {
+                menu.addItem((item: any) => {
+                  item
+                    .setTitle(isZh ? "删除此会话" : "Delete session")
+                    .setIcon("trash-2")
+                    .onClick(() => this.runAsync(async () => {
+                      await this.deleteResumeSession(session);
+                      await this.renderHistoryPanel();
+                    }));
+                });
+              }
+              menu.showAtMouseEvent(e);
+            });
+          }
+          renderedCount = end;
+          const remaining = filtered.length - renderedCount;
+          if (remaining > 0) {
+            loadMoreWrap = listContainer.createDiv("pi-agent-history-empty");
+            const moreBtn = loadMoreWrap.createEl("button", {
+              text: isZh ? `显示更多 (${remaining})` : `Show more (${remaining})`,
+              cls: "pi-agent-history-banner-btn",
+            });
+            moreBtn.onclick = () => appendBatch(HISTORY_PAGE_SIZE);
+          }
+        };
+
+        appendBatch(HISTORY_PAGE_SIZE);
       };
 
       searchInput.value = this.historySearchQuery;
       searchInput.addEventListener("input", () => {
         this.historySearchQuery = searchInput.value;
-        renderList(searchInput.value);
+        if (this.historySearchTimer) {
+          clearTimeout(this.historySearchTimer);
+        }
+        this.historySearchTimer = setTimeout(() => {
+          this.historySearchTimer = null;
+          if (revision !== this.historyPanelRevision || this.viewClosed) return;
+          renderList(this.historySearchQuery);
+        }, 120);
       });
       renderList(searchInput.value);
     } catch (err) {
@@ -7524,14 +7737,33 @@ export class PiAgentView extends ItemView {
    */
   private readLastMessagesFromFile(
     filePath: string,
-    limit: number
-  ): { messages: any[]; total: number } {
+    limit: number,
+    options: { tailOnly?: boolean } = {}
+  ): { messages: any[]; total: number; truncated: boolean } {
     try {
-      if (!existsSync(filePath)) return { messages: [], total: 0 };
-      // Read whole file once. 30MB on SSD = ~50-200ms; comparable to the
-      // RPC overhead we're avoiding. We do NOT go through MarkdownRenderer
-      // here, so this is cheap relative to the render step.
-      const text = readFileSync(filePath, "utf8");
+      if (!existsSync(filePath)) return { messages: [], total: 0, truncated: false };
+      const stat = statSync(filePath);
+      const useTail = options.tailOnly !== false && limit > 0 && stat.size > PI_HISTORY_TAIL_BYTES;
+      let text = "";
+      if (useTail) {
+        const length = Math.min(stat.size, PI_HISTORY_TAIL_BYTES);
+        const offset = Math.max(0, stat.size - length);
+        const buffer = Buffer.alloc(length);
+        let fd: number | null = null;
+        try {
+          fd = openSync(filePath, "r");
+          const bytesRead = readSync(fd, buffer, 0, length, offset);
+          text = buffer.subarray(0, bytesRead).toString("utf8");
+          if (offset > 0) {
+            const firstNewline = text.indexOf("\n");
+            text = firstNewline >= 0 ? text.slice(firstNewline + 1) : "";
+          }
+        } finally {
+          if (fd !== null) closeSync(fd);
+        }
+      } else {
+        text = readFileSync(filePath, "utf8");
+      }
       const messageLines: any[] = [];
       for (const line of text.split(/\r?\n/)) {
         if (!line.trim()) continue;
@@ -7545,10 +7777,10 @@ export class PiAgentView extends ItemView {
       }
       const total = messageLines.length;
       const messages = limit > 0 ? messageLines.slice(-limit) : messageLines;
-      return { messages, total };
+      return { messages, total, truncated: useTail };
     } catch (err) {
       console.warn("[pi-agent] readLastMessagesFromFile failed:", err);
-      return { messages: [], total: 0 };
+      return { messages: [], total: 0, truncated: false };
     }
   }
 
@@ -8702,6 +8934,7 @@ export class PiAgentView extends ItemView {
     let total = 0;
     let usedFile = false;
     let branchHistory: any[] | null = null;
+    let partialHistory = false;
 
     // A normal session load is allowed to use the fast JSONL path; do not let
     // a branch cache from the previously active tab leak into its pager.
@@ -8728,23 +8961,24 @@ export class PiAgentView extends ItemView {
       if (fileResult.total > 0) {
         messages = fileResult.messages;
         total = fileResult.total;
+        partialHistory = Boolean(fileResult.truncated);
         usedFile = true;
       }
     }
     if (!options.forceRpc && !usedFile) {
       try {
+        const agyLimit = limit > 0 ? limit : 0;
         const result = client.engine === "antigravity"
-          ? await (client as AgyAgentClient).getMessages({ limit: 0 })
+          ? await (client as AgyAgentClient).getMessages({ limit: agyLimit })
           : await client.getMessages();
         if (!isCurrentRequest()) return;
         if (result.success && result.data) {
           const rpcMessages = (result.data as any).messages;
           if (!Array.isArray(rpcMessages)) throw new Error("Invalid history response");
-          // AGY's limited tail cannot report a reliable total. Retain the
-          // complete transcript snapshot for paging, but render only the last
-          // N records initially. Do not feed AGY transcript paths to Pi's
-          // JSONL parser when loading earlier records.
-          if (client.engine !== "pi") branchHistory = rpcMessages;
+          partialHistory =
+            client.engine === "antigravity" &&
+            Boolean((result.data as any).partialHistory ?? (result.data as any).hasMoreHistory);
+          if (client.engine !== "pi" && !partialHistory) branchHistory = rpcMessages;
           const reportedTotal = Number((result.data as any).totalMessages);
           total = Number.isFinite(reportedTotal) && reportedTotal >= rpcMessages.length
             ? reportedTotal
@@ -8764,10 +8998,15 @@ export class PiAgentView extends ItemView {
     // visible live deltas with an earlier snapshot; settled will reconcile it.
     if (options.replace && tab.isStreaming) return;
 
-    if (client.engine !== "antigravity" && !tab.isStreaming && (branchHistory !== null || usedFile)) {
+    if (!tab.isStreaming && (branchHistory !== null || usedFile || client.engine === "antigravity")) {
       tab.historySnapshot = {
-        client, sessionFile: tab.sessionFile, sessionId: tab.sessionId,
-        messages: branchHistory ?? messages, total, complete: branchHistory !== null,
+        client,
+        sessionFile: tab.sessionFile,
+        sessionId: tab.sessionId,
+        messages: branchHistory ?? messages,
+        total,
+        complete: !partialHistory && branchHistory !== null,
+        partialHistory,
       };
     }
 
@@ -8781,6 +9020,7 @@ export class PiAgentView extends ItemView {
     this.activeBranchHistory = branchHistory;
     this.historyShownCount = messages.length;
     this.historyTotalCount = total;
+    this.historyHasMoreRemote = partialHistory;
     for (const msg of messages) {
       this.renderMessageFromHistory(msg);
     }
@@ -8797,24 +9037,51 @@ export class PiAgentView extends ItemView {
   /** Append more history (e.g. when user clicks "Load earlier"). */
   private async loadMoreHistory(moreBy: number): Promise<void> {
     const tab = this.activeTab;
-    const newLimit = this.historyShownCount + moreBy;
+    const loadAll = !Number.isFinite(moreBy) || moreBy <= 0;
+    const newLimit = loadAll ? 0 : this.historyShownCount + moreBy;
     let allMessages: any[];
     let total: number;
 
-    if (this.activeBranchHistory !== null) {
+    if (this.historyHasMoreRemote && tab?.client?.engine === "antigravity") {
+      const agyClient = tab.client as AgyAgentClient;
+      const fullResult = await agyClient.getMessages({ limit: 0 });
+      if (this.viewClosed || this.activeTab !== tab || tab.client !== agyClient) return;
+      const fullMessages = (fullResult.data as any)?.messages;
+      if (!fullResult.success || !Array.isArray(fullMessages)) {
+        this.reportHistoryLoadFailure();
+        return;
+      }
+      allMessages = fullMessages;
+      total = fullMessages.length;
+      this.activeBranchHistory = fullMessages;
+      this.historyHasMoreRemote = false;
+      tab.historySnapshot = {
+        client: agyClient,
+        sessionFile: tab.sessionFile,
+        sessionId: tab.sessionId,
+        messages: fullMessages,
+        total,
+        complete: true,
+        partialHistory: false,
+      };
+    } else if (this.activeBranchHistory !== null) {
       allMessages = this.activeBranchHistory;
       total = allMessages.length;
     } else {
       if (!tab?.sessionFile) return;
-      const fileResult = this.readLastMessagesFromFile(tab.sessionFile, newLimit);
+      const fileResult = this.readLastMessagesFromFile(tab.sessionFile, newLimit, { tailOnly: false });
       allMessages = fileResult.messages;
       total = fileResult.total;
+      this.historyHasMoreRemote = false;
     }
 
     const visibleMessages = this.activeBranchHistory !== null
       ? (newLimit > 0 ? allMessages.slice(-newLimit) : allMessages)
       : allMessages;
     if (visibleMessages.length <= this.historyShownCount) {
+      this.historyTotalCount = total;
+      this.historyHasMoreRemote = false;
+      this.renderHistoryBanner();
       new Notice("No more messages to load");
       return;
     }
@@ -8848,12 +9115,14 @@ export class PiAgentView extends ItemView {
     if (!this.chatContainer) return;
     if (this.historyBannerEl) this.historyBannerEl.remove();
     this.historyBannerEl = null;
-    if (this.historyTotalCount <= this.historyShownCount) return;
+    if (this.historyTotalCount <= this.historyShownCount && !this.historyHasMoreRemote) return;
 
     const banner = this.chatContainer.createDiv("pi-agent-history-banner");
     const text = banner.createSpan("pi-agent-history-banner-text");
     text.setText(
-      `Showing the latest ${this.historyShownCount} of ${this.historyTotalCount} messages`
+      this.historyHasMoreRemote
+        ? `Showing the latest ${this.historyShownCount} messages (earlier history available)`
+        : `Showing the latest ${this.historyShownCount} of ${this.historyTotalCount} messages`
     );
     const btn = banner.createEl("button", {
       text: "Load 50 more",
@@ -8874,7 +9143,7 @@ export class PiAgentView extends ItemView {
     allBtn.onclick = () => {
       allBtn.setText("Loading…");
       allBtn.disabled = true;
-      void this.loadMoreHistory(this.historyTotalCount).finally(() => {
+      void this.loadMoreHistory(Infinity).finally(() => {
         allBtn.setText("Load all");
         allBtn.disabled = false;
       });
@@ -9200,6 +9469,10 @@ export class PiAgentView extends ItemView {
     if (this.speedHideTimer) {
       window.clearTimeout(this.speedHideTimer);
       this.speedHideTimer = null;
+    }
+    if (this.historySearchTimer) {
+      clearTimeout(this.historySearchTimer);
+      this.historySearchTimer = null;
     }
     if (this.topbarTokensTimer) {
       window.clearTimeout(this.topbarTokensTimer);

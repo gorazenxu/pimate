@@ -806,6 +806,13 @@ export class AgyAgentClient extends EventEmitter {
   } | null = null;
   private static lastPostTurnQuotaRefreshAt = 0;
   private static postTurnQuotaTimer: ReturnType<typeof setTimeout> | null = null;
+  private static conversationsCache: {
+    dataDir: string;
+    metaSig: string;
+    convDirMtime: number;
+    brainDirMtime: number;
+    summaries: AgyConversationSummary[];
+  } | null = null;
   private static autoSwitchHandler: ((info: { fromEmail?: string; toEmail: string; message?: string }) => void) | null = null;
   private static quotaCalibratedListeners = new Set<(data: AgyQuotaStatus) => void>();
   private static cliCalibrationPromise: Promise<void> | null = null;
@@ -850,6 +857,10 @@ export class AgyAgentClient extends EventEmitter {
   private historyLoadedConversationId: string | null = null;
   private historyLoadedLimit: number | null = null;
   private historyIsPartial = false;
+  private historyFileSignature: string | null = null;
+  private lastTranscriptTruncated = false;
+  private lastTranscriptHasMore = false;
+  private lastTranscriptSignature: string | null = null;
   // Keep native snapshots separate from unconfirmed local turns: rereading a
   // stale or temporarily unavailable transcript must never confirm our own
   // in-memory overlay as if it had already persisted.
@@ -907,12 +918,32 @@ export class AgyAgentClient extends EventEmitter {
     return this.process !== null && !this.process.killed;
   }
 
-  private readTranscriptForHistory(transcriptPath: string, maxMessages: number): string {
+  private static getTranscriptPath(dataDir: string, conversationId: string): string {
+    return path.join(
+      dataDir,
+      "brain",
+      conversationId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl"
+    );
+  }
+
+  private static readTranscriptTail(
+    transcriptPath: string,
+    maxMessages: number
+  ): { raw: string; truncated: boolean; signature: string | null } {
     const useTail = maxMessages > 0;
     try {
-      const size = fs.statSync(transcriptPath).size;
+      const stat = fs.statSync(transcriptPath);
+      const size = stat.size;
+      const signature = `${stat.mtimeMs}:${size}`;
       if (!useTail || size <= AGY_HISTORY_TAIL_BYTES) {
-        return fs.readFileSync(transcriptPath, "utf-8");
+        return {
+          raw: fs.readFileSync(transcriptPath, "utf-8"),
+          truncated: false,
+          signature,
+        };
       }
 
       const length = Math.min(size, AGY_HISTORY_TAIL_BYTES);
@@ -928,28 +959,38 @@ export class AgyAgentClient extends EventEmitter {
           const firstNewline = raw.indexOf("\n");
           raw = firstNewline >= 0 ? raw.slice(firstNewline + 1) : "";
         }
-        return raw;
+        return { raw, truncated: true, signature };
       } finally {
         fs.closeSync(fd);
       }
     } catch {
-      return "";
+      return { raw: "", truncated: false, signature: null };
     }
   }
 
-  private loadTranscriptHistory(maxMessages = DEFAULT_AGY_HISTORY_MESSAGES): AgyHistoryMessage[] {
-    if (!this.conversationId) return [];
+  public static readTranscriptSnapshot(
+    conversationId: string,
+    maxMessages = DEFAULT_AGY_HISTORY_MESSAGES,
+    dataDir = AgyAgentClient.getAgyDataDir()
+  ): {
+    messages: AgyHistoryMessage[];
+    truncated: boolean;
+    hasMore: boolean;
+    signature: string | null;
+  } {
+    const id = conversationId?.trim();
+    if (!id) {
+      return { messages: [], truncated: false, hasMore: false, signature: null };
+    }
     try {
-      const transcriptPath = path.join(
-        this.getAgyDataDir(),
-        "brain",
-        this.conversationId,
-        ".system_generated",
-        "logs",
-        "transcript.jsonl"
+      const transcriptPath = AgyAgentClient.getTranscriptPath(dataDir, id);
+      if (!fs.existsSync(transcriptPath)) {
+        return { messages: [], truncated: false, hasMore: false, signature: null };
+      }
+      const { raw, truncated, signature } = AgyAgentClient.readTranscriptTail(
+        transcriptPath,
+        maxMessages
       );
-      if (!fs.existsSync(transcriptPath)) return [];
-      const raw = this.readTranscriptForHistory(transcriptPath, maxMessages);
       const lines = raw.split("\n").filter(Boolean);
       const messages: AgyHistoryMessage[] = [];
       const pendingToolCalls: Array<{
@@ -957,25 +998,32 @@ export class AgyAgentClient extends EventEmitter {
         name: string;
         arguments: Record<string, unknown>;
       }> = [];
-      const parseToolArguments = (raw: unknown): Record<string, unknown> => {
-        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-          return raw as Record<string, unknown>;
+      const parseToolArguments = (argRaw: unknown): Record<string, unknown> => {
+        if (argRaw && typeof argRaw === "object" && !Array.isArray(argRaw)) {
+          return argRaw as Record<string, unknown>;
         }
-        if (typeof raw === "string") {
+        if (typeof argRaw === "string") {
           try {
-            const parsed = JSON.parse(raw);
+            const parsed = JSON.parse(argRaw);
             if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
               return parsed as Record<string, unknown>;
             }
           } catch {
             // Keep an opaque string argument readable in the restored tool row.
           }
-          return { command: raw };
+          return { command: argRaw };
         }
         return {};
       };
 
       for (const line of lines) {
+        if (
+          !line.includes("USER_INPUT") &&
+          !line.includes("PLANNER_RESPONSE") &&
+          (pendingToolCalls.length === 0 || !line.includes("GENERIC"))
+        ) {
+          continue;
+        }
         try {
           const entry = JSON.parse(line);
           if (entry.type === "USER_INPUT" && entry.content) {
@@ -999,15 +1047,15 @@ export class AgyAgentClient extends EventEmitter {
             if (Array.isArray(entry.tool_calls)) {
               for (const [index, toolCall] of entry.tool_calls.entries()) {
                 const name = String(toolCall?.name || toolCall?.tool_name || "tool");
-                const id = `agy-history-tool-${entry.step_index ?? messages.length}-${index}`;
+                const toolId = `agy-history-tool-${entry.step_index ?? messages.length}-${index}`;
                 const argumentsValue = parseToolArguments(toolCall?.args ?? toolCall?.arguments);
                 blocks.push({
                   type: "toolCall",
-                  id,
+                  id: toolId,
                   name,
                   arguments: argumentsValue,
                 });
-                pendingToolCalls.push({ id, name, arguments: argumentsValue });
+                pendingToolCalls.push({ id: toolId, name, arguments: argumentsValue });
               }
             }
             if (blocks.length > 0) {
@@ -1032,10 +1080,29 @@ export class AgyAgentClient extends EventEmitter {
           }
         } catch {}
       }
-      return maxMessages > 0 ? messages.slice(-maxMessages) : messages;
+      const hasMore = maxMessages > 0 && (truncated || messages.length > maxMessages);
+      return {
+        messages: maxMessages > 0 ? messages.slice(-maxMessages) : messages,
+        truncated,
+        hasMore,
+        signature,
+      };
     } catch {
-      return [];
+      return { messages: [], truncated: false, hasMore: false, signature: null };
     }
+  }
+
+  private loadTranscriptHistory(maxMessages = DEFAULT_AGY_HISTORY_MESSAGES): AgyHistoryMessage[] {
+    if (!this.conversationId) return [];
+    const snapshot = AgyAgentClient.readTranscriptSnapshot(
+      this.conversationId,
+      maxMessages,
+      this.getAgyDataDir()
+    );
+    this.lastTranscriptTruncated = snapshot.truncated;
+    this.lastTranscriptHasMore = snapshot.hasMore;
+    this.lastTranscriptSignature = snapshot.signature;
+    return snapshot.messages;
   }
 
   private ensureHistoryLoaded(maxMessages = DEFAULT_AGY_HISTORY_MESSAGES): void {
@@ -1048,6 +1115,9 @@ export class AgyAgentClient extends EventEmitter {
     if (!this.conversationId || alreadyLoaded) {
       return;
     }
+    this.lastTranscriptTruncated = false;
+    this.lastTranscriptHasMore = false;
+    this.lastTranscriptSignature = null;
     // Turn ordinals require a complete native baseline. Limited UI callers
     // still receive a tail below, but cannot match a new "OK" to an old one.
     const persistedMessages = this.loadTranscriptHistory(this.historyOverlayTurns.length ? 0 : requestedLimit);
@@ -1058,9 +1128,22 @@ export class AgyAgentClient extends EventEmitter {
     this.historyMessages = requestedLimit > 0
       ? mergedMessages.slice(-requestedLimit)
       : mergedMessages;
+    const isComplete =
+      requestedLimit === 0 ||
+      (persistedMessages.length > 0 &&
+        !this.lastTranscriptTruncated &&
+        !this.lastTranscriptHasMore &&
+        persistedMessages.length < requestedLimit);
     this.historyLoadedConversationId = this.conversationId;
-    this.historyLoadedLimit = requestedLimit;
-    this.historyIsPartial = requestedLimit > 0;
+    this.historyLoadedLimit = isComplete ? 0 : requestedLimit;
+    this.historyIsPartial =
+      requestedLimit > 0 &&
+      (this.lastTranscriptTruncated ||
+        this.lastTranscriptHasMore ||
+        persistedMessages.length >= requestedLimit);
+    if (this.lastTranscriptSignature) {
+      this.historyFileSignature = this.lastTranscriptSignature;
+    }
     this.historyNeedsReload = false;
   }
 
@@ -1245,6 +1328,7 @@ export class AgyAgentClient extends EventEmitter {
     this.historyLoadedConversationId = null;
     this.historyLoadedLimit = null;
     this.historyIsPartial = false;
+    this.historyFileSignature = null;
     this.historyNeedsReload = false;
   }
 
@@ -1257,7 +1341,41 @@ export class AgyAgentClient extends EventEmitter {
     this.historyLoadedConversationId = null;
     this.historyLoadedLimit = null;
     this.historyIsPartial = false;
+    this.historyFileSignature = null;
     this.historyNeedsReload = true;
+  }
+
+  /**
+   * Check whether the backing transcript file has changed since the last load.
+   * Returns true and invalidates the cache if a reload is needed; returns false
+   * when the in-memory snapshot is already up to date.
+   */
+  public invalidateHistoryCacheIfStale(): boolean {
+    if (
+      !this.conversationId ||
+      this.historyLoadedConversationId !== this.conversationId ||
+      this.historyNeedsReload ||
+      this.historyOverlayTurns.length > 0 ||
+      !this.historyFileSignature
+    ) {
+      this.historyNeedsReload = true;
+      return true;
+    }
+    try {
+      const transcriptPath = AgyAgentClient.getTranscriptPath(
+        this.getAgyDataDir(),
+        this.conversationId
+      );
+      const stat = fs.statSync(transcriptPath);
+      const signature = `${stat.mtimeMs}:${stat.size}`;
+      if (signature === this.historyFileSignature) {
+        return false;
+      }
+    } catch {
+      // Missing or unreadable file: fall through and mark stale.
+    }
+    this.historyNeedsReload = true;
+    return true;
   }
 
   private resetUsageState(): void {
@@ -2304,7 +2422,12 @@ export class AgyAgentClient extends EventEmitter {
   ): Promise<RpcResponse<SetModelResult>> {
     const suffix = parseAgyModelEffortSuffix(modelId);
     const fixedEffort = isAgyFixedEffortModel(modelId);
-    if (this.currentModelId === modelId && this.isRunning()) {
+    const cachedModels = AgyAgentClient.modelsCache.get(this.getModelsCacheKey()) || [];
+    const matchesRunningFixedAlias =
+      fixedEffort &&
+      this.isRunning() &&
+      resolveAgyOrchestratorAlias(modelId, cachedModels) === this.currentModelId;
+    if ((this.currentModelId === modelId || matchesRunningFixedAlias) && this.isRunning()) {
       if (suffix) this.currentEffort = suffix.effort;
       else if (fixedEffort) this.currentEffort = "";
       return {
@@ -2426,6 +2549,7 @@ export class AgyAgentClient extends EventEmitter {
         messages: this.historyMessages,
         totalMessages: this.historyMessages.length,
         partialHistory: this.historyIsPartial,
+        hasMoreHistory: this.historyIsPartial,
       },
     };
   }
@@ -2493,7 +2617,10 @@ export class AgyAgentClient extends EventEmitter {
   /**
    * Switch or resume a previous conversation by ID.
    */
-  async switchSession(conversationId: string): Promise<RpcResponse> {
+  async switchSession(
+    conversationId: string,
+    options?: { modelId?: string; effort?: string }
+  ): Promise<RpcResponse> {
     const nextConversationId = conversationId.trim();
     const workspacePath = this.options.workspacePath || this.options.cwd;
     const workspaceStatus = AgyAgentClient.getConversationWorkspaceStatus(
@@ -2517,10 +2644,13 @@ export class AgyAgentClient extends EventEmitter {
       };
     }
 
-    return this.enqueueLifecycle(() => this.switchSessionInternal(nextConversationId));
+    return this.enqueueLifecycle(() => this.switchSessionInternal(nextConversationId, options));
   }
 
-  private async switchSessionInternal(conversationId: string): Promise<RpcResponse> {
+  private async switchSessionInternal(
+    conversationId: string,
+    options?: { modelId?: string; effort?: string }
+  ): Promise<RpcResponse> {
     if (this.isTurnStreaming) {
       return {
         type: "response",
@@ -2532,8 +2662,34 @@ export class AgyAgentClient extends EventEmitter {
 
     const previousConversationId = this.conversationId;
     const previousOrigin = this.conversationOrigin;
+    const previousModelId = this.currentModelId;
+    const previousEffort = this.currentEffort;
     this.conversationId = conversationId;
     this.conversationOrigin = "resumed";
+    if (options?.modelId?.trim()) {
+      const requestedModel = options.modelId.trim();
+      this.currentModelId = requestedModel;
+      const suffix = parseAgyModelEffortSuffix(requestedModel);
+      if (suffix) {
+        this.currentEffort = suffix.effort;
+      } else if (isAgyFixedEffortModel(requestedModel)) {
+        this.currentEffort = "";
+      } else if (options.effort) {
+        const normalizedEffort = options.effort.trim().toLowerCase();
+        if (isAgyEffortLevel(normalizedEffort)) {
+          this.currentEffort = normalizedEffort;
+        }
+      }
+    } else if (
+      options?.effort &&
+      !isAgyFixedEffortModel(this.currentModelId) &&
+      !parseAgyModelEffortSuffix(this.currentModelId)
+    ) {
+      const normalizedEffort = options.effort.trim().toLowerCase();
+      if (isAgyEffortLevel(normalizedEffort)) {
+        this.currentEffort = normalizedEffort;
+      }
+    }
     this.resetHistoryCache();
     this.usageLoadPromise = this.restorePersistedUsage(conversationId);
     await this.usageLoadPromise;
@@ -2550,6 +2706,8 @@ export class AgyAgentClient extends EventEmitter {
       // restarting Obsidian.
       this.conversationId = previousConversationId;
       this.conversationOrigin = previousOrigin;
+      this.currentModelId = previousModelId;
+      this.currentEffort = previousEffort;
       this.resetHistoryCache();
       this.usageLoadPromise = this.restorePersistedUsage(previousConversationId);
       await this.usageLoadPromise;
@@ -2568,6 +2726,8 @@ export class AgyAgentClient extends EventEmitter {
       await this.destroyInternal();
       this.conversationId = previousConversationId;
       this.conversationOrigin = previousOrigin;
+      this.currentModelId = previousModelId;
+      this.currentEffort = previousEffort;
       this.resetHistoryCache();
       this.usageLoadPromise = this.restorePersistedUsage(previousConversationId);
       await this.usageLoadPromise;
@@ -2902,100 +3062,135 @@ export class AgyAgentClient extends EventEmitter {
     const dataDir = AgyAgentClient.getAgyDataDir();
     const metadataPath = path.join(dataDir, "cache", "conversation_metadata.json");
     const conversationsDir = path.join(dataDir, "conversations");
+    const brainDir = path.join(dataDir, "brain");
 
-    let metadata: Record<string, any> = {};
+    let metaSig = "";
     try {
-      const parsed = JSON.parse(fs.readFileSync(metadataPath, "utf8"));
-      if (parsed?.conversations && typeof parsed.conversations === "object") {
-        metadata = parsed.conversations;
-      }
+      const stat = fs.statSync(metadataPath);
+      metaSig = `${stat.mtimeMs}:${stat.size}`;
     } catch {
-      // AGY may be updating the cache, or an older version may not have it.
+      // Metadata cache may not exist.
     }
-
-    const conversationMtimes = new Map<string, number>();
+    let convDirMtime = 0;
     try {
-      for (const name of fs.readdirSync(conversationsDir)) {
-        const match = name.match(
-          /^([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.db$/i
+      convDirMtime = fs.statSync(conversationsDir).mtimeMs;
+    } catch {}
+    let brainDirMtime = 0;
+    try {
+      brainDirMtime = fs.statSync(brainDir).mtimeMs;
+    } catch {}
+
+    const cached = AgyAgentClient.conversationsCache;
+    let summaries: AgyConversationSummary[];
+    if (
+      cached &&
+      cached.dataDir === dataDir &&
+      cached.metaSig === metaSig &&
+      cached.convDirMtime === convDirMtime &&
+      cached.brainDirMtime === brainDirMtime
+    ) {
+      summaries = cached.summaries;
+    } else {
+      let metadata: Record<string, any> = {};
+      try {
+        const parsed = JSON.parse(fs.readFileSync(metadataPath, "utf8"));
+        if (parsed?.conversations && typeof parsed.conversations === "object") {
+          metadata = parsed.conversations;
+        }
+      } catch {
+        // AGY may be updating the cache, or an older version may not have it.
+      }
+
+      const conversationMtimes = new Map<string, number>();
+      try {
+        for (const name of fs.readdirSync(conversationsDir)) {
+          const match = name.match(
+            /^([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.db$/i
+          );
+          if (!match) continue;
+          try {
+            const stat = fs.statSync(path.join(conversationsDir, name));
+            if (stat.isFile()) conversationMtimes.set(match[1].toLowerCase(), stat.mtimeMs);
+          } catch {
+            // A conversation can be removed while the directory is scanned.
+          }
+        }
+      } catch {
+        // The brain directory below may still contain recoverable sessions.
+      }
+      try {
+        for (const name of fs.readdirSync(brainDir)) {
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(name)) {
+            continue;
+          }
+          const key = name.toLowerCase();
+          if (conversationMtimes.has(key)) continue;
+          try {
+            const stat = fs.statSync(path.join(brainDir, name));
+            if (stat.isDirectory()) conversationMtimes.set(key, stat.mtimeMs);
+          } catch {
+            // A conversation can be removed while the directory is scanned.
+          }
+        }
+      } catch {
+        // Return records backed by the conversations directory when brain is unavailable.
+      }
+
+      summaries = [];
+      for (const [key, record] of Object.entries(metadata)) {
+        const summary = record?.summary;
+        if (!summary || typeof summary !== "object") continue;
+
+        const conversationId =
+          typeof summary.ID === "string" && summary.ID.trim() ? summary.ID.trim() : key;
+        const conversationKey = conversationId.toLowerCase();
+        if (!conversationMtimes.has(conversationKey)) continue;
+
+        const stepCount = Number(summary.NumSteps) || 0;
+        // Match AGY's native picker behavior: empty startup shells are not
+        // recoverable conversations and should not clutter the list.
+        if (stepCount <= 0) continue;
+
+        const workspaceUris = Array.isArray(summary.WorkspaceURIs)
+          ? summary.WorkspaceURIs.filter((uri: unknown): uri is string => typeof uri === "string")
+          : [];
+        const updatedAt = Date.parse(
+          typeof record.last_modified_time === "string"
+            ? record.last_modified_time
+            : typeof summary.UpdatedAt === "string"
+              ? summary.UpdatedAt
+              : ""
         );
-        if (!match) continue;
-        try {
-          const stat = fs.statSync(path.join(conversationsDir, name));
-          if (stat.isFile()) conversationMtimes.set(match[1].toLowerCase(), stat.mtimeMs);
-        } catch {
-          // A conversation can be removed while the directory is scanned.
-        }
+        summaries.push({
+          conversationId,
+          title: typeof summary.Title === "string" ? summary.Title.trim() : "",
+          preview: typeof summary.Preview === "string" ? summary.Preview.trim() : "",
+          mtime: Number.isFinite(updatedAt) ? updatedAt : conversationMtimes.get(conversationKey) || 0,
+          stepCount,
+          workspaceUris,
+        });
       }
-    } catch {
-      // The brain directory below may still contain recoverable sessions.
-    }
-    try {
-      const brainDir = path.join(dataDir, "brain");
-      for (const name of fs.readdirSync(brainDir)) {
-        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(name)) {
-          continue;
-        }
-        const key = name.toLowerCase();
-        if (conversationMtimes.has(key)) continue;
-        try {
-          const stat = fs.statSync(path.join(brainDir, name));
-          if (stat.isDirectory()) conversationMtimes.set(key, stat.mtimeMs);
-        } catch {
-          // A conversation can be removed while the directory is scanned.
-        }
-      }
-    } catch {
-      // Return records backed by the conversations directory when brain is unavailable.
+      summaries.sort((a, b) => b.mtime - a.mtime);
+      AgyAgentClient.conversationsCache = {
+        dataDir,
+        metaSig,
+        convDirMtime,
+        brainDirMtime,
+        summaries,
+      };
     }
 
-    const summaries: AgyConversationSummary[] = [];
-    for (const [key, record] of Object.entries(metadata)) {
-      const summary = record?.summary;
-      if (!summary || typeof summary !== "object") continue;
-
-      const conversationId =
-        typeof summary.ID === "string" && summary.ID.trim() ? summary.ID.trim() : key;
-      const conversationKey = conversationId.toLowerCase();
-      if (!conversationMtimes.has(conversationKey)) continue;
-
-      const stepCount = Number(summary.NumSteps) || 0;
-      // Match AGY's native picker behavior: empty startup shells are not
-      // recoverable conversations and should not clutter the list.
-      if (stepCount <= 0) continue;
-
-      const workspaceUris = Array.isArray(summary.WorkspaceURIs)
-        ? summary.WorkspaceURIs.filter((uri: unknown): uri is string => typeof uri === "string")
-        : [];
-      const updatedAt = Date.parse(
-        typeof record.last_modified_time === "string"
-          ? record.last_modified_time
-          : typeof summary.UpdatedAt === "string"
-            ? summary.UpdatedAt
-            : ""
-      );
-      summaries.push({
-        conversationId,
-        title: typeof summary.Title === "string" ? summary.Title.trim() : "",
-        preview: typeof summary.Preview === "string" ? summary.Preview.trim() : "",
-        mtime: Number.isFinite(updatedAt) ? updatedAt : conversationMtimes.get(conversationKey) || 0,
-        stepCount,
-        workspaceUris,
-      });
-    }
-
-    let filtered = summaries;
     if (cwd) {
       // Do not treat AGY's unscoped print-mode records as belonging to the
       // current vault. Pimate has its own ownership index for records it
       // created or the user explicitly imports; this low-level method only
       // trusts an explicit AGY workspace URI.
-      filtered = summaries.filter((summary) =>
+      return summaries.filter((summary) =>
         AgyAgentClient.belongsToWorkspace(summary, cwd)
       );
     }
 
-    return filtered.sort((a, b) => b.mtime - a.mtime);
+    return [...summaries];
   }
 
   static getCachedQuotaStatus(

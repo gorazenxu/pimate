@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
@@ -538,7 +541,14 @@ test("AGY history keeps full total and can page to the very first message", asyn
   const c = { engine: "antigravity", getMessages: async ({ limit }) => {
     limits.push(limit);
     const selected = limit > 0 ? messages.slice(-limit) : messages;
-    return { success: true, data: { messages: selected, totalMessages: selected.length } };
+    return {
+      success: true,
+      data: {
+        messages: selected,
+        totalMessages: selected.length,
+        partialHistory: limit > 0 && messages.length > limit,
+      },
+    };
   } };
   const { v, tab } = view(c);
   v.plugin.settings.maxHistoryDisplay = 100;
@@ -549,16 +559,20 @@ test("AGY history keeps full total and can page to the very first message", asyn
     else v.renderedMessages.push(msg);
   };
   await v.loadMessages();
-  assert.deepEqual(limits, [0]);
-  assert.equal(v.historyTotalCount, 245);
+  assert.deepEqual(limits, [100]);
+  assert.equal(v.historyTotalCount, 100);
   assert.equal(v.historyShownCount, 100);
+  assert.equal(v.historyHasMoreRemote, true);
   assert.deepEqual(v.renderedMessages, messages.slice(-100));
   await v.loadMoreHistory(50);
+  assert.deepEqual(limits, [100, 0]);
+  assert.equal(v.historyTotalCount, 245);
+  assert.equal(v.historyHasMoreRemote, false);
   assert.deepEqual(v.renderedMessages, messages.slice(-150));
-  await v.loadMoreHistory(v.historyTotalCount);
+  await v.loadMoreHistory(Infinity);
   assert.deepEqual(v.renderedMessages, messages);
   assert.equal(v.historyShownCount, 245);
-  assert.deepEqual(limits, [0], "paging uses the same snapshot, no duplicate transcript reads");
+  assert.deepEqual(limits, [100, 0], "paging uses the same snapshot, no duplicate transcript reads");
 });
 
 test("model popup still opens when an AGY tab has no running client (e.g. failed startup)", async () => {
@@ -714,4 +728,198 @@ test("deriveAgyUsageDeltas keeps pimate-origin multi-turn first observations and
   assert.equal(rows[1].baseline, false);
   assert.equal(rows[1].delta.total, 250);
   assert.equal(rows[2].baseline, true);
+});
+
+test("switching back to an unchanged AGY tab uses historySnapshot and skips loadMessages", async () => {
+  let getMessagesCalls = 0;
+  const cachedMessages = [{ role: "user", content: [{ type: "text", text: "cached agy" }] }];
+  const agyClient = {
+    engine: "antigravity",
+    isRunning: () => true,
+    getConversationId: () => "11111111-1111-4111-8111-111111111111",
+    invalidateHistoryCacheIfStale: () => false,
+    getMessages: async () => {
+      getMessagesCalls++;
+      return { success: true, data: { messages: cachedMessages, totalMessages: 1 } };
+    },
+    getState: async () => ({ success: true, data: {} }),
+    getCommands: async () => ({ success: true, data: { commands: [] } }),
+    getSessionStats: async () => ({ success: true, data: {} }),
+  };
+  const { v, tab: agyTab } = view(agyClient);
+  agyTab.engine = "antigravity";
+  agyTab.sessionId = "11111111-1111-4111-8111-111111111111";
+  agyTab.historySnapshot = {
+    client: agyClient,
+    sessionId: agyTab.sessionId,
+    messages: cachedMessages,
+    total: 1,
+    complete: true,
+    partialHistory: false,
+  };
+  const otherClient = {
+    engine: "pi",
+    isRunning: () => true,
+    getMessages: async () => ({ success: true, data: { messages: [] } }),
+    getEntries: async () => ({ success: false }),
+    getState: async () => ({ success: true, data: {} }),
+    getCommands: async () => ({ success: true, data: { commands: [] } }),
+    getSessionStats: async () => ({ success: true, data: {} }),
+  };
+  const otherTab = { id: "tab-2", engine: "pi", label: "Pi", client: otherClient, isStreaming: false };
+  v.tabs.push(otherTab);
+  v.activeTabId = otherTab.id;
+  v.client = otherClient;
+  Object.assign(v, { forkMessagesByEntryId: new Map(), forkScopeVersion: 0 });
+  for (const name of [
+    "closeModelPopup", "closeEffortPopup", "saveActiveComposerState",
+    "updateEngineDisplay", "restoreComposerState", "renderTabs", "resetActiveRenderState",
+    "updateWidget", "renderActiveTabRuntimeStatus", "renderActiveTabSpeed", "updateButtons",
+    "renderActiveTabModelAndEffort", "showPendingExtensionRequest", "loadAvailableCommands",
+  ]) {
+    v[name] = () => {};
+  }
+  v.ensureTabClient = async () => {};
+  v.refreshStateDisplay = async () => {};
+  v.refreshForkMessages = async () => {};
+  v.persistSessionTabs = async () => {};
+  v.renderMessageFromHistory = (msg) => { v.renderedMessages.push(msg); };
+
+  await v.switchToTab(agyTab.id);
+  assert.equal(getMessagesCalls, 0);
+  assert.deepEqual(v.renderedMessages, cachedMessages);
+});
+
+test("switchToTab updates footer model and effort immediately before ensureTabClient resolves", async () => {
+  const startGate = deferred();
+  const piClient = { engine: "pi", isRunning: () => true };
+  const { v, tab: piTab } = view(piClient);
+  piTab.engine = "pi";
+  piTab.modelProvider = "anthropic";
+  piTab.modelId = "claude-sonnet-4-5";
+  piTab.thinkingLevel = "medium";
+
+  const agyTab = {
+    id: "tab-agy",
+    engine: "antigravity",
+    label: "AGY",
+    client: null,
+    isStreaming: false,
+    modelProvider: "antigravity",
+    modelId: "gemini-4-neon-xhigh",
+    thinkingLevel: "xhigh",
+  };
+  v.tabs.push(agyTab);
+  Object.assign(v, { forkMessagesByEntryId: new Map(), forkScopeVersion: 0 });
+  const modelLabel = { text: "", title: "", setText(t) { this.text = t; }, setAttribute(k, val) { if (k === "title") this.title = val; } };
+  const effortLabel = { text: "", setText(t) { this.text = t; } };
+  v.footerModelLabel = modelLabel;
+  v.footerEffortCurrent = effortLabel;
+  for (const name of [
+    "closeModelPopup", "closeEffortPopup", "saveActiveComposerState",
+    "updateEngineDisplay", "restoreComposerState", "renderTabs", "resetActiveRenderState",
+    "updateWidget", "renderActiveTabRuntimeStatus", "renderActiveTabSpeed", "updateButtons",
+    "showPendingExtensionRequest", "loadAvailableCommands", "refreshTopbarQuota",
+  ]) {
+    v[name] = () => {};
+  }
+  v.ensureTabClient = () => startGate.promise;
+
+  v.renderActiveTabModelAndEffort();
+  assert.equal(modelLabel.title, "anthropic/claude-sonnet-4-5");
+
+  const switching = v.switchToTab(agyTab.id);
+  assert.match(modelLabel.title, /antigravity\/gemini-4-neon-xhigh/);
+  assert.notEqual(effortLabel.text, "");
+
+  // Even if ensureTabClient fails to create a client, the target tab's model remains displayed.
+  startGate.resolve();
+  await switching;
+  assert.match(modelLabel.title, /antigravity\/gemini-4-neon-xhigh/);
+});
+
+test("readLastMessagesFromFile tail-slices files over 2MB and supports full read on demand", async (t) => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "pimate-pi-tail-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const sessionPath = join(dir, "session.jsonl");
+  const entries = Array.from({ length: 240 }, (_, i) => ({
+    type: "message",
+    id: `entry-${i}`,
+    message: { role: "user", content: [{ type: "text", text: `pi-msg-${i}:` + "x".repeat(12000) }] },
+  }));
+  await fs.writeFile(sessionPath, entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+
+  const { v } = view(null);
+  const tail = v.readLastMessagesFromFile(sessionPath, 50);
+  assert.equal(tail.truncated, true);
+  assert.equal(tail.messages.length, 50);
+  assert.ok(tail.total < 240);
+  assert.equal(tail.messages.at(-1).content[0].text, entries.at(-1).message.content[0].text);
+
+  const full = v.readLastMessagesFromFile(sessionPath, 0, { tailOnly: false });
+  assert.equal(full.truncated, false);
+  assert.equal(full.total, 240);
+  assert.equal(full.messages[0].content[0].text, entries[0].message.content[0].text);
+});
+
+test("cold-start Pi switchToTab shows local preview before ensureTabClient resolves", async (t) => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "pimate-pi-preview-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const sessionPath = join(dir, "cold-session.jsonl");
+  await fs.writeFile(sessionPath, JSON.stringify({
+    type: "message",
+    id: "e1",
+    message: { role: "user", content: [{ type: "text", text: "local preview text" }] },
+  }) + "\n");
+
+  const startGate = deferred();
+  const piClient = {
+    engine: "pi",
+    isRunning: () => true,
+    getEntries: async () => ({
+      success: true,
+      data: {
+        entries: [{
+          type: "message",
+          id: "e1",
+          message: { role: "user", content: [{ type: "text", text: "authoritative branch text" }] },
+        }],
+        leafId: "e1",
+      },
+    }),
+    getState: async () => ({ success: true, data: {} }),
+    getCommands: async () => ({ success: true, data: { commands: [] } }),
+    getSessionStats: async () => ({ success: true, data: {} }),
+  };
+
+  const { v, tab } = view(null);
+  tab.engine = "pi";
+  tab.sessionFile = sessionPath;
+  Object.assign(v, { forkMessagesByEntryId: new Map(), forkScopeVersion: 0 });
+  for (const name of [
+    "closeModelPopup", "closeEffortPopup", "saveActiveComposerState",
+    "updateEngineDisplay", "restoreComposerState", "renderTabs", "resetActiveRenderState",
+    "updateWidget", "renderActiveTabRuntimeStatus", "renderActiveTabSpeed", "updateButtons",
+    "renderActiveTabModelAndEffort", "showPendingExtensionRequest", "loadAvailableCommands",
+  ]) {
+    v[name] = () => {};
+  }
+  v.isSessionFileInCurrentWorkspace = () => true;
+  v.refreshStateDisplay = async () => {};
+  v.refreshForkMessages = async () => {};
+  v.persistSessionTabs = async () => {};
+  v.ensureTabClient = async (target) => {
+    await startGate.promise;
+    target.client = piClient;
+  };
+  v.renderMessageFromHistory = (msg) => { v.renderedMessages.push(msg); };
+
+  const switching = v.switchToTab(tab.id);
+  assert.equal(v.renderedMessages.length, 1);
+  assert.equal(v.renderedMessages[0].content[0].text, "local preview text");
+
+  startGate.resolve();
+  await switching;
+  assert.equal(v.renderedMessages.length, 1);
+  assert.equal(v.renderedMessages[0].content[0].text, "authoritative branch text");
 });

@@ -330,3 +330,104 @@ test("journal rotates, redacts before storage and excludes conversation payloads
   assert.ok(!/demo@example|private-key|PRIVATE CONVERSATION|PRIVATE PROMPT/.test(calls[1].line));
   assert.ok(!calls[1].file.includes("synthetic-private-vault"));
 });
+
+test("invalidateHistoryCacheIfStale skips reload when transcript stat is unchanged and reloads when modified", async t => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "pimate-stale-test-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const convId = "11111111-1111-4111-8111-111111111111";
+  const logDir = join(dir, "brain", convId, ".system_generated", "logs");
+  await fs.mkdir(logDir, { recursive: true });
+  const transcriptPath = join(logDir, "transcript.jsonl");
+  await fs.writeFile(transcriptPath, JSON.stringify({ type: "USER_INPUT", content: "first" }) + "\n");
+
+  const client = new AgyAgentClient({ conversationId: convId, trackUsage: false });
+  client.getAgyDataDir = () => dir;
+
+  assert.equal(client.invalidateHistoryCacheIfStale(), true);
+  const first = (await client.getMessages({ limit: 100 })).data.messages;
+  assert.equal(first.length, 1);
+
+  assert.equal(client.invalidateHistoryCacheIfStale(), false);
+
+  await fs.appendFile(transcriptPath, JSON.stringify({ type: "PLANNER_RESPONSE", content: "second" }) + "\n");
+  assert.equal(client.invalidateHistoryCacheIfStale(), true);
+  const second = (await client.getMessages({ limit: 100 })).data.messages;
+  assert.equal(second.length, 2);
+});
+
+test("switchSession applies model/effort before start and setModel avoids duplicate restart for running orchestrator alias", async t => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "pimate-switch-model-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const convId = "22222222-2222-4222-8222-222222222222";
+  await fs.mkdir(join(dir, "brain", convId), { recursive: true });
+  const origGetAgyDataDir = AgyAgentClient.getAgyDataDir;
+  AgyAgentClient.getAgyDataDir = () => dir;
+  t.after(() => { AgyAgentClient.getAgyDataDir = origGetAgyDataDir; });
+
+  const client = new AgyAgentClient({ modelId: "gemini-4-hydrogen-medium", effort: "medium", trackUsage: false });
+  let starts = 0;
+  let restarts = 0;
+  client.destroyInternal = async () => {};
+  client.startInternal = async () => {
+    starts++;
+    client.process = { killed: false };
+    client.currentModelId = "gemini-pro-orchestrator-argon";
+  };
+  client.restart = async () => { restarts++; };
+
+  const res = await client.switchSession(convId, { modelId: "gemini-pro-orchestrator-g1-pro", effort: "high" });
+  assert.equal(res.success, true);
+  assert.equal(starts, 1);
+
+  const cacheKey = client.getModelsCacheKey();
+  AgyAgentClient.modelsCache.set(cacheKey, [
+    { id: "gemini-pro-orchestrator-argon", provider: "antigravity", name: "Orchestrator" },
+  ]);
+  t.after(() => AgyAgentClient.modelsCache.delete(cacheKey));
+
+  const setRes = await client.setModel("antigravity", "gemini-pro-orchestrator-g1-pro");
+  assert.equal(setRes.success, true);
+  assert.equal(restarts, 0);
+});
+
+test("listConversations caches results by metadata and directory mtimes", async t => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "pimate-list-cache-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const convId = "33333333-3333-4333-8333-333333333333";
+  await fs.mkdir(join(dir, "cache"), { recursive: true });
+  await fs.mkdir(join(dir, "conversations"), { recursive: true });
+  await fs.mkdir(join(dir, "brain", convId), { recursive: true });
+  const metaPath = join(dir, "cache", "conversation_metadata.json");
+  await fs.writeFile(metaPath, JSON.stringify({
+    conversations: {
+      [convId]: {
+        summary: { ID: convId, Title: "First", NumSteps: 2, WorkspaceURIs: [] },
+        last_modified_time: "2026-12-07T10:00:00Z",
+      },
+    },
+  }));
+
+  const origGetAgyDataDir = AgyAgentClient.getAgyDataDir;
+  AgyAgentClient.getAgyDataDir = () => dir;
+  t.after(() => { AgyAgentClient.getAgyDataDir = origGetAgyDataDir; });
+
+  const first = AgyAgentClient.listConversations();
+  assert.equal(first.length, 1);
+  assert.equal(first[0].title, "First");
+  first.push({ conversationId: "mutated", title: "", preview: "", mtime: 0, stepCount: 1, workspaceUris: [] });
+
+  const second = AgyAgentClient.listConversations();
+  assert.equal(second.length, 1);
+
+  await fs.writeFile(metaPath, JSON.stringify({
+    conversations: {
+      [convId]: {
+        summary: { ID: convId, Title: "Updated Title", NumSteps: 3, WorkspaceURIs: [] },
+        last_modified_time: "2026-12-07T10:05:00Z",
+      },
+    },
+  }));
+  const third = AgyAgentClient.listConversations();
+  assert.equal(third.length, 1);
+  assert.equal(third[0].title, "Updated Title");
+});
