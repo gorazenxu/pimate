@@ -3,6 +3,7 @@ import {
   WorkspaceLeaf,
   Notice,
   MarkdownRenderer,
+  Component,
   FileSystemAdapter,
   Modal,
   App,
@@ -171,6 +172,8 @@ interface ResumeSessionPreviewCacheEntry {
 
 const SESSION_PREVIEW_MAX_BYTES = 128 * 1024;
 const PI_HISTORY_TAIL_BYTES = 2 * 1024 * 1024;
+const PI_LINEAR_FAST_PATH_MIN_BYTES = 256 * 1024;
+const MAX_HISTORY_TOOL_RESULT_CHARS = 8_000;
 const AGY_HISTORY_LIST_CACHE_MS = 10_000;
 // AGY's stream-json input currently accepts text content blocks only. Pasted
 // images are materialized here so AGY can read them from the active vault.
@@ -337,6 +340,8 @@ export class PiAgentView extends ItemView {
   private pendingAutoTitles = new Map<string, string>();
   private agyTitleGenerationTail: Promise<void> = Promise.resolve();
   private renderedMessages: RenderedMessage[] = [];
+  private chatRenderComponent: Component | null = null;
+  private streamPreviewComponent: Component | null = null;
   // History paging (used for fast file-based load of large sessions).
   private historyShownCount = 0;     // currently displayed
   private historyTotalCount = 0;     // total messages in file
@@ -729,7 +734,7 @@ export class PiAgentView extends ItemView {
                 t.label = "";
                 t.pendingManualTitle = undefined;
               }
-              if (this.chatContainer) this.chatContainer.empty();
+              if (this.chatContainer) this.clearChatContainer();
               this.renderedMessages = [];
               this.renderEmptyState();
               
@@ -1373,7 +1378,7 @@ export class PiAgentView extends ItemView {
     tab.label = "";
     
     if (tab.id === this.activeTabId) {
-      if (this.chatContainer) this.chatContainer.empty();
+      if (this.chatContainer) this.clearChatContainer();
       this.renderedMessages = [];
       this.pendingQueuedMessages = [];
       this.renderEmptyState();
@@ -1484,7 +1489,7 @@ export class PiAgentView extends ItemView {
     this.client = client;
     if ((canShowSnapshot || showedLocalPreview) && client !== cachedClient && !showedLocalPreview) {
       this.resetActiveRenderState();
-      this.chatContainer?.empty();
+      this.clearChatContainer();
       this.renderedMessages = [];
       this.activeBranchHistory = null;
       this.historyShownCount = 0;
@@ -2127,9 +2132,48 @@ export class PiAgentView extends ItemView {
     }
   }
 
+  private createRenderComponent(): Component {
+    if (typeof Component === "function") {
+      const comp = new Component();
+      comp.load?.();
+      return comp;
+    }
+    return this as unknown as Component;
+  }
+
+  private getChatRenderComponent(): Component {
+    if (!this.chatRenderComponent) {
+      this.chatRenderComponent = this.createRenderComponent();
+    }
+    return this.chatRenderComponent;
+  }
+
+  private unloadStreamPreviewComponent(): void {
+    const comp = this.streamPreviewComponent;
+    this.streamPreviewComponent = null;
+    if (comp && comp !== (this as unknown as Component)) {
+      comp.unload?.();
+    }
+  }
+
+  private resetChatRenderComponent(): void {
+    this.unloadStreamPreviewComponent();
+    const comp = this.chatRenderComponent;
+    this.chatRenderComponent = null;
+    if (comp && comp !== (this as unknown as Component)) {
+      comp.unload?.();
+    }
+  }
+
+  private clearChatContainer(): void {
+    this.resetChatRenderComponent();
+    this.chatContainer?.empty();
+  }
+
   private resetActiveRenderState(): void {
     if (this.renderTimeout) window.clearTimeout(this.renderTimeout);
     this.renderTimeout = null;
+    this.unloadStreamPreviewComponent();
     this.streamingTextEl = null;
     this.streamingCursorEl = null;
     this.streamRenderVersions = new WeakMap();
@@ -2703,6 +2747,7 @@ export class PiAgentView extends ItemView {
 
       // Finalize all streaming text blocks: replace the cheap <pre>-style buffer
       // with a single full MarkdownRenderer pass.
+      this.unloadStreamPreviewComponent();
       const streamingBlocks =
         this.currentAssistantMsg.contentEl.querySelectorAll(
           ".pi-agent-text-block"
@@ -2726,7 +2771,7 @@ export class PiAgentView extends ItemView {
             this.normalizeAssistantMarkdown(raw),
             textBlock as HTMLElement,
             "",
-            this
+            this.getChatRenderComponent()
           ));
         } else {
           textBlock.remove();
@@ -3817,7 +3862,7 @@ export class PiAgentView extends ItemView {
     );
     if (summary && summary.trim()) {
       const body = wrap.createDiv("pi-agent-compaction-body markdown-preview-view markdown-rendered");
-      void MarkdownRenderer.render(this.app, summary, body, "", this);
+      void MarkdownRenderer.render(this.app, summary, body, "", this.getChatRenderComponent());
     }
     if (!options.prependHistory) this.scrollToBottom(true, true);
   }
@@ -5583,7 +5628,7 @@ export class PiAgentView extends ItemView {
     this.renderTabs();
 
     // 清除聊天框 DOM 状态
-    if (this.chatContainer) this.chatContainer.empty();
+    if (this.chatContainer) this.clearChatContainer();
     this.renderedMessages = [];
     this.pendingQueuedMessages = [];
     this.activeBranchHistory = null;
@@ -6260,7 +6305,7 @@ export class PiAgentView extends ItemView {
       );
       if (preview.messages.length > 0) {
         this.resetActiveRenderState();
-        if (this.chatContainer) this.chatContainer.empty();
+        if (this.chatContainer) this.clearChatContainer();
         this.renderedMessages = [];
         this.historyBannerEl = null;
         this.renderEmptyState();
@@ -6330,7 +6375,7 @@ export class PiAgentView extends ItemView {
     active.restored = true;
 
     this.resetActiveRenderState();
-    if (this.chatContainer) this.chatContainer.empty();
+    if (this.chatContainer) this.clearChatContainer();
     this.renderedMessages = [];
 
     await this.switchToTab(active.id);
@@ -6411,7 +6456,7 @@ export class PiAgentView extends ItemView {
         limit > 0 ? limit : 0
       );
       this.resetActiveRenderState();
-      if (this.chatContainer) this.chatContainer.empty();
+      if (this.chatContainer) this.clearChatContainer();
       this.renderedMessages = [];
       this.historyBannerEl = null;
       this.renderEmptyState();
@@ -6506,7 +6551,7 @@ export class PiAgentView extends ItemView {
     active.pendingManualTitle = undefined;
     active.restored = true;
     this.resetActiveRenderState();
-    if (this.chatContainer) this.chatContainer.empty();
+    if (this.chatContainer) this.clearChatContainer();
     this.renderedMessages = [];
     await this.switchToTab(active.id);
     const restoredClient = active.client as AgentClient | null;
@@ -7618,10 +7663,41 @@ export class PiAgentView extends ItemView {
    * Convert one Pi session-tree entry into the history payload understood by
    * renderMessageFromHistory.  Non-renderable metadata entries are skipped.
    */
+  private compactHistoryMessageForMemory(msg: any): any {
+    if (!msg || typeof msg !== "object" || msg.role !== "toolResult") {
+      return msg;
+    }
+    if (typeof msg.content === "string") {
+      if (msg.content.length <= MAX_HISTORY_TOOL_RESULT_CHARS) return msg;
+      return { ...msg, content: msg.content.slice(0, MAX_HISTORY_TOOL_RESULT_CHARS) + "\n…" };
+    }
+    if (Array.isArray(msg.content)) {
+      const needsCompaction = msg.content.some(
+        (block: any) =>
+          block &&
+          typeof block === "object" &&
+          (block.type !== "text" ||
+            (typeof block.text === "string" && block.text.length > MAX_HISTORY_TOOL_RESULT_CHARS))
+      );
+      if (!needsCompaction) return msg;
+      const compacted = msg.content.map((block: any) => {
+        if (!block || typeof block !== "object") return block;
+        if (block.type === "text") {
+          const text = typeof block.text === "string" ? block.text : "";
+          if (text.length <= MAX_HISTORY_TOOL_RESULT_CHARS) return block;
+          return { ...block, text: text.slice(0, MAX_HISTORY_TOOL_RESULT_CHARS) + "\n…" };
+        }
+        return { type: "text", text: "[binary tool output omitted in history]" };
+      });
+      return { ...msg, content: compacted };
+    }
+    return msg;
+  }
+
   private sessionEntryToHistoryMessage(entry: SessionEntry): any | null {
     if (!entry?.id) return null;
     if (entry.type === "message" && entry.message) {
-      return { ...entry.message, entryId: entry.id };
+      return this.compactHistoryMessageForMemory({ ...entry.message, entryId: entry.id });
     }
     if (entry.type === "compaction") {
       return {
@@ -7728,6 +7804,133 @@ export class PiAgentView extends ItemView {
   }
 
   /**
+   * Stream a Pi JSONL session file in 1MB chunks to verify linear ancestry
+   * (no branches) using only the first 512 bytes of each line, then read and
+   * parse only the last `limit` renderable entries by byte offset.
+   * Returns `null` if the file is unreadable, has non-linear branches, or
+   * lacks recognizable tree headers so callers can fall back to `get_entries`.
+   */
+  public scanPiSessionFileChunked(
+    filePath: string,
+    limit: number,
+    options: { requireLinear?: boolean } = {}
+  ): { messages: any[]; total: number; isLinear: boolean } | null {
+    const requireLinear = options.requireLinear === true;
+    let fd: number | null = null;
+    try {
+      const stat = statSync(filePath);
+      if (stat.size <= 0) return { messages: [], total: 0, isLinear: true };
+      fd = openSync(filePath, "r");
+      const chunkSize = Math.min(1024 * 1024, Math.max(1, stat.size));
+      const chunkBuf = Buffer.allocUnsafe(chunkSize);
+      let remainder = Buffer.alloc(0);
+      let fileOffset = 0;
+      let prevTreeId: string | null = null;
+      let treeEntryCount = 0;
+      let total = 0;
+      const offsets: Array<{ start: number; end: number }> = [];
+      const keepLimit = limit > 0 ? limit + 8 : 0;
+
+      while (fileOffset < stat.size) {
+        const toRead = Math.min(chunkBuf.length, stat.size - fileOffset);
+        const bytesRead = readSync(fd, chunkBuf, 0, toRead, fileOffset);
+        if (bytesRead <= 0) break;
+        const slice = chunkBuf.subarray(0, bytesRead);
+        const work = remainder.length > 0 ? Buffer.concat([remainder, slice]) : slice;
+        const workStartOffset = fileOffset - remainder.length;
+        fileOffset += bytesRead;
+
+        let lineStart = 0;
+        while (lineStart < work.length) {
+          const nlIdx = work.indexOf(0x0a, lineStart);
+          if (nlIdx < 0) break;
+          let lineEnd = nlIdx;
+          if (lineEnd > lineStart && work[lineEnd - 1] === 0x0d) {
+            lineEnd--;
+          }
+          if (lineEnd > lineStart) {
+            const head = work
+              .subarray(lineStart, Math.min(lineEnd, lineStart + 512))
+              .toString("utf8");
+            const typeMatch = head.match(/"type"\s*:\s*"([^"]+)"/);
+            if (!typeMatch) {
+              if (requireLinear) return null;
+              lineStart = nlIdx + 1;
+              continue;
+            }
+            const entryType = typeMatch[1];
+            const idMatch = head.match(/"id"\s*:\s*"([^"]+)"/);
+            const entryId = idMatch?.[1] ?? "";
+            if (requireLinear) {
+              if (entryType === "leaf_change" || (entryType !== "session" && !entryId)) {
+                return null;
+              }
+              if (entryType !== "session") {
+                const parentMatch = head.match(/"parentId"\s*:\s*(null|"[^"]+")/);
+                let parentId: string | null;
+                if (parentMatch) {
+                  parentId = parentMatch[1] === "null" ? null : parentMatch[1].slice(1, -1);
+                } else if (treeEntryCount === 0) {
+                  parentId = null;
+                } else {
+                  return null;
+                }
+                const expectedParent = treeEntryCount === 0 ? null : prevTreeId;
+                if (parentId !== expectedParent) {
+                  return null;
+                }
+                prevTreeId = entryId;
+                treeEntryCount++;
+              }
+            }
+            if (
+              entryId &&
+              (entryType === "message" ||
+                entryType === "compaction" ||
+                entryType === "branch_summary")
+            ) {
+              total++;
+              offsets.push({
+                start: workStartOffset + lineStart,
+                end: workStartOffset + lineEnd,
+              });
+              if (keepLimit > 0 && offsets.length > keepLimit) {
+                offsets.shift();
+              }
+            }
+          }
+          lineStart = nlIdx + 1;
+        }
+        remainder =
+          lineStart < work.length ? Buffer.from(work.subarray(lineStart)) : Buffer.alloc(0);
+      }
+
+      const parsed: any[] = [];
+      for (const range of offsets) {
+        const len = range.end - range.start;
+        if (len <= 0) continue;
+        const lineBuf = Buffer.allocUnsafe(len);
+        const n = readSync(fd, lineBuf, 0, len, range.start);
+        if (n <= 0) continue;
+        try {
+          const entry = JSON.parse(lineBuf.subarray(0, n).toString("utf8")) as SessionEntry;
+          const historyMessage = this.sessionEntryToHistoryMessage(entry);
+          if (historyMessage) parsed.push(historyMessage);
+        } catch {
+          if (requireLinear) return null;
+        }
+      }
+
+      const messages = limit > 0 ? parsed.slice(-limit) : parsed;
+      return { messages, total, isLinear: true };
+    } catch {
+      return null;
+    } finally {
+      if (fd !== null) closeSync(fd);
+    }
+  }
+
+  /**
    * Read the last N renderable history entries from a JSONL session file.
    * Returns { messages, total } where total matches the UI history count.
    *
@@ -7744,6 +7947,12 @@ export class PiAgentView extends ItemView {
       if (!existsSync(filePath)) return { messages: [], total: 0, truncated: false };
       const stat = statSync(filePath);
       const useTail = options.tailOnly !== false && limit > 0 && stat.size > PI_HISTORY_TAIL_BYTES;
+      if (!useTail && stat.size > PI_HISTORY_TAIL_BYTES && limit > 0) {
+        const chunked = this.scanPiSessionFileChunked(filePath, limit, { requireLinear: false });
+        if (chunked) {
+          return { messages: chunked.messages, total: chunked.total, truncated: false };
+        }
+      }
       let text = "";
       if (useTail) {
         const length = Math.min(stat.size, PI_HISTORY_TAIL_BYTES);
@@ -7808,7 +8017,7 @@ export class PiAgentView extends ItemView {
     await this.persistSessionTabs();
 
     this.resetActiveRenderState();
-    if (this.chatContainer) this.chatContainer.empty();
+    if (this.chatContainer) this.clearChatContainer();
     this.renderedMessages = [];
     this.activeBranchHistory = null;
     await this.loadMessages({ forceRpc: !tab.engine || tab.engine === "pi" });
@@ -8796,7 +9005,7 @@ export class PiAgentView extends ItemView {
     this.renderActiveTabModelAndEffort();
 
     if (this.activeTab === tab) {
-      if (this.chatContainer) this.chatContainer.empty();
+      if (this.chatContainer) this.clearChatContainer();
       this.renderedMessages = [];
       this.pendingQueuedMessages = [];
       this.renderEmptyState();
@@ -8939,17 +9148,41 @@ export class PiAgentView extends ItemView {
     // A normal session load is allowed to use the fast JSONL path; do not let
     // a branch cache from the previously active tab leak into its pager.
     if (options.forceRpc) {
-      let branchMessages: any[];
-      try {
-        branchMessages = await this.readActiveBranchFromPi(tab, client);
-      } catch {
-        if (isCurrentRequest()) this.reportHistoryLoadFailure();
-        return;
+      let fastLinear: { messages: any[]; total: number; isLinear: boolean } | null = null;
+      if (
+        (!tab.engine || tab.engine === "pi") &&
+        !tab.requiresBranchHistoryRpc &&
+        filePath &&
+        existsSync(filePath)
+      ) {
+        try {
+          if (statSync(filePath).size >= PI_LINEAR_FAST_PATH_MIN_BYTES) {
+            fastLinear = this.scanPiSessionFileChunked(filePath, limit, { requireLinear: true });
+          }
+        } catch {
+          fastLinear = null;
+        }
       }
-      if (!isCurrentRequest()) return;
-      branchHistory = branchMessages;
-      total = branchMessages.length;
-      messages = limit > 0 ? branchMessages.slice(-limit) : branchMessages;
+      if (fastLinear !== null) {
+        messages = fastLinear.messages;
+        total = fastLinear.total;
+        usedFile = true;
+        branchHistory = null;
+        tab.requiresBranchHistoryRpc = false;
+      } else {
+        let branchMessages: any[];
+        try {
+          branchMessages = await this.readActiveBranchFromPi(tab, client);
+        } catch {
+          if (isCurrentRequest()) this.reportHistoryLoadFailure();
+          return;
+        }
+        if (!isCurrentRequest()) return;
+        const compactedBranch = branchMessages.map((m) => this.compactHistoryMessageForMemory(m));
+        branchHistory = compactedBranch;
+        total = compactedBranch.length;
+        messages = limit > 0 ? compactedBranch.slice(-limit) : compactedBranch;
+      }
     }
 
     // Prefer direct jsonl reads when possible. During streaming, RPC getMessages
@@ -8975,15 +9208,16 @@ export class PiAgentView extends ItemView {
         if (result.success && result.data) {
           const rpcMessages = (result.data as any).messages;
           if (!Array.isArray(rpcMessages)) throw new Error("Invalid history response");
+          const compactedRpc = rpcMessages.map((m: any) => this.compactHistoryMessageForMemory(m));
           partialHistory =
             client.engine === "antigravity" &&
             Boolean((result.data as any).partialHistory ?? (result.data as any).hasMoreHistory);
-          if (client.engine !== "pi" && !partialHistory) branchHistory = rpcMessages;
+          if (client.engine !== "pi" && !partialHistory) branchHistory = compactedRpc;
           const reportedTotal = Number((result.data as any).totalMessages);
-          total = Number.isFinite(reportedTotal) && reportedTotal >= rpcMessages.length
+          total = Number.isFinite(reportedTotal) && reportedTotal >= compactedRpc.length
             ? reportedTotal
-            : rpcMessages.length;
-          messages = limit > 0 ? rpcMessages.slice(-limit) : rpcMessages;
+            : compactedRpc.length;
+          messages = limit > 0 ? compactedRpc.slice(-limit) : compactedRpc;
         } else {
           throw new Error("Could not load session history");
         }
@@ -8999,25 +9233,39 @@ export class PiAgentView extends ItemView {
     if (options.replace && tab.isStreaming) return;
 
     if (!tab.isStreaming && (branchHistory !== null || usedFile || client.engine === "antigravity")) {
+      const sourceMessages = branchHistory ?? messages;
+      const snapshotMessages = limit > 0 && sourceMessages.length > limit
+        ? sourceMessages.slice(-limit)
+        : sourceMessages;
+      const snapshotComplete =
+        !partialHistory &&
+        branchHistory !== null &&
+        snapshotMessages.length === sourceMessages.length;
       tab.historySnapshot = {
         client,
         sessionFile: tab.sessionFile,
         sessionId: tab.sessionId,
-        messages: branchHistory ?? messages,
+        messages: snapshotMessages,
         total,
-        complete: !partialHistory && branchHistory !== null,
+        complete: snapshotComplete,
         partialHistory,
       };
     }
 
     if (options.replace) {
       this.resetActiveRenderState();
-      this.chatContainer?.empty();
+      this.clearChatContainer();
       this.renderedMessages = [];
       this.historyBannerEl = null;
       this.renderEmptyState();
     }
-    this.activeBranchHistory = branchHistory;
+    const releaseLinearPiBranchHistory =
+      (!tab.engine || tab.engine === "pi") &&
+      !tab.requiresBranchHistoryRpc &&
+      Boolean(filePath) &&
+      branchHistory !== null &&
+      branchHistory.length > messages.length;
+    this.activeBranchHistory = releaseLinearPiBranchHistory ? null : branchHistory;
     this.historyShownCount = messages.length;
     this.historyTotalCount = total;
     this.historyHasMoreRemote = partialHistory;
@@ -9224,7 +9472,7 @@ export class PiAgentView extends ItemView {
             rendered.el.setAttribute("data-raw-content", block.text);
             const textBlock =
               rendered.contentEl.createDiv("pi-agent-text-block markdown-preview-view markdown-rendered");
-            void MarkdownRenderer.render(this.app, this.normalizeAssistantMarkdown(block.text), textBlock, "", this);
+            void MarkdownRenderer.render(this.app, this.normalizeAssistantMarkdown(block.text), textBlock, "", this.getChatRenderComponent());
           } else if (block.type === "thinking" && this.plugin.settings.showThinking && String(block.thinking || "").trim()) {
             const tb = rendered.contentEl.createDiv("pi-agent-thinking-block is-collapsed");
             const header = tb.createDiv("pi-agent-thinking-header");
@@ -9452,6 +9700,7 @@ export class PiAgentView extends ItemView {
     this.closeModelPopup();
     this.closeEffortPopup();
     this.resetActiveRenderState();
+    this.resetChatRenderComponent();
     this.scrollFollower?.dispose();
     this.scrollFollower = null;
     if (this.thinkingTimer) {
@@ -9681,12 +9930,15 @@ export class PiAgentView extends ItemView {
     const textWithCursor = normalizedText + cursor;
     const finalRenderText = inCodeblock ? textWithCursor + "\n```" : textWithCursor;
 
+    this.unloadStreamPreviewComponent();
+    const previewComp = this.createRenderComponent();
+    this.streamPreviewComponent = previewComp;
     void MarkdownRenderer.render(
       this.app,
       finalRenderText,
       staging,
       "",
-      this
+      previewComp
     ).then(() => {
       if (this.viewClosed || this.streamRenderVersions !== versions
         || versions.get(targetEl) !== version || !targetEl.isConnected) return;
@@ -11459,6 +11711,7 @@ interface UsageCacheFile {
   size: number;
   mtimeMs: number;
   processedLines: number;
+  processedBytes?: number;
   records: UsageRecord[];
   requestRecords: RequestRecord[];
   currentProvider: string;
@@ -11471,6 +11724,13 @@ interface UsageCache {
 }
 
 const USAGE_CACHE_VERSION = 2;
+const USAGE_SCAN_CHUNK_BYTES = 1024 * 1024;
+let memoryUsageCache: {
+  cachePath: string;
+  mtimeMs: number;
+  size: number;
+  cache: UsageCache;
+} | null = null;
 
 function usageCachePath(): string {
   return join(homedir(), ".pi", "agent", "usage-cache.json");
@@ -11479,9 +11739,19 @@ function usageCachePath(): string {
 function loadUsageCache(cachePath: string): UsageCache | null {
   try {
     if (!existsSync(cachePath)) return null;
+    const st = statSync(cachePath);
+    if (
+      memoryUsageCache &&
+      memoryUsageCache.cachePath === cachePath &&
+      memoryUsageCache.mtimeMs === st.mtimeMs &&
+      memoryUsageCache.size === st.size
+    ) {
+      return memoryUsageCache.cache;
+    }
     const raw = readFileSync(cachePath, "utf8");
     const c = JSON.parse(raw) as UsageCache;
     if (!c || c.version !== USAGE_CACHE_VERSION || !c.perFile) return null;
+    memoryUsageCache = { cachePath, mtimeMs: st.mtimeMs, size: st.size, cache: c };
     return c;
   } catch {
     return null;
@@ -11491,102 +11761,161 @@ function loadUsageCache(cachePath: string): UsageCache | null {
 function saveUsageCache(cachePath: string, cache: UsageCache): void {
   try {
     writeFileSync(cachePath, JSON.stringify(cache), "utf8");
+    const st = statSync(cachePath);
+    memoryUsageCache = { cachePath, mtimeMs: st.mtimeMs, size: st.size, cache };
   } catch {
     // 缓存写入失败不影响统计结果，下次重建即可。
   }
 }
 
-// 解析单个会话文件。命中增量时只解析新增行；截断/轮转时全量重建。
-function parseUsageFile(
+// 解析单个会话文件。命中增量时只从上次已处理字节偏移流式分块读取新增行；截断/轮转时全量重建。
+export function parseUsageFile(
   fullPath: string,
   cached: UsageCacheFile | undefined,
   st: { size: number; mtimeMs: number }
 ): UsageCacheFile {
-  let content = "";
+  let fd: number | null = null;
   try {
-    content = readFileSync(fullPath, "utf8");
+    fd = openSync(fullPath, "r");
+    const prevBytes = cached ? (cached.processedBytes ?? cached.size) : -1;
+    let canResume = false;
+    if (cached && prevBytes >= 0 && st.size >= prevBytes) {
+      if (prevBytes === 0) {
+        canResume = true;
+      } else {
+        const probe = Buffer.allocUnsafe(1);
+        const readProbe = readSync(fd, probe, 0, 1, prevBytes - 1);
+        if (readProbe === 1 && probe[0] === 0x0a) {
+          canResume = true;
+        }
+      }
+    }
+
+    const records: UsageRecord[] = canResume && cached ? cached.records.slice() : [];
+    const requestRecords: RequestRecord[] = canResume && cached
+      ? (cached.requestRecords || []).slice()
+      : [];
+    let currentProvider = canResume && cached ? cached.currentProvider || "unknown" : "unknown";
+    let currentModel = canResume && cached ? cached.currentModel || "unknown" : "unknown";
+    let processedLines = canResume && cached ? cached.processedLines : 0;
+    let offset = canResume ? prevBytes : 0;
+    let processedBytes = offset;
+
+    if (offset >= st.size && canResume) {
+      return {
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        processedLines,
+        processedBytes,
+        records,
+        requestRecords,
+        currentProvider,
+        currentModel,
+      };
+    }
+
+    const chunkSize = Math.min(USAGE_SCAN_CHUNK_BYTES, Math.max(1, st.size - offset));
+    const chunkBuf = Buffer.allocUnsafe(chunkSize);
+    let remainder = Buffer.alloc(0);
+
+    while (offset < st.size) {
+      const toRead = Math.min(chunkBuf.length, st.size - offset);
+      const bytesRead = readSync(fd, chunkBuf, 0, toRead, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+
+      const slice = chunkBuf.subarray(0, bytesRead);
+      const work = remainder.length > 0 ? Buffer.concat([remainder, slice]) : slice;
+      let lineStart = 0;
+
+      while (lineStart < work.length) {
+        const nlIdx = work.indexOf(0x0a, lineStart);
+        if (nlIdx < 0) break;
+        processedBytes += nlIdx - lineStart + 1;
+        processedLines++;
+
+        let lineEnd = nlIdx;
+        if (lineEnd > lineStart && work[lineEnd - 1] === 0x0d) {
+          lineEnd--;
+        }
+        if (lineEnd > lineStart) {
+          const line = work.subarray(lineStart, lineEnd).toString("utf8");
+          if (line.includes('"message"') || line.includes('"model_change"')) {
+            let evt: any;
+            try {
+              evt = JSON.parse(line);
+            } catch {
+              evt = null;
+            }
+            if (evt?.type === "model_change") {
+              if (typeof evt.provider === "string" && evt.provider.trim()) {
+                currentProvider = evt.provider.trim();
+              }
+              if (typeof evt.modelId === "string" && evt.modelId.trim()) {
+                currentModel = evt.modelId.trim();
+              }
+            } else if (evt?.type === "message" && evt.message) {
+              const msg = evt.message;
+              const ts = typeof evt.timestamp === "string" ? Date.parse(evt.timestamp) : 0;
+              if (msg.role === "user") {
+                requestRecords.push([ts, currentProvider, currentModel]);
+              } else if (msg.role === "assistant") {
+                const provider =
+                  (msg.provider as string) || (evt.provider as string) || currentProvider || "unknown";
+                const model =
+                  (msg.model as string) || (evt.model as string) || currentModel || "unknown";
+                currentProvider = provider;
+                currentModel = model;
+                const usage = msg.usage;
+                if (usage) {
+                  const input = Number(usage.input) || 0;
+                  const output = Number(usage.output) || 0;
+                  const cacheRead = Number(usage.cacheRead) || 0;
+                  const cacheWrite = Number(usage.cacheWrite) || 0;
+                  const total =
+                    Number(usage.totalTokens) || input + output + cacheRead + cacheWrite;
+                  const cost = Number(usage.cost?.total) || 0;
+                  records.push([ts, provider, model, input, output, cacheRead, cacheWrite, total, cost]);
+                }
+              }
+            }
+          }
+        }
+        lineStart = nlIdx + 1;
+      }
+
+      remainder = lineStart < work.length ? Buffer.from(work.subarray(lineStart)) : Buffer.alloc(0);
+    }
+
+    return {
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      processedLines,
+      processedBytes,
+      records,
+      requestRecords,
+      currentProvider,
+      currentModel,
+    };
   } catch {
     return cached ?? {
       size: 0,
       mtimeMs: 0,
       processedLines: 0,
+      processedBytes: 0,
       records: [],
       requestRecords: [],
       currentProvider: "unknown",
       currentModel: "unknown",
     };
+  } finally {
+    if (fd !== null) closeSync(fd);
   }
-  const lines = content.split(/\r?\n/);
-  // 末尾换行后的完整行数；未以换行结尾的尾行视为未完成，留待下次重读补全。
-  const completeLines = content.endsWith("\n")
-    ? lines.length - 1
-    : Math.max(0, lines.length - 1);
-  const truncated = !!cached && (
-    st.size < cached.size || completeLines < cached.processedLines
-  );
-  const startLine = cached && !truncated ? cached.processedLines : 0;
-  const records: UsageRecord[] = cached && !truncated ? cached.records.slice() : [];
-  const requestRecords: RequestRecord[] = cached && !truncated
-    ? (cached.requestRecords || []).slice()
-    : [];
-  let currentProvider = cached && !truncated ? cached.currentProvider || "unknown" : "unknown";
-  let currentModel = cached && !truncated ? cached.currentModel || "unknown" : "unknown";
-  for (let i = startLine; i < completeLines; i++) {
-    const line = lines[i];
-    if (!line) continue;
-    let evt: any;
-    try {
-      evt = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (evt?.type === "model_change") {
-      if (typeof evt.provider === "string" && evt.provider.trim()) {
-        currentProvider = evt.provider.trim();
-      }
-      if (typeof evt.modelId === "string" && evt.modelId.trim()) {
-        currentModel = evt.modelId.trim();
-      }
-      continue;
-    }
-    if (evt?.type !== "message") continue;
-    const msg = evt.message;
-    const ts = typeof evt.timestamp === "string" ? Date.parse(evt.timestamp) : 0;
-    if (!msg) continue;
-    if (msg.role === "user") {
-      requestRecords.push([ts, currentProvider, currentModel]);
-      continue;
-    }
-    if (msg.role !== "assistant") continue;
-    const provider = (msg.provider as string) || (evt.provider as string) || currentProvider || "unknown";
-    const model = (msg.model as string) || (evt.model as string) || currentModel || "unknown";
-    currentProvider = provider;
-    currentModel = model;
-    const usage = msg.usage;
-    if (!usage) continue;
-    const input = Number(usage.input) || 0;
-    const output = Number(usage.output) || 0;
-    const cacheRead = Number(usage.cacheRead) || 0;
-    const cacheWrite = Number(usage.cacheWrite) || 0;
-    const total =
-      Number(usage.totalTokens) || input + output + cacheRead + cacheWrite;
-    const cost = Number(usage.cost?.total) || 0;
-    records.push([ts, provider, model, input, output, cacheRead, cacheWrite, total, cost]);
-  }
-  return {
-    size: st.size,
-    mtimeMs: st.mtimeMs,
-    processedLines: completeLines,
-    records,
-    requestRecords,
-    currentProvider,
-    currentModel,
-  };
 }
 
 // 增量扫描：mtime+size 未变的文件直接复用缓存记录，只读变化的文件；
 // 清理已删除文件；有变更时回写缓存。
-function scanUsageIncremental(
+export function scanUsageIncremental(
   sessionsBaseDir: string,
   cachePath: string
 ): UsageCache {

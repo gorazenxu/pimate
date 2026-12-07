@@ -27,7 +27,13 @@ class TestModal {
   open() {}
   close() { this.onClose?.(); }
 }
-const obsidian = { ItemView: Base, Modal: TestModal, SuggestModal: Base,
+class TestComponent {
+  loaded = false;
+  unloaded = false;
+  load() { this.loaded = true; }
+  unload() { this.unloaded = true; }
+}
+const obsidian = { ItemView: Base, Modal: TestModal, SuggestModal: Base, Component: TestComponent,
   Notice: class { constructor(text) { notices.push(text); } },
   MarkdownRenderer: { render: (...args) => markdownRender(...args) } };
 const compiled = new Module(`${root}chat-ui-test.cjs`);
@@ -36,7 +42,7 @@ compiled.paths = Module._nodeModulePaths(root);
 const requireOriginal = compiled.require.bind(compiled);
 compiled.require = name => name === "obsidian" ? obsidian : requireOriginal(name);
 compiled._compile(bundle.outputFiles[0].text, compiled.filename);
-const { PiAgentView, deriveAgyUsageDeltas } = compiled.exports;
+const { PiAgentView, deriveAgyUsageDeltas, parseUsageFile, scanUsageIncremental } = compiled.exports;
 globalThis.window = globalThis;
 globalThis.activeDocument = new EventTarget();
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => {
@@ -922,4 +928,187 @@ test("cold-start Pi switchToTab shows local preview before ensureTabClient resol
   await switching;
   assert.equal(v.renderedMessages.length, 1);
   assert.equal(v.renderedMessages[0].content[0].text, "authoritative branch text");
+});
+
+test("parseUsageFile and scanUsageIncremental resume by byte offset and rebuild on truncation", async (t) => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "pimate-usage-inc-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const sessionsDir = join(dir, "sessions");
+  const wsDir = join(sessionsDir, "--ws--");
+  await fs.mkdir(wsDir, { recursive: true });
+  const sessionPath = join(wsDir, "s1.jsonl");
+  const cachePath = join(dir, "usage-cache.json");
+
+  const line1 = JSON.stringify({
+    type: "message",
+    timestamp: "2026-12-07T10:00:00Z",
+    message: { role: "assistant", provider: "openai", model: "gpt-5", usage: { input: 100, output: 20, totalTokens: 120 } },
+  }) + "\n";
+  await fs.writeFile(sessionPath, line1);
+
+  const c1 = scanUsageIncremental(sessionsDir, cachePath);
+  const entry1 = c1.perFile["--ws--/s1.jsonl"];
+  assert.equal(entry1.records.length, 1);
+  assert.equal(entry1.processedBytes, Buffer.byteLength(line1));
+
+  // Append an incomplete line without trailing newline: must not parse yet.
+  const partialLine = JSON.stringify({
+    type: "message",
+    timestamp: "2026-12-07T10:01:00Z",
+    message: { role: "assistant", provider: "openai", model: "gpt-5", usage: { input: 50, output: 10, totalTokens: 60 } },
+  });
+  await fs.appendFile(sessionPath, partialLine);
+  const c2 = scanUsageIncremental(sessionsDir, cachePath);
+  const entry2 = c2.perFile["--ws--/s1.jsonl"];
+  assert.equal(entry2.records.length, 1);
+  assert.equal(entry2.processedBytes, Buffer.byteLength(line1));
+
+  // Complete the line with newline: resumes from processedBytes and appends the new record.
+  await fs.appendFile(sessionPath, "\n");
+  const c3 = scanUsageIncremental(sessionsDir, cachePath);
+  const entry3 = c3.perFile["--ws--/s1.jsonl"];
+  assert.equal(entry3.records.length, 2);
+  assert.equal(entry3.records[1][7], 60);
+
+  // Truncate/overwrite file: rebuilds from offset 0.
+  const lineShort = JSON.stringify({
+    type: "message",
+    timestamp: "2026-12-07T10:02:00Z",
+    message: { role: "assistant", provider: "openai", model: "gpt-5", usage: { input: 10, output: 5, totalTokens: 15 } },
+  }) + "\n";
+  await fs.writeFile(sessionPath, lineShort);
+  const stShort = await fs.stat(sessionPath);
+  const rebuilt = parseUsageFile(sessionPath, entry3, { size: stShort.size, mtimeMs: stShort.mtimeMs });
+  assert.equal(rebuilt.records.length, 1);
+  assert.equal(rebuilt.records[0][7], 15);
+});
+
+test("linear Pi loadMessages caps historySnapshot, releases activeBranchHistory, and compacts toolResult", async () => {
+  const bigToolText = "T".repeat(12_000);
+  const entries = Array.from({ length: 140 }, (_, i) => ({
+    type: "message",
+    id: `e-${i}`,
+    parentId: i > 0 ? `e-${i - 1}` : null,
+    message: i === 139
+      ? { role: "toolResult", toolName: "bash", content: [{ type: "text", text: bigToolText }, { type: "image", data: "base64..." }] }
+      : { role: "user", content: [{ type: "text", text: `u-${i}` }] },
+  }));
+  const client = {
+    engine: "pi",
+    getEntries: async () => ({ success: true, data: { entries, leafId: "e-139" } }),
+  };
+  const { v, tab } = view(client);
+  tab.sessionFile = "linear-session.jsonl";
+  tab.requiresBranchHistoryRpc = false;
+  v.plugin.settings.maxHistoryDisplay = 50;
+  v.renderMessageFromHistory = (msg) => { v.renderedMessages.push(msg); };
+
+  await v.loadMessages({ forceRpc: true });
+  assert.equal(v.historyTotalCount, 140);
+  assert.equal(v.historyShownCount, 50);
+  assert.equal(v.activeBranchHistory, null, "linear file-backed Pi session releases full branch array");
+  assert.equal(tab.historySnapshot.messages.length, 50, "snapshot retains only display window");
+  const lastMsg = v.renderedMessages.at(-1);
+  assert.equal(lastMsg.role, "toolResult");
+  assert.ok(lastMsg.content[0].text.length < 8_100);
+  assert.equal(lastMsg.content[1].type, "text");
+});
+
+test("clearChatContainer and renderMarkdownWithCursor unload superseded Markdown Components", async () => {
+  const renderCalls = [];
+  const prevRender = markdownRender;
+  markdownRender = async (_app, _md, _el, _src, comp) => { renderCalls.push(comp); };
+  try {
+    const { v } = view(null);
+    const comp1 = v.getChatRenderComponent();
+    assert.equal(comp1.loaded, true);
+    assert.equal(comp1.unloaded, false);
+
+    v.clearChatContainer();
+    assert.equal(comp1.unloaded, true);
+    const comp2 = v.getChatRenderComponent();
+    assert.notEqual(comp2, comp1);
+
+    const target = v.chatContainer.createDiv();
+    v.renderMarkdownWithCursor("hello", target);
+    const preview1 = renderCalls.at(-1);
+    assert.equal(preview1.loaded, true);
+    assert.equal(preview1.unloaded, false);
+
+    v.renderMarkdownWithCursor("hello world", target);
+    assert.equal(preview1.unloaded, true);
+  } finally {
+    markdownRender = prevRender;
+  }
+});
+
+test("linear Pi >256KB session skips get_entries RPC while branched session falls back to get_entries", async (t) => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "pimate-linear-fast-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const linearPath = join(dir, "linear.jsonl");
+  const linearEntries = [
+    { type: "session", id: "sess-1", timestamp: "2026-12-07T00:00:00Z" },
+    ...Array.from({ length: 40 }, (_, i) => ({
+      type: "message",
+      id: `m-${i}`,
+      parentId: i === 0 ? null : `m-${i - 1}`,
+      message: { role: "user", content: [{ type: "text", text: `linear-${i}:` + "a".repeat(8000) }] },
+    })),
+  ];
+  await fs.writeFile(linearPath, linearEntries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+
+  let getEntriesCalls = 0;
+  const linearClient = {
+    engine: "pi",
+    getEntries: async () => {
+      getEntriesCalls++;
+      return { success: true, data: { entries: [], leafId: null } };
+    },
+  };
+  const { v: v1, tab: t1 } = view(linearClient);
+  t1.sessionFile = linearPath;
+  t1.requiresBranchHistoryRpc = false;
+  v1.plugin.settings.maxHistoryDisplay = 10;
+  v1.renderMessageFromHistory = (msg) => { v1.renderedMessages.push(msg); };
+
+  await v1.loadMessages({ forceRpc: true });
+  assert.equal(getEntriesCalls, 0, "linear >256KB Pi file must skip get_entries RPC");
+  assert.equal(v1.historyTotalCount, 40);
+  assert.equal(v1.historyShownCount, 10);
+  assert.equal(v1.renderedMessages.at(-1).entryId, "m-39");
+
+  // Branched file: m-5 forks off m-2 instead of m-4 -> must fall back to get_entries
+  const branchedPath = join(dir, "branched.jsonl");
+  const branchedEntries = [
+    { type: "session", id: "sess-2", timestamp: "2026-12-07T00:00:00Z" },
+    ...Array.from({ length: 40 }, (_, i) => ({
+      type: "message",
+      id: `b-${i}`,
+      parentId: i === 0 ? null : i === 5 ? "b-2" : `b-${i - 1}`,
+      message: { role: "user", content: [{ type: "text", text: `branched-${i}:` + "b".repeat(8000) }] },
+    })),
+  ];
+  await fs.writeFile(branchedPath, branchedEntries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+
+  let branchRpcCalls = 0;
+  const branchClient = {
+    engine: "pi",
+    getEntries: async () => {
+      branchRpcCalls++;
+      return {
+        success: true,
+        data: { entries: branchedEntries.slice(1, 7), leafId: "b-5" },
+      };
+    },
+  };
+  const { v: v2, tab: t2 } = view(branchClient);
+  t2.sessionFile = branchedPath;
+  t2.requiresBranchHistoryRpc = false;
+  v2.plugin.settings.maxHistoryDisplay = 10;
+  v2.renderMessageFromHistory = (msg) => { v2.renderedMessages.push(msg); };
+
+  await v2.loadMessages({ forceRpc: true });
+  assert.equal(branchRpcCalls, 1, "branched Pi file must fall back to get_entries");
+  assert.equal(v2.renderedMessages.at(-1).entryId, "b-5");
 });

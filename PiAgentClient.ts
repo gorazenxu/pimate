@@ -415,6 +415,7 @@ export class PiAgentClient extends EventEmitter {
   readonly engine: "pi" | "dsh" = "pi";
   private process: ChildProcess | null = null;
   private buffer = "";
+  private pendingChunks: string[] = [];
   private decoder = new StringDecoder("utf8");
   private nextId = 0;
   private pendingRequests = new Map<
@@ -464,6 +465,7 @@ export class PiAgentClient extends EventEmitter {
     if (this.destroyed) throw new Error("Client destroyed");
     const generation = ++this.processGeneration;
     this.buffer = "";
+    this.pendingChunks.length = 0;
     this.decoder = new StringDecoder("utf8");
 
     const args = ["--mode", "rpc"];
@@ -606,6 +608,7 @@ export class PiAgentClient extends EventEmitter {
           if (!isCurrent()) return;
           this.process = null;
           this.buffer = "";
+          this.pendingChunks.length = 0;
           this.decoder = new StringDecoder("utf8");
           this.rejectPending(new Error(`Pi process exited (${code ?? "signal"})`));
           if (!settled) settle(startupFailure(code));
@@ -634,8 +637,18 @@ export class PiAgentClient extends EventEmitter {
    * Handle incoming data from pi stdout
    */
   private handleData(chunk: Buffer, generation = this.processGeneration): void {
-    this.buffer +=
-      typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+    const incoming = typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+    if (!incoming) return;
+    if (incoming.indexOf("\n") === -1) {
+      this.pendingChunks.push(incoming);
+      return;
+    }
+    if (this.pendingChunks.length > 0) {
+      this.buffer += this.pendingChunks.join("") + incoming;
+      this.pendingChunks.length = 0;
+    } else {
+      this.buffer += incoming;
+    }
 
     while (true) {
       if (generation !== this.processGeneration) return;
@@ -1114,6 +1127,7 @@ export class PiAgentClient extends EventEmitter {
     ++this.processGeneration;
     this.cancelStartup?.();
     this.buffer = "";
+    this.pendingChunks.length = 0;
     this.decoder = new StringDecoder("utf8");
     this.rejectPending(new Error("Client destroyed"));
     const child = this.process;

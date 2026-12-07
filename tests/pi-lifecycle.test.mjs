@@ -231,3 +231,44 @@ test("promptAndWait checks prompt failure, handled disposition, and early agent_
 
   await c.destroy();
 });
+
+test("multi-chunk stdout without intermediate newlines buffers via pendingChunks and clears on close", async () => {
+  const c = makeClient();
+  await c.start();
+  const p = children.at(-1);
+  const lines = [];
+  p.stdin.write = (chunk, callback) => {
+    lines.push(JSON.parse(chunk));
+    callback?.(null);
+    return true;
+  };
+  const pendingRpc = c.getMessages();
+  const reqId = lines.at(-1)?.id;
+  assert.ok(reqId);
+
+  const payload = JSON.stringify({
+    type: "response",
+    id: reqId,
+    command: "get_messages",
+    success: true,
+    data: { messages: [{ role: "user", content: "X".repeat(4000) }] },
+  }) + "\n";
+
+  // Emit in 3 chunks without newlines until the final chunk.
+  p.stdout.emit("data", Buffer.from(payload.slice(0, 100)));
+  p.stdout.emit("data", Buffer.from(payload.slice(100, 2000)));
+  assert.equal(c.pendingChunks.length, 2);
+  p.stdout.emit("data", Buffer.from(payload.slice(2000)));
+  assert.equal(c.pendingChunks.length, 0);
+
+  const res = await pendingRpc;
+  assert.equal(res.success, true);
+  assert.equal(res.data.messages[0].content.length, 4000);
+
+  // Partial chunk before close must be cleared on close.
+  p.stdout.emit("data", Buffer.from('{"partial":true'));
+  assert.equal(c.pendingChunks.length, 1);
+  p.emit("close", 0);
+  assert.equal(c.pendingChunks.length, 0);
+  await c.destroy();
+});
