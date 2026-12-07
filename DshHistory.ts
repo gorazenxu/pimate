@@ -53,23 +53,31 @@ async function historyContent(web: DshWebTransport, sessionId: string, content: 
   return blocks;
 }
 
-async function* readPages(web: DshWebTransport, sessionId: string, throughSeq: unknown): AsyncGenerator<NativeRecord[]> {
+export type DshHistoryCursor = { throughSeq: number; beforeSeq: number };
+
+async function readPage(
+  web: DshWebTransport, sessionId: string, throughSeq: number, beforeSeq?: number, maxMessages = 100,
+): Promise<{ records: NativeRecord[]; next?: DshHistoryCursor }> {
   if (!Number.isSafeInteger(throughSeq)) throw new Error("DSH Web history is unavailable.");
-  const cut = throughSeq as number;
+  const page = await web.call("session/page", { request: {
+    address: { kind: "session", sessionId }, throughSeq, beforeSeq, maxMessages,
+  } });
+  if (!Array.isArray(page?.records) || typeof page.hasMore !== "boolean") throw new Error("Invalid DSH history page.");
+  const records = page.records.map((record: any) => record?.event).filter(nativeRecord)
+    .sort((a: NativeRecord, b: NativeRecord) => a.seq - b.seq) as NativeRecord[];
+  if (records.length !== page.records.length || records.some(record => record.seq > throughSeq
+    || (beforeSeq !== undefined && record.seq >= beforeSeq))) throw new Error("Invalid DSH history sequence.");
+  if (page.hasMore && !records.length) throw new Error("DSH history pagination did not advance.");
+  return { records, next: page.hasMore ? { throughSeq, beforeSeq: records[0].seq } : undefined };
+}
+
+async function* readPages(web: DshWebTransport, sessionId: string, throughSeq: number): AsyncGenerator<NativeRecord[]> {
   let beforeSeq: number | undefined;
   for (;;) {
-    const page = await web.call("session/page", { request: {
-      address: { kind: "session", sessionId }, throughSeq: cut, beforeSeq, maxMessages: 100,
-    } });
-    if (!Array.isArray(page?.records) || typeof page.hasMore !== "boolean") throw new Error("Invalid DSH history page.");
-    const records = page.records.map((record: any) => record?.event).filter(nativeRecord)
-      .sort((a: NativeRecord, b: NativeRecord) => a.seq - b.seq) as NativeRecord[];
-    if (records.length !== page.records.length || records.some(record => record.seq > cut
-      || (beforeSeq !== undefined && record.seq >= beforeSeq))) throw new Error("Invalid DSH history sequence.");
+    const { records, next } = await readPage(web, sessionId, throughSeq, beforeSeq);
     yield records;
-    if (!page.hasMore) break;
-    if (!records.length) throw new Error("DSH history pagination did not advance.");
-    beforeSeq = records[0].seq;
+    if (!next) break;
+    beforeSeq = next.beforeSeq;
   }
 }
 
@@ -96,9 +104,29 @@ export async function readDshHistory(web: DshWebTransport, sessionId: string): P
   const projection = await web.call("session/projections", { request: { sessionId } });
   const pages: NativeRecord[][] = [];
   for await (const page of readPages(web, sessionId, projection?.asOfSeq)) pages.push(page);
+  return hydrateDshHistory(web, sessionId, pages.reverse());
+}
+
+export async function readDshHistoryPage(
+  web: DshWebTransport, sessionId: string, limit: number, cursor?: DshHistoryCursor,
+): Promise<{ messages: Message[]; next?: DshHistoryCursor }> {
+  const throughSeq = cursor?.throughSeq
+    ?? (await web.call("session/projections", { request: { sessionId } }))?.asOfSeq;
+  let beforeSeq = cursor?.beforeSeq;
+  for (;;) {
+    const { records, next } = await readPage(web, sessionId, throughSeq, beforeSeq, limit);
+    const messages = await hydrateDshHistory(web, sessionId, [records], true);
+    if (messages.length || !next) return { messages, next };
+    beforeSeq = next.beforeSeq;
+  }
+}
+
+async function hydrateDshHistory(
+  web: DshWebTransport, sessionId: string, pages: NativeRecord[][], paged = false,
+): Promise<Message[]> {
   const messages: Message[] = [];
   const names = new Map<string, string>();
-  for (const records of pages.reverse()) {
+  for (const records of pages) {
     for (const event of records) {
       if (event.surfaceOp !== undefined && event.surfaceOp !== "append") continue;
       const { data, time: timestamp } = event;
@@ -118,6 +146,15 @@ export async function readDshHistory(web: DshWebTransport, sessionId: string): P
         if (result) {
           result.content = await historyContent(web, sessionId, data.message.content);
           messages.push({ ...result, timestamp });
+        } else if (paged && typeof data.message?.toolCallId === "string") {
+          // A call can be on an earlier page. Keep a small standalone excerpt
+          // so paging does not silently hide its result.
+          const content = data.message.content;
+          const text = typeof content === "string" ? content : Array.isArray(content)
+            ? content.find(block => block?.type === "text" && typeof block.text === "string")?.text : undefined;
+          const excerpt = text?.slice(0, 8000);
+          if (excerpt) messages.push({ role: "assistant", timestamp,
+            content: [{ type: "text", text: `Tool result: ${excerpt}${text.length > 8000 ? "…" : ""}` }] });
         }
       }
     }

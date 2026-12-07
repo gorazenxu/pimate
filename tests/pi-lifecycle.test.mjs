@@ -272,3 +272,17 @@ test("multi-chunk stdout without intermediate newlines buffers via pendingChunks
   assert.equal(c.pendingChunks.length, 0);
   await c.destroy();
 });
+
+test("oversized partial Pi RPC output releases buffers and rejects outstanding requests", async () => {
+  const c = makeClient();
+  await c.start();
+  const child = children.at(-1);
+  const outstanding = assert.rejects(c.getMessages(), /larger than the supported limit/);
+  c.pendingChunkChars = 64 * 1024 * 1024;
+  child.stdout.emit("data", Buffer.from("x"));
+  await outstanding;
+  await c.destroy();
+  assert.equal(c.pendingChunkChars, 0);
+  assert.equal(c.pendingChunks.length, 0);
+  assert.equal(c.isRunning(), false);
+});

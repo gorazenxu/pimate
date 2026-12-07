@@ -3,7 +3,7 @@ import { existsSync } from "fs";
 import { realpath } from "fs/promises";
 import { isAbsolute, win32 } from "path";
 import { inspectAgentCli } from "./AgentCliInstallation";
-import { dshToolCall, dshToolResult, nativeRecord, readDshHistory, verifyDshToolPolicy, type NativeRecord } from "./DshHistory";
+import { dshToolCall, dshToolResult, nativeRecord, readDshHistory, readDshHistoryPage, verifyDshToolPolicy, type DshHistoryCursor, type NativeRecord } from "./DshHistory";
 import type { DshWebTransport } from "./DshWebTransport";
 import { acquireDshWeb } from "./DshWebHost";
 import { PiAgentClient, piChildPath, resolvePosixSpawn, type MessageContent, type PiModel, type RpcEvent, type RpcRequest, type RpcResponse } from "./PiAgentClient";
@@ -491,6 +491,13 @@ export class DshAgentClient extends PiAgentClient {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     if (!turn.finished) throw new Error("DSH could not confirm cancellation.");
+  }
+
+  async getHistoryPage(limit: number, cursor?: DshHistoryCursor) {
+    const web = this.requireWeb();
+    const sessionId = this.sessionId!;
+    await this.verifyWorkspace(sessionId, web);
+    return readDshHistoryPage(web, sessionId, limit, cursor);
   }
 
   protected async sendCommand<T = unknown>(command: RpcRequest): Promise<RpcResponse<T>> {

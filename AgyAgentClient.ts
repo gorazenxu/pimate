@@ -1,6 +1,7 @@
 import { ChildProcess, spawn, execFile, type SpawnOptions } from "child_process";
 import { StringDecoder } from "string_decoder";
 import { EventEmitter } from "events";
+import { createInterface } from "readline";
 import * as path from "path";
 import * as fs from "fs";
 import * as os from "os";
@@ -991,94 +992,11 @@ export class AgyAgentClient extends EventEmitter {
         transcriptPath,
         maxMessages
       );
-      const lines = raw.split("\n").filter(Boolean);
+      const parseLine = AgyAgentClient.createTranscriptLineParser();
       const messages: AgyHistoryMessage[] = [];
-      const pendingToolCalls: Array<{
-        id: string;
-        name: string;
-        arguments: Record<string, unknown>;
-      }> = [];
-      const parseToolArguments = (argRaw: unknown): Record<string, unknown> => {
-        if (argRaw && typeof argRaw === "object" && !Array.isArray(argRaw)) {
-          return argRaw as Record<string, unknown>;
-        }
-        if (typeof argRaw === "string") {
-          try {
-            const parsed = JSON.parse(argRaw);
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-              return parsed as Record<string, unknown>;
-            }
-          } catch {
-            // Keep an opaque string argument readable in the restored tool row.
-          }
-          return { command: argRaw };
-        }
-        return {};
-      };
-
-      for (const line of lines) {
-        if (
-          !line.includes("USER_INPUT") &&
-          !line.includes("PLANNER_RESPONSE") &&
-          (pendingToolCalls.length === 0 || !line.includes("GENERIC"))
-        ) {
-          continue;
-        }
-        try {
-          const entry = JSON.parse(line);
-          if (entry.type === "USER_INPUT" && entry.content) {
-            pendingToolCalls.length = 0;
-            const text = normalizeAgyUserText(String(entry.content));
-            messages.push({
-              role: "user",
-              content: [{ type: "text", text }],
-            });
-          } else if (entry.type === "PLANNER_RESPONSE") {
-            // A planner response can contain assistant text, thinking, tool
-            // calls, or a combination. Keep all of those in restored history.
-            pendingToolCalls.length = 0;
-            const blocks: AgyHistoryBlock[] = [];
-            if (typeof entry.thinking === "string" && entry.thinking.trim()) {
-              blocks.push({ type: "thinking", thinking: entry.thinking });
-            }
-            if (typeof entry.content === "string" && entry.content.trim()) {
-              blocks.push({ type: "text", text: entry.content });
-            }
-            if (Array.isArray(entry.tool_calls)) {
-              for (const [index, toolCall] of entry.tool_calls.entries()) {
-                const name = String(toolCall?.name || toolCall?.tool_name || "tool");
-                const toolId = `agy-history-tool-${entry.step_index ?? messages.length}-${index}`;
-                const argumentsValue = parseToolArguments(toolCall?.args ?? toolCall?.arguments);
-                blocks.push({
-                  type: "toolCall",
-                  id: toolId,
-                  name,
-                  arguments: argumentsValue,
-                });
-                pendingToolCalls.push({ id: toolId, name, arguments: argumentsValue });
-              }
-            }
-            if (blocks.length > 0) {
-              messages.push({ role: "assistant", content: blocks });
-            }
-          } else if (
-            entry.type === "GENERIC" &&
-            typeof entry.content === "string" &&
-            pendingToolCalls.length > 0
-          ) {
-            const toolCall = pendingToolCalls.shift();
-            if (toolCall) {
-              messages.push({
-                role: "toolResult",
-                toolName: toolCall.name,
-                toolCallId: toolCall.id,
-                content: entry.content,
-                isError: entry.status === "ERROR",
-                details: toolCall.arguments,
-              });
-            }
-          }
-        } catch {}
+      for (const line of raw.split("\n")) {
+        const message = parseLine(line);
+        if (message) messages.push(message);
       }
       const hasMore = maxMessages > 0 && (truncated || messages.length > maxMessages);
       return {
@@ -1090,6 +1008,163 @@ export class AgyAgentClient extends EventEmitter {
     } catch {
       return { messages: [], truncated: false, hasMore: false, signature: null };
     }
+  }
+
+  private static createTranscriptLineParser(): (line: string) => AgyHistoryMessage | undefined {
+    let messageCount = 0;
+    const emit = (message: AgyHistoryMessage): AgyHistoryMessage => {
+    messageCount++;
+    return message;
+    };
+    const pendingToolCalls: Array<{
+      id: string;
+      name: string;
+      arguments: Record<string, unknown>;
+    }> = [];
+    const parseToolArguments = (argRaw: unknown): Record<string, unknown> => {
+      if (argRaw && typeof argRaw === "object" && !Array.isArray(argRaw)) {
+        return argRaw as Record<string, unknown>;
+      }
+      if (typeof argRaw === "string") {
+        try {
+          const parsed = JSON.parse(argRaw);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            return parsed as Record<string, unknown>;
+          }
+        } catch {
+          // Keep an opaque string argument readable in the restored tool row.
+        }
+        return { command: argRaw };
+      }
+      return {};
+    };
+
+    return (line: string): AgyHistoryMessage | undefined => {
+      if (
+        !line.includes("USER_INPUT") &&
+        !line.includes("PLANNER_RESPONSE") &&
+        (pendingToolCalls.length === 0 || !line.includes("GENERIC"))
+      ) {
+        return;
+      }
+      try {
+        const entry = JSON.parse(line);
+        if (entry.type === "USER_INPUT" && entry.content) {
+          pendingToolCalls.length = 0;
+          const text = normalizeAgyUserText(String(entry.content));
+          return emit({
+            role: "user",
+            content: [{ type: "text", text }],
+          });
+        } else if (entry.type === "PLANNER_RESPONSE") {
+          // A planner response can contain assistant text, thinking, tool
+          // calls, or a combination. Keep all of those in restored history.
+          pendingToolCalls.length = 0;
+          const blocks: AgyHistoryBlock[] = [];
+          if (typeof entry.thinking === "string" && entry.thinking.trim()) {
+            blocks.push({ type: "thinking", thinking: entry.thinking });
+          }
+          if (typeof entry.content === "string" && entry.content.trim()) {
+            blocks.push({ type: "text", text: entry.content });
+          }
+          if (Array.isArray(entry.tool_calls)) {
+            for (const [index, toolCall] of entry.tool_calls.entries()) {
+              const name = String(toolCall?.name || toolCall?.tool_name || "tool");
+              const toolId = `agy-history-tool-${entry.step_index ?? messageCount}-${index}`;
+              const argumentsValue = parseToolArguments(toolCall?.args ?? toolCall?.arguments);
+              blocks.push({
+                type: "toolCall",
+                id: toolId,
+                name,
+                arguments: argumentsValue,
+              });
+              pendingToolCalls.push({ id: toolId, name, arguments: argumentsValue });
+            }
+          }
+          if (blocks.length > 0) {
+            return emit({ role: "assistant", content: blocks });
+          }
+        } else if (
+          entry.type === "GENERIC" &&
+          typeof entry.content === "string" &&
+          pendingToolCalls.length > 0
+        ) {
+          const toolCall = pendingToolCalls.shift();
+          if (toolCall) {
+            return emit({
+              role: "toolResult",
+              toolName: toolCall.name,
+              toolCallId: toolCall.id,
+              content: entry.content,
+              isError: entry.status === "ERROR",
+              details: toolCall.arguments,
+            });
+          }
+        }
+      } catch {}
+    };
+  }
+
+  async getOlderHistoryPage(shown: number, limit: number, before?: number): Promise<{
+    messages: AgyHistoryMessage[];
+    before: number;
+    total: number;
+  }> {
+    if (!this.conversationId) return { messages: [], before: 0, total: shown };
+    const file = AgyAgentClient.getTranscriptPath(this.getAgyDataDir(), this.conversationId);
+    const stat = await fs.promises.stat(file);
+    const renderedSize = Number(this.historyFileSignature?.split(":").at(-1));
+    const scanSize = Number.isSafeInteger(renderedSize) && renderedSize > 0 ? renderedSize : stat.size;
+    if (scanSize > stat.size) throw new Error("AGY history changed while reading earlier messages");
+    if (!scanSize) return { messages: [], before: 0, total: shown };
+
+    const scan = async (visit: (message: AgyHistoryMessage, index: number) => boolean) => {
+      const stream = fs.createReadStream(file, { end: scanSize - 1, encoding: "utf8" });
+      const lines = createInterface({ input: stream, crlfDelay: Infinity });
+      const parseLine = AgyAgentClient.createTranscriptLineParser();
+      let count = 0;
+      try {
+        for await (const line of lines) {
+          const message = parseLine(line);
+          if (message && !visit(message, count++)) break;
+        }
+        return count;
+      } finally {
+        lines.close();
+        stream.destroy();
+      }
+    };
+
+    if (before === undefined) {
+      let nativeShown = shown;
+      // Locally retained turns can be present in the visible tail before they
+      // have been written by AGY. Find the first matching native message.
+      for (const message of this.historyMessages.slice(-shown)) {
+        const index = this.historyNativeMessages.indexOf(message);
+        if (index >= 0) {
+          nativeShown = this.historyNativeMessages.length - index;
+          break;
+        }
+      }
+      before = Math.max(0, await scan(() => true) - nativeShown);
+    }
+
+    const end = before;
+    const start = limit > 0 ? Math.max(0, end - limit) : 0;
+    const messages: AgyHistoryMessage[] = [];
+    if (end > start) {
+      const visited = await scan((message, index) => {
+        if (index >= end) return false;
+        if (index >= start) messages.push(message);
+        return true;
+      });
+      if (visited < end) throw new Error("AGY history changed while reading earlier messages");
+    }
+    const current = await fs.promises.stat(file);
+    if (current.ino !== stat.ino || current.size < stat.size) {
+      throw new Error("AGY history changed while reading earlier messages");
+    }
+    return { messages, before: start, total: end + shown };
   }
 
   private loadTranscriptHistory(maxMessages = DEFAULT_AGY_HISTORY_MESSAGES): AgyHistoryMessage[] {

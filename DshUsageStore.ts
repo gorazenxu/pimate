@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { homedir } from "os";
 import { dirname, join, relative } from "path";
 import * as zlib from "zlib";
+import { StringDecoder } from "string_decoder";
 import { calculateAgyCost } from "./AgyPricing";
 
 const MILLION = 1_000_000;
@@ -56,7 +57,10 @@ export function dshUsageCachePath(): string {
  * Mirrors `@deepseek-ai/dsh-session-persistence-jsonl` so torn tail writes are ignored safely.
  */
 export function scanZstdFrames(buffer: Buffer): Array<{ start: number; end: number }> {
-  const frames: Array<{ start: number; end: number }> = [];
+  return Array.from(iterateZstdFrames(buffer));
+}
+
+function* iterateZstdFrames(buffer: Buffer): Generator<{ start: number; end: number }> {
   let offset = 0;
   while (offset < buffer.length) {
     const start = offset;
@@ -102,9 +106,8 @@ export function scanZstdFrames(buffer: Buffer): Array<{ start: number; end: numb
       if (buffer.length - offset < 4) break;
       offset += 4;
     }
-    frames.push({ start, end: offset });
+    yield { start, end: offset };
   }
-  return frames;
 }
 
 export function canDecompressDshZstd(): boolean {
@@ -113,20 +116,37 @@ export function canDecompressDshZstd(): boolean {
 }
 
 export function decompressDshZstdJsonl(buffer: Buffer): string {
-  if (!buffer.length) return "";
+  return Array.from(decompressDshZstdChunks(buffer)).join("");
+}
+
+function* decompressDshZstdChunks(buffer: Buffer): Generator<string> {
   const zstdDecompress = (zlib as unknown as { zstdDecompressSync?: (input: Buffer) => Buffer }).zstdDecompressSync;
-  if (typeof zstdDecompress !== "function") return "";
-  const frames = scanZstdFrames(buffer);
-  if (frames.length === 0) return "";
-  const parts: string[] = [];
-  for (const frame of frames) {
+  if (typeof zstdDecompress !== "function") return;
+  const decoder = new StringDecoder("utf8");
+  for (const frame of iterateZstdFrames(buffer)) {
+    let decoded: Buffer;
     try {
-      parts.push(zstdDecompress(buffer.subarray(frame.start, frame.end)).toString("utf8"));
+      decoded = zstdDecompress(buffer.subarray(frame.start, frame.end));
     } catch {
       break;
     }
+    yield decoder.write(decoded);
   }
-  return parts.join("");
+  yield decoder.end();
+}
+
+function* readDshJsonlLines(chunks: Iterable<string>): Generator<string> {
+  let pending = "";
+  for (const chunk of chunks) {
+    let start = 0;
+    for (let end = chunk.indexOf("\n"); end >= 0; end = chunk.indexOf("\n", start)) {
+      yield pending + chunk.slice(start, end);
+      pending = "";
+      start = end + 1;
+    }
+    pending += chunk.slice(start);
+  }
+  if (pending) yield pending;
 }
 
 /**
@@ -218,6 +238,10 @@ export function parseDshSessionJsonl(
   rawText: string,
   st: { size: number; mtimeMs: number }
 ): DshUsageCacheFile {
+  return parseDshSessionLines(readDshJsonlLines([rawText]), st);
+}
+
+function parseDshSessionLines(lines: Iterable<string>, st: { size: number; mtimeMs: number }): DshUsageCacheFile {
   const records: DshUsageRecord[] = [];
   const requestRecords: DshRequestRecord[] = [];
   let isSubagent = false;
@@ -225,7 +249,6 @@ export function parseDshSessionJsonl(
   let currentModel = "unknown";
   let lastSlot: { turn: number; step: number; index: number } | null = null;
 
-  const lines = rawText.split("\n");
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -358,7 +381,6 @@ export function scanDshUsageIncremental(
   let dirty = false;
   const seenRelPaths = new Set<string>();
   const canDecompress = options?.canDecompress ?? (options?.decompress ? true : canDecompressDshZstd());
-  const decompress = options?.decompress ?? decompressDshZstdJsonl;
 
   let scanComplete = true;
   function recordScanError(error: unknown): void {
@@ -393,8 +415,9 @@ export function scanDshUsageIncremental(
       if (!canDecompress) continue;
 
       try {
-        const contents = decompress(readFileSync(logPath));
-        cache.perFile[rel] = parseDshSessionJsonl(contents, st);
+        const compressed = readFileSync(logPath);
+        const chunks = options?.decompress ? [options.decompress(compressed)] : decompressDshZstdChunks(compressed);
+        cache.perFile[rel] = parseDshSessionLines(readDshJsonlLines(chunks), st);
         dirty = true;
       } catch {
         // Keep any existing entry when the log cannot be read or decoded.

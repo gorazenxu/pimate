@@ -132,6 +132,15 @@ test("DSH Web hydrates fixed-cut history across pages and keeps new output separ
   assert.equal(history.data.messages[1].content[0].thinking, "thinking");
   assert.equal(history.data.messages[2].content[0].text, "tool text");
 
+  pages.length = 0;
+  const firstPage = await client.getHistoryPage(50);
+  assert.deepEqual(pages, [undefined]);
+  assert.deepEqual(firstPage.next, { throughSeq: 8, beforeSeq: 7 });
+  const earlierPage = await client.getHistoryPage(50, firstPage.next);
+  assert.deepEqual(pages, [undefined, 7]);
+  assert.equal(earlierPage.next, undefined);
+  assert.equal(earlierPage.messages[0].role, "user");
+
   const events = [];
   const complete = new Promise(resolve => client.on("event", event => {
     events.push(event);

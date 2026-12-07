@@ -89,6 +89,7 @@ function view(client = null) {
   const v = Object.create(PiAgentView.prototype);
   const tab = { id: "one", client, engine: client?.engine || "pi", isStreaming: false };
   Object.assign(v, { tabs: [tab], activeTabId: tab.id, client, tabStarts: new Map(),
+    closingTabClients: new Map(),
     viewClosed: false, tabSwitchSeq: 0, historyLoadSeq: 0, streamRenderVersions: new WeakMap(),
     modelPopupSeq: 0, effortPopupSeq: 0, effortPopupPending: false,
     plugin: { settings: { language: "en", maxHistoryDisplay: 0, streamingRenderMode: "auto" } },
@@ -336,6 +337,198 @@ test("failed client cleanup leaves the tab reachable for another attempt", async
   await v.setupStaticTabs();
   assert.deepEqual(v.tabs, [active]);
   assert.equal(client.destroys, 1);
+});
+
+test("closing the active tab selects and saves its neighbor before the old client exits", async () => {
+  const client = fakeClient(), stopping = deferred(), loading = deferred();
+  const { v, tab } = view(client);
+  const neighbor = { id: "next", client: null, engine: "pi", isStreaming: false };
+  v.tabs.push(neighbor);
+  v.plugin.saveSettings = async () => {};
+  client.destroy = async () => { client.destroys++; await stopping.promise; };
+  v.switchToTab = async id => {
+    v.activeTabId = id;
+    v.client = neighbor.client;
+    await loading.promise;
+  };
+
+  const closing = v.closeActiveSessionTab();
+  assert.deepEqual(v.tabs, [neighbor]);
+  assert.equal(v.activeTab, neighbor);
+  assert.equal(v.client, null);
+  assert.equal(tab.client, null);
+  assert.equal(v.plugin.settings.sessionTabs.length, 1);
+  loading.resolve();
+  await closing;
+  assert.equal(client.destroys, 1);
+  assert.equal(v.closingTabClients.has(client), true);
+  const cleanup = v.closingTabClients.get(client).cleanup;
+  stopping.resolve();
+  await cleanup;
+  assert.equal(v.closingTabClients.has(client), false);
+});
+
+test("closing the last tab shows its replacement while startup and teardown are pending", async () => {
+  const client = fakeClient(), stopping = deferred(), starting = deferred();
+  const { v, tab } = view(client);
+  v.plugin.saveSettings = async () => {};
+  client.destroy = () => stopping.promise;
+  Object.assign(v, { forkMessagesByEntryId: new Map(), forkScopeVersion: 0 });
+  for (const name of ["closeModelPopup", "closeEffortPopup", "saveActiveComposerState",
+    "restoreComposerState", "updateWidget", "updateButtons", "renderActiveTabModelAndEffort"]) {
+    v[name] = () => {};
+  }
+  let visibleTab;
+  v.renderTabs = () => { visibleTab = v.activeTab; };
+  v.ensureTabClient = () => starting.promise;
+
+  const closing = v.closeActiveSessionTab();
+  assert.equal(v.tabs.length, 1);
+  assert.equal(visibleTab, v.tabs[0]);
+  assert.notEqual(visibleTab.id, tab.id);
+  starting.resolve();
+  await closing;
+  const cleanup = v.closingTabClients.get(client)?.cleanup;
+  assert.ok(cleanup);
+  stopping.resolve();
+  await cleanup;
+});
+
+test("closing a background tab refreshes its tab bar and retries failed cleanup on view close", async () => {
+  const { v, tab } = view();
+  const background = { id: "background", client: fakeClient() };
+  const client = background.client;
+  const stopping = deferred();
+  v.tabs.push(background);
+  v.plugin.saveSettings = async () => {};
+  v.switchToTab = () => assert.fail("closing a background tab changed the active tab");
+  let visibleTabs;
+  v.renderTabs = () => { visibleTabs = [...v.tabs]; };
+  client.destroy = async () => {
+    if (++client.destroys === 1) await stopping.promise;
+  };
+
+  await v.closeTab(background.id);
+  assert.deepEqual(visibleTabs, [tab]);
+  assert.equal(client.destroys, 1);
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    const viewClose = v.onClose();
+    stopping.reject(new Error("first shutdown failed"));
+    await viewClose;
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(client.destroys, 2);
+  assert.equal(v.closingTabClients.size, 0);
+});
+
+test("reopening a closing conversation waits for its previous client to exit", async () => {
+  const client = fakeClient(), stopping = deferred();
+  const { v } = view();
+  const background = { id: "background", client, sessionId: "conversation" };
+  client.engine = "antigravity";
+  client.destroy = () => stopping.promise;
+  v.tabs.push(background);
+  v.plugin.saveSettings = async () => {};
+  let resumed = false;
+  v.openAgyResumeSession = async () => { resumed = true; };
+
+  await v.closeTab(background.id);
+  const reopen = v.openResumeSession({ engine: "antigravity", conversationId: "conversation" });
+  await Promise.resolve();
+  assert.equal(resumed, false);
+  stopping.resolve();
+  await reopen;
+  assert.equal(resumed, true);
+});
+
+function engineSwitchView(oldClient) {
+  const { v, tab } = view(oldClient);
+  Object.assign(v, { inputEl: { value: "First draft" }, contextItems: [],
+    forkMessagesByEntryId: new Map(), forkScopeVersion: 0 });
+  v.plugin.saveSettings = async () => {};
+  v.refreshStateDisplay = async () => {};
+  for (const name of ["renderActiveTabModelAndEffort", "renderActiveTabRuntimeStatus",
+    "renderActiveTabSpeed", "updateWidget", "updateButtons"]) v[name] = () => {};
+  return { v, tab };
+}
+
+test("engine switching renders the new conversation immediately and sends once to the new client when ready", async () => {
+  const old = fakeClient(), stopping = deferred(), starting = deferred();
+  const { v, tab } = engineSwitchView(old);
+  const replacement = fakeClient(starting);
+  replacement.engine = "dsh";
+  v.createClient = () => replacement;
+  old.destroy = async () => { old.destroys++; await stopping.promise; };
+  v.renderedMessages = ["Old conversation"];
+  v.activeBranchHistory = ["Old history"];
+  tab.sessionFile = "old-session.jsonl";
+  const sent = [], footer = [];
+  v.renderActiveTabModelAndEffort = () => footer.push(v.activeTab.engine);
+  v.sendTabMessage = async target => sent.push([target.client, v.inputEl.value]);
+
+  const switching = v.switchTabEngine(tab, "dsh");
+  assert.equal(v.client, null);
+  assert.equal(tab.client, null);
+  assert.equal(tab.sessionFile, undefined);
+  assert.deepEqual(v.renderedMessages, []);
+  assert.equal(v.activeBranchHistory, null);
+  assert.deepEqual(footer, ["dsh"]);
+  assert.equal(v.inputEl.value, "First draft");
+
+  const first = v.sendMessage();
+  v.inputEl.value = "Updated draft";
+  const second = v.sendMessage();
+  await tick();
+  assert.equal(old.destroys, 1);
+  assert.equal(replacement.starts, 1);
+  assert.deepEqual(sent, []);
+  starting.resolve();
+  await Promise.all([switching, first, second]);
+  assert.deepEqual(sent, [[replacement, "Updated draft"]]);
+  assert.equal(v.closingTabClients.has(old), true);
+  const cleanup = v.closingTabClients.get(old).cleanup;
+  stopping.resolve();
+  await cleanup;
+});
+
+test("quickly choosing another engine invalidates the prior startup and its pending send", async () => {
+  const firstStart = deferred(), secondStart = deferred();
+  const { v, tab } = engineSwitchView(fakeClient());
+  const firstClient = fakeClient(firstStart), secondClient = fakeClient(secondStart);
+  firstClient.engine = "dsh";
+  v.createClient = () => tab.engine === "dsh" ? firstClient : secondClient;
+  v.sendTabMessage = () => assert.fail("the prior engine's draft must not be sent to a different engine");
+
+  const firstSwitch = v.switchTabEngine(tab, "dsh");
+  const pendingSend = v.sendMessage();
+  await tick();
+  const secondSwitch = v.switchTabEngine(tab, "pi");
+  secondStart.resolve();
+  await secondSwitch;
+  assert.equal(v.client, secondClient);
+  firstStart.resolve();
+  await Promise.all([firstSwitch, pendingSend]);
+  assert.equal(tab.client, secondClient);
+  assert.equal(v.client, secondClient);
+  assert.equal(v.inputEl.value, "First draft");
+  assert.ok(firstClient.destroys >= 1);
+});
+
+test("a failed engine connection retains the submitted draft", async () => {
+  const { v, tab } = engineSwitchView(fakeClient());
+  const failing = fakeClient();
+  failing.engine = "dsh";
+  failing.start = async () => { throw new Error("unavailable"); };
+  v.createClient = () => failing;
+  v.sendTabMessage = () => assert.fail("send attempted with a failed client");
+  const switching = v.switchTabEngine(tab, "dsh");
+  const submitted = v.sendMessage();
+  await Promise.all([switching, submitted]);
+  assert.equal(tab.client, null);
+  assert.equal(v.inputEl.value, "First draft");
 });
 
 test("failed startup is cleaned up and can be retried", async () => {
@@ -669,6 +862,7 @@ test("view close cleans every client even if session saving and one destroy fail
 test("AGY history keeps full total and can page to the very first message", async () => {
   const messages = Array.from({ length: 245 }, (_, i) => ({ role: "user", content: `history ${i}` }));
   const limits = [];
+  const pages = [];
   const c = { engine: "antigravity", getMessages: async ({ limit }) => {
     limits.push(limit);
     const selected = limit > 0 ? messages.slice(-limit) : messages;
@@ -680,6 +874,10 @@ test("AGY history keeps full total and can page to the very first message", asyn
         partialHistory: limit > 0 && messages.length > limit,
       },
     };
+  }, getOlderHistoryPage: async (shown, limit, before = messages.length - shown) => {
+    pages.push([shown, limit, before]);
+    const start = limit > 0 ? Math.max(0, before - limit) : 0;
+    return { messages: messages.slice(start, before), before: start, total: messages.length };
   } };
   const { v, tab } = view(c);
   v.plugin.settings.maxHistoryDisplay = 100;
@@ -696,14 +894,17 @@ test("AGY history keeps full total and can page to the very first message", asyn
   assert.equal(v.historyHasMoreRemote, true);
   assert.deepEqual(v.renderedMessages, messages.slice(-100));
   await v.loadMoreHistory(50);
-  assert.deepEqual(limits, [100, 0]);
+  assert.deepEqual(limits, [100]);
+  assert.deepEqual(pages, [[100, 50, 145]]);
   assert.equal(v.historyTotalCount, 245);
-  assert.equal(v.historyHasMoreRemote, false);
+  assert.equal(v.historyHasMoreRemote, true);
+  assert.equal(tab.historySnapshot.messages.length, 100);
   assert.deepEqual(v.renderedMessages, messages.slice(-150));
   await v.loadMoreHistory(Infinity);
   assert.deepEqual(v.renderedMessages, messages);
   assert.equal(v.historyShownCount, 245);
-  assert.deepEqual(limits, [100, 0], "paging uses the same snapshot, no duplicate transcript reads");
+  assert.deepEqual(limits, [100], "paging must not request all messages through the client cache");
+  assert.deepEqual(pages, [[100, 50, 145], [150, 0, 95]]);
 });
 
 test("model popup still opens when an AGY tab has no running client (e.g. failed startup)", async () => {
@@ -1145,13 +1346,19 @@ test("clearChatContainer and renderMarkdownWithCursor unload superseded Markdown
   markdownRender = async (_app, _md, _el, _src, comp) => { renderCalls.push(comp); };
   try {
     const { v } = view(null);
-    const comp1 = v.getChatRenderComponent();
+    const owner = v.chatContainer.createDiv();
+    const secondOwner = v.chatContainer.createDiv();
+    const comp1 = v.getChatRenderComponent(owner);
+    const second = v.getChatRenderComponent(secondOwner);
     assert.equal(comp1.loaded, true);
     assert.equal(comp1.unloaded, false);
 
-    v.clearChatContainer();
+    v.removeRenderedMessage({ el: owner });
     assert.equal(comp1.unloaded, true);
-    const comp2 = v.getChatRenderComponent();
+    assert.equal(second.unloaded, false);
+    v.clearChatContainer();
+    assert.equal(second.unloaded, true);
+    const comp2 = v.getChatRenderComponent(v.chatContainer.createDiv());
     assert.notEqual(comp2, comp1);
 
     const target = v.chatContainer.createDiv();

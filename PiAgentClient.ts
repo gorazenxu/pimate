@@ -404,6 +404,9 @@ export interface ReloadExtensionsResult {
 }
 
 
+// Bound partial or malformed RPC frames while leaving room for large history responses.
+const MAX_PI_RPC_FRAME_CHARS = 64 * 1024 * 1024;
+
 export class PiAgentClient extends EventEmitter {
   static inspectInstallation(piPath = "pi"): Promise<AgentCliInstallation> {
     const resolved = resolvePiSpawn(piPath);
@@ -416,6 +419,7 @@ export class PiAgentClient extends EventEmitter {
   private process: ChildProcess | null = null;
   private buffer = "";
   private pendingChunks: string[] = [];
+  private pendingChunkChars = 0;
   private decoder = new StringDecoder("utf8");
   private nextId = 0;
   private pendingRequests = new Map<
@@ -466,6 +470,7 @@ export class PiAgentClient extends EventEmitter {
     const generation = ++this.processGeneration;
     this.buffer = "";
     this.pendingChunks.length = 0;
+    this.pendingChunkChars = 0;
     this.decoder = new StringDecoder("utf8");
 
     const args = ["--mode", "rpc"];
@@ -609,6 +614,7 @@ export class PiAgentClient extends EventEmitter {
           this.process = null;
           this.buffer = "";
           this.pendingChunks.length = 0;
+          this.pendingChunkChars = 0;
           this.decoder = new StringDecoder("utf8");
           this.rejectPending(new Error(`Pi process exited (${code ?? "signal"})`));
           if (!settled) settle(startupFailure(code));
@@ -637,15 +643,24 @@ export class PiAgentClient extends EventEmitter {
    * Handle incoming data from pi stdout
    */
   private handleData(chunk: Buffer, generation = this.processGeneration): void {
+    if (generation !== this.processGeneration) return;
     const incoming = typeof chunk === "string" ? chunk : this.decoder.write(chunk);
     if (!incoming) return;
-    if (incoming.indexOf("\n") === -1) {
+    const firstNewline = incoming.indexOf("\n");
+    const firstPartLength = firstNewline < 0 ? incoming.length : firstNewline;
+    if (this.buffer.length + this.pendingChunkChars + firstPartLength > MAX_PI_RPC_FRAME_CHARS) {
+      this.failOversizedFrame();
+      return;
+    }
+    if (firstNewline < 0) {
       this.pendingChunks.push(incoming);
+      this.pendingChunkChars += incoming.length;
       return;
     }
     if (this.pendingChunks.length > 0) {
       this.buffer += this.pendingChunks.join("") + incoming;
       this.pendingChunks.length = 0;
+      this.pendingChunkChars = 0;
     } else {
       this.buffer += incoming;
     }
@@ -653,6 +668,10 @@ export class PiAgentClient extends EventEmitter {
     while (true) {
       if (generation !== this.processGeneration) return;
       const newlineIndex = this.buffer.indexOf("\n");
+      if ((newlineIndex < 0 ? this.buffer.length : newlineIndex) > MAX_PI_RPC_FRAME_CHARS) {
+        this.failOversizedFrame();
+        return;
+      }
       if (newlineIndex === -1) break;
 
       let line = this.buffer.slice(0, newlineIndex);
@@ -685,6 +704,14 @@ export class PiAgentClient extends EventEmitter {
         console.warn(`[pi-agent] Invalid JSON frame (${line.length} characters; content omitted)`);
       }
     }
+  }
+
+  private failOversizedFrame(): void {
+    const error = new Error("Pi returned a history or output frame larger than the supported limit.");
+    this.rejectPending(error);
+    void this.disposeProcess().catch(() => console.warn("[pi-agent] Could not close Pi after oversized output"));
+    if (this.listenerCount("error")) this.emit("error", error);
+    this.emit("close");
   }
 
   /**
@@ -1129,6 +1156,7 @@ export class PiAgentClient extends EventEmitter {
     this.cancelStartup?.();
     this.buffer = "";
     this.pendingChunks.length = 0;
+    this.pendingChunkChars = 0;
     this.decoder = new StringDecoder("utf8");
     this.rejectPending(new Error("Client destroyed"));
     const child = this.process;

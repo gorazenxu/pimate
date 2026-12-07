@@ -49,6 +49,13 @@ test("decompressDshZstdJsonl decodes concatenated zstd frames and ignores torn t
   assert.equal(lines[1].seq, 1);
 });
 
+test("DSH frame-wise decoding preserves UTF-8 split across frames", () => {
+  const input = Buffer.from('{"text":"会话"}\n');
+  const split = input.indexOf(Buffer.from("会")) + 1;
+  const frames = [input.subarray(0, split), input.subarray(split)].map(part => zstdCompressSync(part));
+  assert.equal(decompressDshZstdJsonl(Buffer.concat(frames)), input.toString());
+});
+
 test("parseDshSessionJsonl tracks user prompts, step replacements, retries, and DeepSeek pricing", () => {
   const ts = Date.UTC(2026, 11, 2, 1, 0, 0);
   const events = [

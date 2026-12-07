@@ -35,6 +35,7 @@ import type {
 } from "./PiAgentSettings";
 import type { AgentEngine } from "./PiAgentSettings";
 import { AGENT_BRANDS } from "./AgentBrandIcons";
+import type { DshHistoryCursor } from "./DshHistory";
 import { DshAgentClient } from "./DshAgentClient";
 import {
   dshUsageCachePath,
@@ -234,6 +235,7 @@ interface ChatTab {
   historySnapshot?: { client: AgentClient; sessionFile?: string; sessionId?: string; messages: any[]; total: number; complete: boolean; partialHistory?: boolean };
   isCompacting?: boolean;
   reloadInFlight?: boolean;
+  engineSwitch?: { ready: Promise<AgentClient | null>; pendingSend?: symbol };
   sendsInFlight?: number;
   // Composer state belongs to the tab even though the view reuses one visible
   // textarea and context row for the active tab.
@@ -291,6 +293,7 @@ export class PiAgentView extends ItemView {
   private streamingCursorEl: HTMLElement | null = null;
   private streamRenderVersions = new WeakMap<HTMLElement, number>();
   private tabStarts = new Map<ChatTab, Promise<void>>();
+  private closingTabClients = new Map<AgentClient, { sessionKey?: string; cleanup: Promise<void> }>();
   private tabTrimPromise?: Promise<void>;
   private retryTabTrim = false;
   private viewClosed = false;
@@ -343,7 +346,7 @@ export class PiAgentView extends ItemView {
   private pendingAutoTitles = new Map<string, string>();
   private agyTitleGenerationTail: Promise<void> = Promise.resolve();
   private renderedMessages: RenderedMessage[] = [];
-  private chatRenderComponent: Component | null = null;
+  private chatRenderComponents = new Map<HTMLElement, Component>();
   private streamPreviewComponent: Component | null = null;
   // History paging (used for fast file-based load of large sessions).
   private historyShownCount = 0;     // currently displayed
@@ -355,6 +358,8 @@ export class PiAgentView extends ItemView {
   // Retain the complete Pi active branch or AGY transcript snapshot so
   // paging never falls back to Pi's flattened JSONL parser.
   private activeBranchHistory: any[] | null = null;
+  private agyHistoryBefore?: number;
+  private dshHistoryCursor?: DshHistoryCursor;
   // Session previews only need the beginning of each JSONL file. Cache them
   // until the file changes so opening/closing the history panel is cheap.
   private readonly resumeSessionPreviewCache = new Map<
@@ -1186,11 +1191,7 @@ export class PiAgentView extends ItemView {
       thinkingLevel: defaultEngine === "dsh" ? "" : defaultEngine === "antigravity" ? this.plugin.settings.agyEffort : this.plugin.settings.thinkingLevel,
       requiresBranchHistoryRpc: false,
     };
-    this.saveActiveComposerState();
     this.tabs.push(tab);
-    this.activeTabId = tab.id;
-    this.renderTabs();
-    await this.ensureTabClient(tab);
     await this.switchToTab(tab.id);
     await this.persistSessionTabs();
   }
@@ -1419,16 +1420,7 @@ export class PiAgentView extends ItemView {
     this.isStreaming = tab.isStreaming;
     this.renderTabs(true);
     this.showPendingExtensionRequest();
-    this.resetActiveRenderState();
-    if (this.chatContainer) this.chatContainer.empty();
-    this.renderedMessages = [];
-    this.activeBranchHistory = null;
-    this.historyShownCount = 0;
-    this.historyTotalCount = 0;
-    this.historyHasMoreRemote = false;
-    this.historyBannerEl = null;
-    this.renderEmptyState();
-    this.updateWidget("tasks", undefined);
+    this.resetTabTranscriptView();
     // Show an already-running tab snapshot before waiting for preference/state RPCs.
     const cachedClient = tab.client;
     const snapshot = tab.historySnapshot;
@@ -1546,28 +1538,65 @@ export class PiAgentView extends ItemView {
     void this.persistSessionTabs();
   }
 
+  private resetTabTranscriptView(): void {
+    this.resetActiveRenderState();
+    if (this.chatContainer) this.clearChatContainer();
+    this.renderedMessages = [];
+    this.activeBranchHistory = null;
+    this.historyShownCount = 0;
+    this.historyTotalCount = 0;
+    this.historyHasMoreRemote = false;
+    this.agyHistoryBefore = undefined;
+    this.dshHistoryCursor = undefined;
+    this.historyBannerEl = null;
+    this.renderEmptyState();
+    this.updateWidget("tasks", undefined);
+  }
+
   private async closeTab(tabId: string): Promise<void> {
+    if (this.viewClosed) return;
     const index = this.tabs.findIndex((tab) => tab.id === tabId);
     if (index === -1) return;
     const [tab] = this.tabs.splice(index, 1);
-    if (tab.client) this.clearExtensionRequests(tab, tab.client);
-    await tab.client?.destroy();
-    tab.client = null;
+    this.detachTabClient(tab, true);
 
-    if (this.tabs.length === 0) {
+    let navigation: Promise<void> | undefined;
+    if (!this.tabs.length) {
       this.activeTabId = null;
       this.client = null;
-      await this.createAndSwitchTab();
-      return;
-    }
-
-    if (this.activeTabId === tabId) {
-      const next = this.tabs[Math.max(0, index - 1)] || this.tabs[0];
-      await this.switchToTab(next.id);
+      navigation = this.createAndSwitchTab();
+    } else if (this.activeTabId === tabId) {
+      const next = this.tabs[Math.max(0, index - 1)];
+      navigation = this.switchToTab(next.id);
     } else {
       this.renderTabs();
+      this.scheduleTabTrim();
     }
-    await this.persistSessionTabs();
+    await Promise.all([navigation, this.persistSessionTabs()]);
+  }
+
+  private detachTabClient(tab: ChatTab, notifyFailure: boolean): void {
+    const client = tab.client;
+    if (!client) return;
+    tab.client = null;
+    if (this.client === client) this.client = null;
+    this.clearExtensionRequests(tab, client);
+    const sessionId = client instanceof DshAgentClient || client instanceof AgyAgentClient
+      ? client.getConversationId() || tab.sessionId : tab.sessionId;
+    const sessionKey = client.engine === "pi" ? tab.sessionFile?.toLowerCase() : sessionId;
+    if (this.closingTabClients.has(client)) return;
+    // Keep ownership of detached clients until cleanup succeeds.
+    const cleanup = Promise.resolve().then(() => client.destroy()).then(() => {
+      this.closingTabClients.delete(client);
+    }).catch((error: unknown) => {
+      console.warn("[pimate] Could not close the session client", error);
+      if (notifyFailure && !this.viewClosed) {
+        new Notice(this.plugin.settings.language === "zh"
+          ? "会话标签已关闭，但客户端清理失败。关闭 Pimate 面板时会重试。"
+          : "The tab closed, but its client could not be cleaned up. Pimate will retry when the panel closes.");
+      }
+    });
+    this.closingTabClients.set(client, { sessionKey, cleanup });
   }
 
   private isSessionFileInCurrentWorkspace(sessionFile: string): boolean {
@@ -1587,7 +1616,9 @@ export class PiAgentView extends ItemView {
     let starting = this.tabStarts.get(tab);
     if (!starting) {
       // Defer until the lock is registered, including synchronous start failures.
-      starting = Promise.resolve().then(() => this.startTabClient(tab));
+      starting = Promise.resolve().then(() => {
+        if (this.tabStarts.get(tab) === starting) return this.startTabClient(tab);
+      });
       this.tabStarts.set(tab, starting);
     }
     try {
@@ -1603,7 +1634,9 @@ export class PiAgentView extends ItemView {
   }
 
   private async startTabClient(tab: ChatTab): Promise<void> {
-    if (this.viewClosed || !this.tabs.includes(tab)) return;
+    const startup = this.tabStarts.get(tab);
+    const ownsStartup = () => !this.viewClosed && this.tabs.includes(tab) && this.tabStarts.get(tab) === startup;
+    if (!ownsStartup()) return;
     if (tab.engine === "antigravity" && tab.sessionId) {
       const conversationId = tab.sessionId.trim();
       const workspaceStatus = this.getAgyConversationWorkspaceStatus(conversationId);
@@ -1617,6 +1650,7 @@ export class PiAgentView extends ItemView {
         const staleClient = tab.client;
         if (staleClient) {
           await staleClient.destroy().catch(() => undefined);
+          if (!ownsStartup()) return;
           if (tab.client === staleClient) tab.client = null;
           if (this.client === staleClient) this.client = null;
         }
@@ -1701,6 +1735,7 @@ export class PiAgentView extends ItemView {
         tab.sessionId = client.getConversationId();
       } else if (tab.sessionFile) {
         const result = await client.switchSession(tab.sessionFile);
+        if (!ownsClient()) return;
         if (!result.success || (result.data as any)?.cancelled) {
           const restoreError = result.error || `Failed to restore session: ${tab.label}`;
           throw new Error(restoreError);
@@ -1827,21 +1862,23 @@ export class PiAgentView extends ItemView {
   }
 
   private async applyTabRuntimePreferences(tab: ChatTab): Promise<void> {
-    if (!tab.client) return;
-    if (tab.client.engine === "dsh") {
+    const client = tab.client;
+    if (!client) return;
+    if (client.engine === "dsh") {
       await this.syncTabStateFromPi(tab);
       return;
     }
     try {
       if (tab.modelProvider && tab.modelId) {
-        await tab.client.setModel(tab.modelProvider, tab.modelId);
+        await client.setModel(tab.modelProvider, tab.modelId);
       }
+      if (tab.client !== client) return;
       const skipAgyEffortOverride =
-        tab.client.engine === "antigravity" &&
+        client.engine === "antigravity" &&
         !!tab.modelId &&
         (isAgyFixedEffortModel(tab.modelId) || !!parseAgyModelEffortSuffix(tab.modelId));
       if (!skipAgyEffortOverride && typeof tab.thinkingLevel === "string" && tab.thinkingLevel) {
-        await tab.client.setThinkingLevel(tab.thinkingLevel);
+        await client.setThinkingLevel(tab.thinkingLevel);
       }
     } catch (err) {
       console.warn("[pimate] failed to apply tab runtime preferences", err);
@@ -1849,7 +1886,7 @@ export class PiAgentView extends ItemView {
       // Pull authoritative state so any clamp by Pi overrides the
       // persisted preference value (e.g. `xhigh` was saved but the
       // resumed model only supports `high`).
-      await this.syncTabStateFromPi(tab);
+      if (tab.client === client) await this.syncTabStateFromPi(tab);
     }
   }
 
@@ -2155,11 +2192,25 @@ export class PiAgentView extends ItemView {
     return this as unknown as Component;
   }
 
-  private getChatRenderComponent(): Component {
-    if (!this.chatRenderComponent) {
-      this.chatRenderComponent = this.createRenderComponent();
+  private getChatRenderComponent(owner: HTMLElement): Component {
+    const components = this.chatRenderComponents ??= new Map();
+    let component = components.get(owner);
+    if (!component) {
+      component = this.createRenderComponent();
+      components.set(owner, component);
     }
-    return this.chatRenderComponent;
+    return component;
+  }
+
+  private releaseChatRenderComponent(owner: HTMLElement): void {
+    const component = this.chatRenderComponents?.get(owner);
+    this.chatRenderComponents?.delete(owner);
+    if (component && component !== (this as unknown as Component)) component.unload?.();
+  }
+
+  private removeRenderedMessage(message: RenderedMessage): void {
+    this.releaseChatRenderComponent(message.el);
+    message.el.remove();
   }
 
   private unloadStreamPreviewComponent(): void {
@@ -2172,10 +2223,8 @@ export class PiAgentView extends ItemView {
 
   private resetChatRenderComponent(): void {
     this.unloadStreamPreviewComponent();
-    const comp = this.chatRenderComponent;
-    this.chatRenderComponent = null;
-    if (comp && comp !== (this as unknown as Component)) {
-      comp.unload?.();
+    for (const owner of this.chatRenderComponents?.keys() ?? []) {
+      this.releaseChatRenderComponent(owner);
     }
   }
 
@@ -2785,7 +2834,7 @@ export class PiAgentView extends ItemView {
             this.normalizeAssistantMarkdown(raw),
             textBlock as HTMLElement,
             "",
-            this.getChatRenderComponent()
+            this.getChatRenderComponent(this.currentAssistantMsg!.el)
           ));
         } else {
           textBlock.remove();
@@ -3484,7 +3533,7 @@ export class PiAgentView extends ItemView {
       const maxDisplay = this.plugin.settings.maxHistoryDisplay;
       while (this.renderedMessages.length > maxDisplay) {
         const oldest = this.renderedMessages.shift();
-        if (oldest) oldest.el.remove();
+        if (oldest) this.removeRenderedMessage(oldest);
       }
       if (role === "user") this.scrollToBottom(true, true);
       else followBottom();
@@ -3711,7 +3760,7 @@ export class PiAgentView extends ItemView {
   private discardQueuedMessageBubbles(messages: PendingQueuedMessage[]): void {
     if (messages.length === 0) return;
     const rendered = new Set(messages.map((message) => message.rendered));
-    for (const message of rendered) message.el.remove();
+    for (const message of rendered) this.removeRenderedMessage(message);
     this.renderedMessages = this.renderedMessages.filter(
       (message) => !rendered.has(message)
     );
@@ -3827,7 +3876,7 @@ export class PiAgentView extends ItemView {
     );
     if (index === -1) return;
     const [pending] = this.pendingQueuedMessages.splice(index, 1);
-    pending.rendered.el.remove();
+    this.removeRenderedMessage(pending.rendered);
     const renderedIndex = this.renderedMessages.indexOf(pending.rendered);
     if (renderedIndex !== -1) this.renderedMessages.splice(renderedIndex, 1);
   }
@@ -3877,7 +3926,7 @@ export class PiAgentView extends ItemView {
     );
     if (summary && summary.trim()) {
       const body = wrap.createDiv("pi-agent-compaction-body markdown-preview-view markdown-rendered");
-      void MarkdownRenderer.render(this.app, summary, body, "", this.getChatRenderComponent());
+      void MarkdownRenderer.render(this.app, summary, body, "", this.getChatRenderComponent(wrap));
     }
     if (!options.prependHistory) this.scrollToBottom(true, true);
   }
@@ -4597,6 +4646,24 @@ export class PiAgentView extends ItemView {
   private async sendMessage(streamingBehavior?: "steer" | "followUp"): Promise<void> {
     const tab = this.activeTab;
     if (!tab) return;
+    const transition = tab.engineSwitch;
+    if (transition) {
+      const input = this.inputEl;
+      if (!input) return;
+      const draft = input.value;
+      const context = [...this.contextItems];
+      if (!draft.trim() && !context.length) return;
+      const switchSeq = this.tabSwitchSeq;
+      const pendingSend = Symbol();
+      transition.pendingSend = pendingSend;
+      this.setStatus(this.plugin.settings.language === "zh"
+        ? "连接后发送…" : "Sending when connected…", "thinking");
+      const client = await transition.ready;
+      if (!client || transition.pendingSend !== pendingSend || this.viewClosed || this.tabSwitchSeq !== switchSeq ||
+        this.activeTab !== tab || tab.client !== client || this.inputEl !== input ||
+        input.value !== draft || this.contextItems.length !== context.length ||
+        context.some((item, index) => this.contextItems[index] !== item)) return;
+    }
     tab.sendsInFlight = (tab.sendsInFlight || 0) + 1;
     try {
       await this.sendTabMessage(tab, streamingBehavior);
@@ -4608,7 +4675,7 @@ export class PiAgentView extends ItemView {
 
   private async sendTabMessage(tab: ChatTab, streamingBehavior?: "steer" | "followUp"): Promise<void> {
     const client = tab.client;
-    if (!client || !this.inputEl) {
+    if (!client || !this.inputEl || tab.engineSwitch) {
       new Notice(getPimateUiText(this.plugin.settings.language, "conversationNotReady"));
       return;
     }
@@ -6273,6 +6340,33 @@ export class PiAgentView extends ItemView {
   }
 
   private async openResumeSession(session: ResumeSessionItem): Promise<void> {
+    const active = this.activeTab;
+    const transition = active?.engineSwitch;
+    if (transition) {
+      const switchSeq = this.tabSwitchSeq;
+      const client = await transition.ready;
+      if (this.viewClosed || this.activeTab !== active || this.tabSwitchSeq !== switchSeq ||
+        !client || active?.client !== client) return;
+    }
+    const engine = session.engine === "dsh" ? "dsh"
+      : session.engine === "antigravity" || session.conversationId ? "antigravity" : "pi";
+    const sessionKey = engine === "pi" ? session.path?.toLowerCase() : session.conversationId;
+    if (sessionKey) {
+      const pending = [...this.closingTabClients].filter(([client, entry]) =>
+        client.engine === engine && entry.sessionKey === sessionKey
+      );
+      if (pending.length) {
+        const switchSeq = this.tabSwitchSeq;
+        await Promise.all(pending.map(([, entry]) => entry.cleanup));
+        if (this.viewClosed || this.tabSwitchSeq !== switchSeq) return;
+        if (pending.some(([client]) => this.closingTabClients.has(client))) {
+          new Notice(this.plugin.settings.language === "zh"
+            ? "原会话客户端仍未退出，请关闭并重新打开 Pimate 面板后再试。"
+            : "The previous session client is still open. Reopen the Pimate panel and try again.");
+          return;
+        }
+      }
+    }
     if (session.engine === "dsh") {
       const tab = this.activeTab;
       const client = tab?.client;
@@ -6298,8 +6392,7 @@ export class PiAgentView extends ItemView {
       return;
     }
 
-    const active = this.activeTab;
-    if (!active) return;
+    if (!active || this.activeTab !== active) return;
 
     const isZh = this.plugin.settings.language === "zh";
 
@@ -7847,7 +7940,9 @@ export class PiAgentView extends ItemView {
       fd = openSync(filePath, "r");
       const chunkSize = Math.min(1024 * 1024, Math.max(1, stat.size));
       const chunkBuf = Buffer.allocUnsafe(chunkSize);
-      let remainder = Buffer.alloc(0);
+      const lineHead = Buffer.allocUnsafe(512);
+      let headLength = 0;
+      let lineOffset = 0;
       let fileOffset = 0;
       let prevTreeId: string | null = null;
       let treeEntryCount = 0;
@@ -7859,74 +7954,68 @@ export class PiAgentView extends ItemView {
         const toRead = Math.min(chunkBuf.length, stat.size - fileOffset);
         const bytesRead = readSync(fd, chunkBuf, 0, toRead, fileOffset);
         if (bytesRead <= 0) break;
-        const slice = chunkBuf.subarray(0, bytesRead);
-        const work = remainder.length > 0 ? Buffer.concat([remainder, slice]) : slice;
-        const workStartOffset = fileOffset - remainder.length;
-        fileOffset += bytesRead;
-
-        let lineStart = 0;
-        while (lineStart < work.length) {
-          const nlIdx = work.indexOf(0x0a, lineStart);
-          if (nlIdx < 0) break;
-          let lineEnd = nlIdx;
-          if (lineEnd > lineStart && work[lineEnd - 1] === 0x0d) {
-            lineEnd--;
+        const chunk = chunkBuf.subarray(0, bytesRead);
+        let start = 0;
+        while (start < bytesRead) {
+          const newline = chunk.indexOf(0x0a, start);
+          const end = newline < 0 ? bytesRead : newline;
+          const headEnd = Math.min(end, start + lineHead.length - headLength);
+          headLength += chunk.copy(lineHead, headLength, start, headEnd);
+          if (newline < 0) break;
+          const completeStart = lineOffset;
+          const completeEnd = fileOffset + newline;
+          const head = lineHead.toString("utf8", 0, headLength);
+          headLength = 0;
+          start = newline + 1;
+          lineOffset = fileOffset + start;
+          if (completeEnd === completeStart || head === "\r") continue;
+          const typeMatch = head.match(/"type"\s*:\s*"([^"]+)"/);
+          if (!typeMatch) {
+            if (requireLinear) return null;
+            continue;
           }
-          if (lineEnd > lineStart) {
-            const head = work
-              .subarray(lineStart, Math.min(lineEnd, lineStart + 512))
-              .toString("utf8");
-            const typeMatch = head.match(/"type"\s*:\s*"([^"]+)"/);
-            if (!typeMatch) {
-              if (requireLinear) return null;
-              lineStart = nlIdx + 1;
-              continue;
+          const entryType = typeMatch[1];
+          const idMatch = head.match(/"id"\s*:\s*"([^"]+)"/);
+          const entryId = idMatch?.[1] ?? "";
+          if (requireLinear) {
+            if (entryType === "leaf_change" || (entryType !== "session" && !entryId)) {
+              return null;
             }
-            const entryType = typeMatch[1];
-            const idMatch = head.match(/"id"\s*:\s*"([^"]+)"/);
-            const entryId = idMatch?.[1] ?? "";
-            if (requireLinear) {
-              if (entryType === "leaf_change" || (entryType !== "session" && !entryId)) {
+            if (entryType !== "session") {
+              const parentMatch = head.match(/"parentId"\s*:\s*(null|"[^"]+")/);
+              let parentId: string | null;
+              if (parentMatch) {
+                parentId = parentMatch[1] === "null" ? null : parentMatch[1].slice(1, -1);
+              } else if (treeEntryCount === 0) {
+                parentId = null;
+              } else {
                 return null;
               }
-              if (entryType !== "session") {
-                const parentMatch = head.match(/"parentId"\s*:\s*(null|"[^"]+")/);
-                let parentId: string | null;
-                if (parentMatch) {
-                  parentId = parentMatch[1] === "null" ? null : parentMatch[1].slice(1, -1);
-                } else if (treeEntryCount === 0) {
-                  parentId = null;
-                } else {
-                  return null;
-                }
-                const expectedParent = treeEntryCount === 0 ? null : prevTreeId;
-                if (parentId !== expectedParent) {
-                  return null;
-                }
-                prevTreeId = entryId;
-                treeEntryCount++;
+              const expectedParent = treeEntryCount === 0 ? null : prevTreeId;
+              if (parentId !== expectedParent) {
+                return null;
               }
-            }
-            if (
-              entryId &&
-              (entryType === "message" ||
-                entryType === "compaction" ||
-                entryType === "branch_summary")
-            ) {
-              total++;
-              offsets.push({
-                start: workStartOffset + lineStart,
-                end: workStartOffset + lineEnd,
-              });
-              if (keepLimit > 0 && offsets.length > keepLimit) {
-                offsets.shift();
-              }
+              prevTreeId = entryId;
+              treeEntryCount++;
             }
           }
-          lineStart = nlIdx + 1;
+          if (
+            entryId &&
+            (entryType === "message" ||
+              entryType === "compaction" ||
+              entryType === "branch_summary")
+          ) {
+            total++;
+            offsets.push({
+              start: completeStart,
+              end: completeEnd,
+            });
+            if (keepLimit > 0 && offsets.length > keepLimit) {
+              offsets.shift();
+            }
+          }
         }
-        remainder =
-          lineStart < work.length ? Buffer.from(work.subarray(lineStart)) : Buffer.alloc(0);
+        fileOffset += bytesRead;
       }
 
       const parsed: any[] = [];
@@ -8937,7 +9026,7 @@ export class PiAgentView extends ItemView {
     if (this.plugin.settings.enableAntigravity === false) {
       for (const tab of this.tabs) {
         if (tab.engine === "antigravity") {
-          void this.switchTabEngine(tab, "pi");
+          this.runAsync(() => this.switchTabEngine(tab, "pi"));
         }
       }
     }
@@ -8983,18 +9072,18 @@ export class PiAgentView extends ItemView {
   }
 
   private async switchTabEngine(tab: ChatTab, newEngine: AgentEngine): Promise<void> {
+    if (this.viewClosed || !this.tabs.includes(tab) || tab.engine === newEngine) return;
     const isZh = this.plugin.settings.language === "zh";
-    if (tab.isStreaming) {
-      new Notice(isZh ? "请等当前回复结束，或停止回复后再切换智能体。" : "Wait for the current response to finish or stop it before switching agents.");
+    if (tab.isStreaming || tab.sendsInFlight || tab.isCompacting || tab.reloadInFlight ||
+      tab.queueCount || tab.pendingUIRequests?.length ||
+      (tab.client instanceof DshAgentClient && tab.client.isSwitchingSession())) {
+      new Notice(isZh ? "请等当前会话任务完成后再切换智能体。" : "Wait for the current session's work to finish before switching agents.");
       return;
     }
 
+    this.tabStarts.delete(tab);
+    this.detachTabClient(tab, false);
     tab.engine = newEngine;
-
-    if (tab.client) {
-      await tab.client.destroy().catch(() => undefined);
-      tab.client = null;
-    }
 
     // Reset session bindings when switching engines so the new engine starts cleanly
     tab.label = "";
@@ -9003,12 +9092,16 @@ export class PiAgentView extends ItemView {
     tab.sessionId = undefined;
     tab.restored = false;
     tab.requiresBranchHistoryRpc = false;
+    tab.historySnapshot = undefined;
+    tab.piModelMeta = null;
+    tab.activityNotice = undefined;
+    tab.smartReviewOriginalGoal = null;
+    tab.smartReviewContinues = 0;
 
     if (newEngine === "dsh") {
       tab.modelProvider = "dsh";
       tab.modelId = "";
       tab.thinkingLevel = "";
-      tab.piModelMeta = null;
     } else if (newEngine === "antigravity") {
       const clamped = clampAgyEffortForModel(
         this.plugin.settings.agyModel || "gemini-3.8-flash-high",
@@ -9025,36 +9118,57 @@ export class PiAgentView extends ItemView {
       tab.thinkingLevel = this.plugin.settings.thinkingLevel;
     }
 
-    await this.persistSessionTabs();
-    this.renderActiveTabModelAndEffort();
-
+    const name = AGENT_BRANDS[newEngine].fullName;
+    const transition: NonNullable<ChatTab["engineSwitch"]> = {
+      ready: Promise.resolve().then(async () => {
+        if (tab.engineSwitch !== transition) return null;
+        try {
+          await this.ensureTabClient(tab);
+          if (this.viewClosed || !this.tabs.includes(tab) || tab.engineSwitch !== transition) return null;
+          const client = tab.client;
+          if (this.activeTab === tab) {
+            this.client = client;
+            if (client) {
+              this.renderActiveTabRuntimeStatus();
+              this.renderActiveTabModelAndEffort();
+              this.renderActiveTabSpeed();
+              void this.refreshStateDisplay(tab, client);
+              void this.loadAvailableCommands(client);
+              if (newEngine === "dsh" && this.isHistoryOpen) void this.renderHistoryPanel();
+            }
+            this.updateButtons();
+          }
+          return client;
+        } finally {
+          if (tab.engineSwitch === transition) {
+            tab.engineSwitch = undefined;
+            this.scheduleTabTrim();
+          }
+        }
+      }),
+    };
+    tab.engineSwitch = transition;
     if (this.activeTab === tab) {
-      if (this.chatContainer) this.clearChatContainer();
-      this.renderedMessages = [];
+      ++this.tabSwitchSeq;
+      this.client = null;
+      this.isStreaming = false;
+      this.closeModelPopup();
+      this.closeEffortPopup();
+      this.closeCommandDropdown();
+      this.forkMessagesByEntryId.clear();
+      this.forkScopeVersion++;
       this.pendingQueuedMessages = [];
-      this.renderEmptyState();
-      if (this.isHistoryOpen) void this.renderHistoryPanel();
-      this.setStatus(isZh ? `正在连接 ${newEngine}…` : `Starting ${newEngine}…`, "thinking");
-    }
-
-    await this.ensureTabClient(tab);
-    if (this.activeTab === tab) {
-      this.client = tab.client;
-      if (this.client) {
-        await this.refreshStateDisplay();
-        await this.loadAvailableCommands();
-        this.renderActiveTabRuntimeStatus();
-        if (tab.engine === "dsh" && this.isHistoryOpen) void this.renderHistoryPanel();
-      }
-      this.renderActiveTabSpeed();
+      this.availableCommands = [...PIMATE_BUILTIN_COMMANDS];
+      this.commandCatalogClient = null;
+      this.resetTabTranscriptView();
+      this.updateContextMeter(null, "Context usage");
       this.renderActiveTabModelAndEffort();
+      this.setStatus(isZh ? `正在连接 ${name}…` : `Starting ${name}…`, "thinking");
+      this.updateButtons();
+      if (this.isHistoryOpen) void this.renderHistoryPanel();
     }
-    this.updateButtons();
     this.renderTabs();
-    if (tab.client) {
-      const name = newEngine === "dsh" ? "DeepSeek Harness" : newEngine === "antigravity" ? "Antigravity CLI" : "Pi Agent";
-      new Notice(isZh ? `已切换到 ${name}` : `Switched to ${name}`);
-    }
+    await Promise.all([transition.ready, this.persistSessionTabs()]);
   }
 
   private updateModelDisplay(provider: string, modelId: string): void {
@@ -9168,6 +9282,8 @@ export class PiAgentView extends ItemView {
     let usedFile = false;
     let branchHistory: any[] | null = null;
     let partialHistory = false;
+    let dshCursor: DshHistoryCursor | undefined;
+    let loadedDshPage = false;
 
     // A normal session load is allowed to use the fast JSONL path; do not let
     // a branch cache from the previously active tab leak into its pager.
@@ -9225,23 +9341,30 @@ export class PiAgentView extends ItemView {
     if (!options.forceRpc && !usedFile) {
       try {
         const agyLimit = limit > 0 ? limit : 0;
-        const result = client.engine === "antigravity"
-          ? await (client as AgyAgentClient).getMessages({ limit: agyLimit })
-          : await client.getMessages();
+        const dshPage = client.engine === "dsh" && limit > 0
+          ? await (client as DshAgentClient).getHistoryPage(limit)
+          : undefined;
+        loadedDshPage = dshPage !== undefined;
+        dshCursor = dshPage?.next;
+        const result = dshPage
+          ? { success: true, data: { messages: dshPage.messages, partialHistory: !!dshCursor } }
+          : client.engine === "antigravity"
+            ? await (client as AgyAgentClient).getMessages({ limit: agyLimit })
+            : await client.getMessages();
         if (!isCurrentRequest()) return;
         if (result.success && result.data) {
           const rpcMessages = (result.data as any).messages;
           if (!Array.isArray(rpcMessages)) throw new Error("Invalid history response");
           const compactedRpc = rpcMessages.map((m: any) => this.compactHistoryMessageForMemory(m));
           partialHistory =
-            client.engine === "antigravity" &&
-            Boolean((result.data as any).partialHistory ?? (result.data as any).hasMoreHistory);
+            Boolean(dshCursor) || (client.engine === "antigravity" &&
+            Boolean((result.data as any).partialHistory ?? (result.data as any).hasMoreHistory));
           if (client.engine !== "pi" && !partialHistory) branchHistory = compactedRpc;
           const reportedTotal = Number((result.data as any).totalMessages);
           total = Number.isFinite(reportedTotal) && reportedTotal >= compactedRpc.length
             ? reportedTotal
             : compactedRpc.length;
-          messages = limit > 0 ? compactedRpc.slice(-limit) : compactedRpc;
+          messages = limit > 0 && !loadedDshPage ? compactedRpc.slice(-limit) : compactedRpc;
         } else {
           throw new Error("Could not load session history");
         }
@@ -9293,8 +9416,15 @@ export class PiAgentView extends ItemView {
     this.historyShownCount = messages.length;
     this.historyTotalCount = total;
     this.historyHasMoreRemote = partialHistory;
-    for (const msg of messages) {
-      this.renderMessageFromHistory(msg);
+    this.agyHistoryBefore = undefined;
+    this.dshHistoryCursor = dshCursor;
+    if (loadedDshPage) this.historyPrependInsertIndex = this.renderedMessages.length;
+    try {
+      for (const msg of messages) {
+        this.renderMessageFromHistory(msg, loadedDshPage ? { prependHistory: true } : undefined);
+      }
+    } finally {
+      if (loadedDshPage) this.historyPrependInsertIndex = 0;
     }
     this.renderHistoryBanner();
     this.scrollToBottom(true, true);
@@ -9314,28 +9444,43 @@ export class PiAgentView extends ItemView {
     let allMessages: any[];
     let total: number;
 
-    if (this.historyHasMoreRemote && tab?.client?.engine === "antigravity") {
-      const agyClient = tab.client as AgyAgentClient;
-      const fullResult = await agyClient.getMessages({ limit: 0 });
-      if (this.viewClosed || this.activeTab !== tab || tab.client !== agyClient) return;
-      const fullMessages = (fullResult.data as any)?.messages;
-      if (!fullResult.success || !Array.isArray(fullMessages)) {
-        this.reportHistoryLoadFailure();
+    let earlierPage = false;
+    if (this.historyHasMoreRemote && (tab?.client?.engine === "antigravity" || tab?.client?.engine === "dsh")) {
+      const client = tab.client;
+      const shown = this.historyShownCount;
+      const request = this.historyLoadSeq;
+      const switchSeq = this.tabSwitchSeq;
+      const isCurrent = () => !this.viewClosed && this.activeTab === tab && tab.client === client
+        && this.historyLoadSeq === request && this.tabSwitchSeq === switchSeq && this.historyShownCount === shown;
+      try {
+        if (client.engine === "antigravity") {
+          const page = await client.getOlderHistoryPage(shown, loadAll ? 0 : moreBy, this.agyHistoryBefore);
+          if (!isCurrent()) return;
+          allMessages = page.messages;
+          total = page.total;
+          this.agyHistoryBefore = page.before;
+          this.historyHasMoreRemote = page.before > 0;
+        } else {
+          if (!this.dshHistoryCursor) return;
+          const pages: any[][] = [];
+          let cursor: DshHistoryCursor | undefined = this.dshHistoryCursor;
+          do {
+            const page: Awaited<ReturnType<DshAgentClient["getHistoryPage"]>> =
+              await (client as DshAgentClient).getHistoryPage(loadAll ? 100 : moreBy, cursor);
+            if (!isCurrent()) return;
+            pages.push(page.messages);
+            cursor = page.next;
+          } while (loadAll && cursor);
+          allMessages = pages.reverse().flat();
+          this.dshHistoryCursor = cursor;
+          this.historyHasMoreRemote = Boolean(cursor);
+          total = shown + allMessages.length;
+        }
+      } catch {
+        if (isCurrent()) this.reportHistoryLoadFailure();
         return;
       }
-      allMessages = fullMessages;
-      total = fullMessages.length;
-      this.activeBranchHistory = fullMessages;
-      this.historyHasMoreRemote = false;
-      tab.historySnapshot = {
-        client: agyClient,
-        sessionFile: tab.sessionFile,
-        sessionId: tab.sessionId,
-        messages: fullMessages,
-        total,
-        complete: true,
-        partialHistory: false,
-      };
+      earlierPage = true;
     } else if (this.activeBranchHistory !== null) {
       allMessages = this.activeBranchHistory;
       total = allMessages.length;
@@ -9347,20 +9492,18 @@ export class PiAgentView extends ItemView {
       this.historyHasMoreRemote = false;
     }
 
-    const visibleMessages = this.activeBranchHistory !== null
-      ? (newLimit > 0 ? allMessages.slice(-newLimit) : allMessages)
+    const visibleMessages = !earlierPage && this.activeBranchHistory !== null && newLimit > 0
+      ? allMessages.slice(-newLimit)
       : allMessages;
-    if (visibleMessages.length <= this.historyShownCount) {
+    const newCount = earlierPage ? this.historyShownCount + visibleMessages.length : visibleMessages.length;
+    if (newCount <= this.historyShownCount) {
       this.historyTotalCount = total;
       this.historyHasMoreRemote = false;
       this.renderHistoryBanner();
       new Notice("No more messages to load");
       return;
     }
-    const newOnes = visibleMessages.slice(
-      0,
-      visibleMessages.length - this.historyShownCount
-    );
+    const newOnes = earlierPage ? visibleMessages : visibleMessages.slice(0, newCount - this.historyShownCount);
     const chat = this.chatContainer;
     const oldScrollHeight = chat?.scrollHeight || 0;
     const oldScrollTop = chat?.scrollTop || 0;
@@ -9374,7 +9517,7 @@ export class PiAgentView extends ItemView {
       this.historyPrependAnchorEl = null;
       this.historyPrependInsertIndex = 0;
     }
-    this.historyShownCount = visibleMessages.length;
+    this.historyShownCount = newCount;
     this.historyTotalCount = total;
     this.renderHistoryBanner();
     if (chat) {
@@ -9442,7 +9585,7 @@ export class PiAgentView extends ItemView {
     }
 
     if (!hasText && !hasThinking && !hasTool && !hasError) {
-      message.el.remove();
+      this.removeRenderedMessage(message);
       this.renderedMessages = this.renderedMessages.filter((m) => m !== message);
       return;
     }
@@ -9496,7 +9639,7 @@ export class PiAgentView extends ItemView {
             rendered.el.setAttribute("data-raw-content", block.text);
             const textBlock =
               rendered.contentEl.createDiv("pi-agent-text-block markdown-preview-view markdown-rendered");
-            void MarkdownRenderer.render(this.app, this.normalizeAssistantMarkdown(block.text), textBlock, "", this.getChatRenderComponent());
+            void MarkdownRenderer.render(this.app, this.normalizeAssistantMarkdown(block.text), textBlock, "", this.getChatRenderComponent(rendered.el));
           } else if (block.type === "thinking" && this.plugin.settings.showThinking && String(block.thinking || "").trim()) {
             const tb = rendered.contentEl.createDiv("pi-agent-thinking-block is-collapsed");
             const header = tb.createDiv("pi-agent-thinking-header");
@@ -9761,10 +9904,23 @@ export class PiAgentView extends ItemView {
       const clients = new Set(this.tabs.map(tab => tab.client).filter((client): client is AgentClient => !!client));
       for (const tab of this.tabs) tab.client = null;
       this.client = null;
-      const results = await Promise.allSettled([...clients].map(client => client.destroy()));
+      const results = await Promise.allSettled([
+        ...[...clients].map(client => client.destroy()),
+        this.finishDetachedTabCleanup(),
+      ]);
       if (results.some(result => result.status === "rejected")) {
         console.warn("[pimate] Some clients could not finish cleanup during close");
       }
+    }
+  }
+
+  private async finishDetachedTabCleanup(): Promise<void> {
+    await Promise.all([...this.closingTabClients.values()].map(entry => entry.cleanup));
+    const clients = [...this.closingTabClients.keys()];
+    this.closingTabClients.clear();
+    const results = await Promise.allSettled(clients.map(client => client.destroy()));
+    if (results.some(result => result.status === "rejected")) {
+      throw new Error("A detached session client could not be closed");
     }
   }
 
@@ -10538,7 +10694,7 @@ export class PiAgentView extends ItemView {
 
   private canRemoveIdleTab(tab: ChatTab): boolean {
     return !this.hardSteerInFlight && tab.id !== this.activeTabId &&
-      !this.tabStarts.has(tab) && !tab.sendsInFlight &&
+      !this.tabStarts.has(tab) && !tab.engineSwitch && !tab.sendsInFlight &&
       !tab.isStreaming && !tab.isCompacting && !tab.reloadInFlight &&
       !tab.queueCount && !tab.steeringCount && !tab.followUpCount &&
       !tab.pendingUIRequests?.some(request => request.client === tab.client) &&

@@ -80,6 +80,14 @@ test("full history restores records beyond the 2MB AGY transcript tail", async t
   await fs.writeFile(join(logDir, "transcript.jsonl"), entries.map(e => JSON.stringify(e)).join("\n") + "\n");
   const limited = await client.getMessages({ limit: 100 });
   assert.equal(limited.data.messages.length, 100);
+  const older = await client.getOlderHistoryPage(100, 50);
+  assert.equal(older.before, 90);
+  assert.equal(older.total, 240);
+  assert.deepEqual(older.messages.map(m => m.content[0].text), entries.slice(90, 140).map(e => e.content));
+  const another = await client.getOlderHistoryPage(150, 50, older.before);
+  assert.equal(another.before, 40);
+  assert.equal(another.messages.length, 50);
+  assert.equal(client.historyMessages.length, 100);
   const full = await client.getMessages({ limit: 0 });
   assert.equal(full.data.messages.length, 240);
   assert.equal(full.data.messages[0].content[0].text, entries[0].content);
