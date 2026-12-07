@@ -234,6 +234,7 @@ interface ChatTab {
   historySnapshot?: { client: AgentClient; sessionFile?: string; sessionId?: string; messages: any[]; total: number; complete: boolean; partialHistory?: boolean };
   isCompacting?: boolean;
   reloadInFlight?: boolean;
+  sendsInFlight?: number;
   // Composer state belongs to the tab even though the view reuses one visible
   // textarea and context row for the active tab.
   draft?: string;
@@ -290,6 +291,8 @@ export class PiAgentView extends ItemView {
   private streamingCursorEl: HTMLElement | null = null;
   private streamRenderVersions = new WeakMap<HTMLElement, number>();
   private tabStarts = new Map<ChatTab, Promise<void>>();
+  private tabTrimPromise?: Promise<void>;
+  private retryTabTrim = false;
   private viewClosed = false;
   private historyLoadSeq = 0;
   private sessionTabsEl: HTMLElement | null = null;
@@ -1402,6 +1405,7 @@ export class PiAgentView extends ItemView {
     this.saveActiveComposerState();
     const switchSeq = ++this.tabSwitchSeq;
     this.activeTabId = tab.id;
+    this.scheduleTabTrim();
     tab.activityNotice = undefined;
     if (this.isHistoryOpen) void this.renderHistoryPanel();
     this.client = tab.client;
@@ -1591,7 +1595,10 @@ export class PiAgentView extends ItemView {
     } catch (err) {
       if (options.requireSessionRestore) throw err;
     } finally {
-      if (this.tabStarts.get(tab) === starting) this.tabStarts.delete(tab);
+      if (this.tabStarts.get(tab) === starting) {
+        this.tabStarts.delete(tab);
+        this.scheduleTabTrim();
+      }
     }
   }
 
@@ -1648,9 +1655,13 @@ export class PiAgentView extends ItemView {
       if (event.type === "extension_ui_request" && this.queueExtensionRequest(tab, client, event)) return;
       if (event.type === "extension_ui_cancelled" && typeof event.id === "string") {
         this.clearExtensionRequests(tab, client, event.id);
+        this.scheduleTabTrim();
         return;
       }
       if (event.type === "agent_settled") this.clearExtensionRequests(tab, client);
+      if (event.type === "agent_settled" || event.type === "queue_update" || event.type === "compaction_end") {
+        this.scheduleTabTrim();
+      }
       if (this.activeTabId !== tab.id) return;
       this.handleEvent(event, tab);
     });
@@ -1666,6 +1677,9 @@ export class PiAgentView extends ItemView {
       if (!ownsClient()) return;
       this.clearExtensionRequests(tab, client);
       tab.isStreaming = false;
+      tab.isCompacting = false;
+      tab.queueCount = tab.steeringCount = tab.followUpCount = 0;
+      this.scheduleTabTrim();
       this.renderTabs();
       if (this.activeTabId === tab.id) {
         const engineLabel = client.engine === "dsh" ? "DSH" : client.engine === "antigravity" ? "Antigravity CLI" : "Pi process";
@@ -3689,6 +3703,7 @@ export class PiAgentView extends ItemView {
     } finally {
       this.hardSteerInFlight = false;
       this.updateButtons();
+      this.scheduleTabTrim();
     }
   }
 
@@ -4581,13 +4596,20 @@ export class PiAgentView extends ItemView {
 
   private async sendMessage(streamingBehavior?: "steer" | "followUp"): Promise<void> {
     const tab = this.activeTab;
-    const client = tab?.client;
-    if (!tab || !client || !this.inputEl) {
-      if (tab) {
-        new Notice(
-          getPimateUiText(this.plugin.settings.language, "conversationNotReady")
-        );
-      }
+    if (!tab) return;
+    tab.sendsInFlight = (tab.sendsInFlight || 0) + 1;
+    try {
+      await this.sendTabMessage(tab, streamingBehavior);
+    } finally {
+      tab.sendsInFlight--;
+      this.scheduleTabTrim();
+    }
+  }
+
+  private async sendTabMessage(tab: ChatTab, streamingBehavior?: "steer" | "followUp"): Promise<void> {
+    const client = tab.client;
+    if (!client || !this.inputEl) {
+      new Notice(getPimateUiText(this.plugin.settings.language, "conversationNotReady"));
       return;
     }
     // AGY print-mode processes may exit after an interrupted turn. Do not
@@ -5750,6 +5772,7 @@ export class PiAgentView extends ItemView {
       new Notice(`Compaction failed: ${(err as Error).message}`);
     } finally {
       tab.isCompacting = false;
+      this.scheduleTabTrim();
     }
   }
 
@@ -5917,6 +5940,7 @@ export class PiAgentView extends ItemView {
       if (this.activeTab === tab) this.setStatus(`❌ ${message}`, "error");
     } finally {
       tab.reloadInFlight = false;
+      this.scheduleTabTrim();
       if (this.activeTab === tab && tab.client?.isRunning()) {
         this.renderActiveTabRuntimeStatus();
       }
@@ -9728,6 +9752,7 @@ export class PiAgentView extends ItemView {
       this.topbarTokensTimer = null;
     }
 
+    await this.tabTrimPromise?.catch(() => undefined);
     try {
       await this.persistSessionTabs();
     } catch {
@@ -10414,23 +10439,31 @@ export class PiAgentView extends ItemView {
   }
 
   public async setupStaticTabs(): Promise<void> {
+    if (this.tabTrimPromise) await this.tabTrimPromise;
+    if (this.viewClosed) return;
     const maxTabs = this.plugin.settings.maxTabs || 3;
     if (this.tabs.length > maxTabs) {
-      this.tabs = this.tabs.slice(0, maxTabs);
-    } else {
-      while (this.tabs.length < maxTabs) {
-        const defaultEngine = this.preferredEngine();
-        this.tabs.push({
-          id: `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-          label: "",
-          client: null,
-          isStreaming: false,
-          engine: defaultEngine,
-          modelProvider: defaultEngine === "dsh" ? "dsh" : defaultEngine === "antigravity" ? "antigravity" : this.plugin.settings.provider,
-          modelId: defaultEngine === "dsh" ? "" : defaultEngine === "antigravity" ? this.plugin.settings.agyModel : this.plugin.settings.modelId,
-          thinkingLevel: defaultEngine === "dsh" ? "" : defaultEngine === "antigravity" ? this.plugin.settings.agyEffort : this.plugin.settings.thinkingLevel,
-        });
+      await this.trimTabsToLimit();
+      if (!this.viewClosed && this.tabs.length > (this.plugin.settings.maxTabs || 3)) {
+        new Notice(this.plugin.settings.language === "zh"
+          ? "部分会话标签仍需保留。待可安全关闭时会继续缩减。"
+          : "Some session tabs must stay open for now. Tabs will be removed when safe.");
       }
+      return;
+    }
+    if (this.tabs.length === maxTabs) return;
+    while (this.tabs.length < maxTabs) {
+      const defaultEngine = this.preferredEngine();
+      this.tabs.push({
+        id: `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        label: "",
+        client: null,
+        isStreaming: false,
+        engine: defaultEngine,
+        modelProvider: defaultEngine === "dsh" ? "dsh" : defaultEngine === "antigravity" ? "antigravity" : this.plugin.settings.provider,
+        modelId: defaultEngine === "dsh" ? "" : defaultEngine === "antigravity" ? this.plugin.settings.agyModel : this.plugin.settings.modelId,
+        thinkingLevel: defaultEngine === "dsh" ? "" : defaultEngine === "antigravity" ? this.plugin.settings.agyEffort : this.plugin.settings.thinkingLevel,
+      });
     }
     this.restoreTabModelConfig();
     if (!this.tabs.some((t) => t.id === this.activeTabId)) {
@@ -10441,6 +10474,76 @@ export class PiAgentView extends ItemView {
     if (this.activeTabId) {
       await this.switchToTab(this.activeTabId);
     }
+  }
+
+  private scheduleTabTrim(): void {
+    if (this.viewClosed || this.tabs.length <= (this.plugin.settings.maxTabs || 3)) return;
+    if (this.tabTrimPromise) {
+      this.retryTabTrim = true;
+    } else {
+      this.runAsync(() => this.trimTabsToLimit());
+    }
+  }
+
+  private trimTabsToLimit(): Promise<void> {
+    this.tabTrimPromise ??= Promise.resolve().then(() => this.removeIdleTabs()).finally(() => {
+      this.tabTrimPromise = undefined;
+      if (this.retryTabTrim) {
+        this.retryTabTrim = false;
+        this.scheduleTabTrim();
+      }
+    });
+    return this.tabTrimPromise;
+  }
+
+  private async removeIdleTabs(): Promise<void> {
+    const skippedTabs = new Set<ChatTab>();
+    let changed = false;
+    while (!this.viewClosed && this.tabs.length > (this.plugin.settings.maxTabs || 3)) {
+      const tab = [...this.tabs].reverse().find(candidate =>
+        !skippedTabs.has(candidate) && this.canRemoveIdleTab(candidate)
+      );
+      if (!tab) break;
+      const client = tab.client;
+      if (client instanceof PiAgentClient && client.engine === "pi" && client.isRunning()) {
+        // The prompt response can arrive before agent_start or queue_update.
+        const switchSeq = this.tabSwitchSeq;
+        const state = await client.getState(1_500).catch(() => undefined);
+        if (this.viewClosed || this.tabs.length <= (this.plugin.settings.maxTabs || 3)) break;
+        if (switchSeq !== this.tabSwitchSeq || !this.tabs.includes(tab) ||
+          tab.client !== client || !this.canRemoveIdleTab(tab) ||
+          !state?.success || state.data?.isStreaming !== false ||
+          state.data.isCompacting || (state.data.pendingMessageCount ?? 0) > 0) {
+          skippedTabs.add(tab);
+          continue;
+        }
+      }
+      const index = this.tabs.indexOf(tab);
+      // Detach before awaiting shutdown so this tab cannot be selected or reused.
+      this.tabs.splice(index, 1);
+      this.renderTabs();
+      try {
+        await client?.destroy();
+        tab.client = null;
+        changed = true;
+      } catch (error) {
+        this.tabs.splice(index, 0, tab);
+        skippedTabs.add(tab);
+        console.warn("[pimate] Could not close a session tab while reducing the tab limit", error);
+        if (!this.viewClosed) this.renderTabs();
+      }
+    }
+    if (changed && !this.viewClosed) await this.persistSessionTabs();
+  }
+
+  private canRemoveIdleTab(tab: ChatTab): boolean {
+    return !this.hardSteerInFlight && tab.id !== this.activeTabId &&
+      !this.tabStarts.has(tab) && !tab.sendsInFlight &&
+      !tab.isStreaming && !tab.isCompacting && !tab.reloadInFlight &&
+      !tab.queueCount && !tab.steeringCount && !tab.followUpCount &&
+      !tab.pendingUIRequests?.some(request => request.client === tab.client) &&
+      !tab.draft && !tab.contextItems?.length &&
+      !(tab.client instanceof DshAgentClient && tab.client.isSwitchingSession());
   }
 
   private activeDropdown: "model" | "effort" | null = null;

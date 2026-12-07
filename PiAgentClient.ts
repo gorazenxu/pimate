@@ -691,7 +691,8 @@ export class PiAgentClient extends EventEmitter {
    * Send a command and wait for response
    */
   protected async sendCommand<T = unknown>(
-    command: RpcRequest
+    command: RpcRequest,
+    timeoutMs = 60_000
   ): Promise<RpcResponse<T>> {
     if (!this.process || this.process.killed) {
       throw new Error("Process not running");
@@ -706,7 +707,7 @@ export class PiAgentClient extends EventEmitter {
           this.pendingRequests.delete(id);
           reject(new Error(`Command ${command.type} timed out`));
         }
-      }, 60_000);
+      }, timeoutMs);
 
       this.pendingRequests.set(id, {
         resolve: resolve as (value: RpcResponse<unknown>) => void,
@@ -826,8 +827,8 @@ export class PiAgentClient extends EventEmitter {
    * Get full Pi agent state, including current model and thinkingLevel.
    * This is the authoritative source for clamping / sync decisions.
    */
-  async getState(): Promise<RpcResponse<PiAgentState>> {
-    return this.sendCommand({ type: "get_state" });
+  async getState(timeoutMs?: number): Promise<RpcResponse<PiAgentState>> {
+    return this.sendCommand({ type: "get_state" }, timeoutMs);
   }
 
   /**

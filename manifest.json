@@ -1,7 +1,7 @@
 {
   "id": "pimate",
   "name": "Pimate",
-  "version": "1.2.6",
+  "version": "1.2.7",
   "minAppVersion": "1.7.2",
   "description": "Embeds Pi Coding Agent, Antigravity CLI, and DeepSeek Harness as local AI collaborators for your vault. Chat, edit files, and run commands — all without leaving your editor.",
   "author": "Gorazen",

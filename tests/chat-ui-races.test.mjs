@@ -34,6 +34,7 @@ class TestComponent {
   unload() { this.unloaded = true; }
 }
 const obsidian = { ItemView: Base, Modal: TestModal, SuggestModal: Base, Component: TestComponent,
+  FileSystemAdapter: class {},
   Notice: class { constructor(text) { notices.push(text); } },
   MarkdownRenderer: { render: (...args) => markdownRender(...args) } };
 const compiled = new Module(`${root}chat-ui-test.cjs`);
@@ -211,6 +212,130 @@ test("same tab shares startup, and removed tabs dispose delayed clients", async 
   assert.equal(client.destroys, 1); assert.equal(v.tabStarts.size, 0);
   v.recordTabRuntimeState = () => assert.fail("orphan callback reached view");
   client.emit("event", { type: "agent_start" });
+});
+
+test("reducing the tab limit disposes idle clients and preserves the active tab and drafts", async () => {
+  const { v, tab: active } = view(fakeClient());
+  const draft = { id: "draft", client: fakeClient(), draft: "unsent" };
+  const idle = { id: "idle", client: fakeClient() };
+  const idleClient = idle.client;
+  v.tabs = [draft, idle, active];
+  v.plugin.settings.maxTabs = 2;
+  v.plugin.saveSettings = async () => {};
+  v.switchToTab = () => assert.fail("the active session was unnecessarily reloaded");
+
+  await v.setupStaticTabs();
+
+  assert.deepEqual(v.tabs, [draft, active]);
+  assert.equal(v.activeTabId, active.id);
+  assert.equal(active.client.destroys, 0);
+  assert.equal(draft.client.destroys, 0);
+  assert.equal(idleClient.destroys, 1);
+  assert.equal(idle.client, null);
+  assert.equal(v.plugin.settings.activeTabIndex, 1);
+});
+
+test("reducing the tab limit waits for a background turn, its approval and its queue", async () => {
+  const { v, tab: active } = view();
+  const background = { id: "working", client: null };
+  const client = fakeClient();
+  v.tabs.push(background);
+  v.createClient = () => client;
+  v.plugin.settings.maxTabs = 2;
+  v.plugin.saveSettings = async () => {};
+  await v.ensureTabClient(background);
+  client.emit("event", { type: "agent_start" });
+  client.emit("event", { type: "queue_update", steering: [], followUp: ["queued"] });
+  client.emit("event", { type: "extension_ui_request", id: "approval", method: "confirm" });
+
+  v.plugin.settings.maxTabs = 1;
+  await v.setupStaticTabs();
+  client.emit("event", { type: "agent_end" });
+  assert.equal(client.destroys, 0);
+  assert.equal(background.pendingUIRequests.length, 1);
+  assert.equal(background.queueCount, 1);
+  client.emit("event", { type: "extension_ui_cancelled", id: "approval" });
+  await v.tabTrimPromise;
+  assert.equal(client.destroys, 0);
+  client.emit("event", { type: "agent_settled" });
+  await v.tabTrimPromise;
+  assert.equal(client.destroys, 0, "still queued");
+  client.emit("event", { type: "queue_update", steering: [], followUp: [] });
+  await v.tabTrimPromise;
+  assert.deepEqual(v.tabs, [active]);
+  assert.equal(client.destroys, 1);
+});
+
+test("a newer tab limit applies before the next client is closed", async () => {
+  const { v, tab: active } = view();
+  const started = deferred(), complete = deferred(), client = fakeClient();
+  const kept = { id: "kept", client: fakeClient() };
+  const removed = { id: "removed", client };
+  client.destroy = async () => {
+    client.destroys++;
+    started.resolve();
+    await complete.promise;
+  };
+  v.tabs = [active, kept, removed];
+  v.plugin.saveSettings = async () => {};
+  v.plugin.settings.maxTabs = 1;
+  const first = v.setupStaticTabs();
+  await started.promise;
+  v.plugin.settings.maxTabs = 2;
+  const second = v.setupStaticTabs();
+  complete.resolve();
+  await Promise.all([first, second]);
+  assert.deepEqual(v.tabs, [active, kept]);
+  assert.equal(kept.client.destroys, 0);
+  assert.equal(client.destroys, 1);
+});
+
+test("Pi state protects a tab whose prompt was accepted before the streaming event arrived", async () => {
+  const { v, tab: active } = view();
+  v.app = { vault: { adapter: {} } };
+  v.readProviderApiKey = () => undefined;
+  v.plugin.settings.maxTabs = 2;
+  v.plugin.saveSettings = async () => {};
+  const background = { id: "pi", client: null, engine: "pi", isStreaming: false };
+  const client = v.createClient(background);
+  let streaming = true, destroys = 0;
+  client.start = async () => {};
+  client.isRunning = () => true;
+  client.getState = async () => ({ success: true, data: { isStreaming: streaming } });
+  client.destroy = async () => { destroys++; };
+  v.createClient = () => client;
+  v.tabs.push(background);
+  await v.ensureTabClient(background);
+
+  v.plugin.settings.maxTabs = 1;
+  await v.setupStaticTabs();
+  assert.deepEqual(v.tabs, [active, background]);
+  assert.equal(destroys, 0);
+  streaming = false;
+  client.emit("event", { type: "agent_settled" });
+  await v.tabTrimPromise;
+  assert.deepEqual(v.tabs, [active]);
+  assert.equal(destroys, 1);
+});
+
+test("failed client cleanup leaves the tab reachable for another attempt", async () => {
+  const { v, tab: active } = view();
+  const client = fakeClient(), idle = { id: "idle", client };
+  const destroy = client.destroy;
+  client.destroy = async () => { throw new Error("termination failed"); };
+  v.tabs.push(idle);
+  v.plugin.settings.maxTabs = 1;
+  v.plugin.saveSettings = async () => {};
+  const warn = console.warn;
+  console.warn = () => {};
+  try { await v.setupStaticTabs(); } finally { console.warn = warn; }
+  assert.deepEqual(v.tabs, [active, idle]);
+  assert.equal(idle.client, client);
+
+  client.destroy = destroy;
+  await v.setupStaticTabs();
+  assert.deepEqual(v.tabs, [active]);
+  assert.equal(client.destroys, 1);
 });
 
 test("failed startup is cleaned up and can be retried", async () => {
