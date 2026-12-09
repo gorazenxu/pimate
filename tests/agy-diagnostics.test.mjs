@@ -33,6 +33,41 @@ test.after(() => {
   AgyUsageStore.getLatest = readUsage;
 });
 
+test("AGY deletion validates IDs and removes only the requested conversation", async () => {
+  const home = await fs.mkdtemp(join(tmpdir(), "pimate-agy-delete-"));
+  const oldHome = process.env.HOME;
+  const directory = join(home, ".gemini", "antigravity-cli", "conversations");
+  const brainDir = join(home, ".gemini", "antigravity-cli", "brain");
+  const id = "12345678-1234-4234-8234-123456789abc";
+  const orphanId = "22345678-1234-4234-8234-123456789abf";
+  const other = "12345678-1234-4234-8234-123456789abd";
+  const executable = join(home, "agy");
+  await fs.mkdir(directory, { recursive: true });
+  await fs.mkdir(join(brainDir, id, ".system_generated", "logs"), { recursive: true });
+  await fs.mkdir(join(brainDir, orphanId, ".system_generated", "logs"), { recursive: true });
+  await fs.mkdir(join(brainDir, other, ".system_generated", "logs"), { recursive: true });
+  await fs.writeFile(join(directory, `${id}.db`), "target");
+  await fs.writeFile(join(directory, `${other}.db`), "other");
+  await fs.writeFile(join(brainDir, id, ".system_generated", "logs", "transcript.jsonl"), "{}\n");
+  await fs.writeFile(join(brainDir, orphanId, ".system_generated", "logs", "transcript.jsonl"), "{}\n");
+  await fs.writeFile(join(brainDir, other, ".system_generated", "logs", "transcript.jsonl"), "{}\n");
+  // Simulate real `agy conversations clean`: removes `<id>.db` only, leaving `brain/<id>`.
+  await fs.writeFile(executable, '#!/bin/sh\n[ "$1" = conversations ] && [ "$2" = clean ] && [ "$3" = --yes ] || exit 1\nrm -- "$HOME/.gemini/antigravity-cli/conversations/$4.db"\n', { mode: 0o700 });
+  process.env.HOME = home;
+  try {
+    await assert.rejects(AgyAgentClient.deleteConversation("--yes", executable), /Invalid conversation ID/);
+    await AgyAgentClient.deleteConversation(id, executable);
+    assert.equal(AgyAgentClient.conversationExists(id), false);
+    // Deleting an orphan brain directory whose .db is already gone succeeds cleanly.
+    await AgyAgentClient.deleteConversation(orphanId, executable);
+    assert.equal(AgyAgentClient.conversationExists(orphanId), false);
+    assert.equal(AgyAgentClient.conversationExists(other), true);
+  } finally {
+    process.env.HOME = oldHome;
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
 function session() {
   records.length = 0;
   usageSnapshots.length = 0;
@@ -438,4 +473,69 @@ test("listConversations caches results by metadata and directory mtimes", async 
   const third = AgyAgentClient.listConversations();
   assert.equal(third.length, 1);
   assert.equal(third[0].title, "Updated Title");
+});
+
+test("multi-step turn overlay preserves text + toolCall + trailing text before transcript flush", async () => {
+  const { client } = session();
+  client.handleAgyEvent({
+    event: "step_update",
+    step_update: { step_type: "agent_response", text_delta: "Step 1: checking file." },
+  });
+  client.handleAgyEvent({
+    event: "step_update",
+    step_update: {
+      step_type: "tool",
+      step_index: 2,
+      state: "DONE",
+      tool_name: "view_file",
+      tool_info: { parameters: { path: "note.md" }, output: "ok" },
+    },
+  });
+  client.handleAgyEvent({
+    event: "step_update",
+    step_update: { step_type: "agent_response", text_delta: "Step 2: all done." },
+  });
+  terminal(client, "SUCCESS", "Step 2: all done.");
+  const history = (await client.getMessages()).data.messages;
+  const reply = history.find((m) => m.role === "assistant");
+  assert.ok(reply);
+  assert.deepEqual(
+    reply.content.map((b) => b.type),
+    ["text", "toolCall", "text"]
+  );
+  assert.equal(reply.content[0].text, "Step 1: checking file.");
+  assert.equal(reply.content[1].name, "view_file");
+  assert.equal(reply.content[2].text, "Step 2: all done.");
+});
+
+test("createTranscriptLineParser surfaces ERROR_MESSAGE entries and primeHistorySnapshot avoids stale reload", async (t) => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "pimate-transcript-prime-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const convId = "44444444-4444-4444-8444-444444444444";
+  const logsDir = join(dir, "brain", convId, ".system_generated", "logs");
+  await fs.mkdir(logsDir, { recursive: true });
+  const transcriptPath = join(logsDir, "transcript.jsonl");
+  await fs.writeFile(
+    transcriptPath,
+    [
+      JSON.stringify({ type: "USER_INPUT", content: "hi" }),
+      JSON.stringify({ type: "ERROR_MESSAGE", error: "Quota exhausted" }),
+    ].join("\n") + "\n"
+  );
+
+  const origGetAgyDataDir = AgyAgentClient.getAgyDataDir;
+  AgyAgentClient.getAgyDataDir = () => dir;
+  t.after(() => { AgyAgentClient.getAgyDataDir = origGetAgyDataDir; });
+
+  const snapshot = AgyAgentClient.readTranscriptSnapshot(convId, 100, dir);
+  assert.equal(snapshot.messages.length, 2);
+  assert.equal(snapshot.messages[1].role, "assistant");
+  assert.match(snapshot.messages[1].content[0].text, /Quota exhausted/);
+
+  const client = new AgyAgentClient({ conversationId: convId, trackUsage: false });
+  client.primeHistorySnapshot(convId, snapshot, 100);
+  assert.equal(client.invalidateHistoryCacheIfStale(), false);
+  const older = await client.getOlderHistoryPage(2, 50);
+  assert.equal(older.messages.length, 0);
+  assert.equal(older.before, 0);
 });

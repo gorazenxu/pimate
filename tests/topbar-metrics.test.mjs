@@ -72,6 +72,27 @@ test("PimateTopbarMetrics: formatting, speed grades, AGY quota, and Pi provider 
     assert.equal(claudeBadge.line1, "5h 100%");
     assert.equal(claudeBadge.line2, "7d 92%");
 
+    // 3b. AGY Carbon / Argon / Orchestrator group matching
+    const tierStatus = {
+      fetchedAt: Date.now(),
+      groups: [
+        {
+          name: "Claude/3P",
+          buckets: [{ id: "c5h", name: "Five Hour", window: "5h", remainingFraction: 0.4 }],
+        },
+        {
+          name: "Carbon & Orchestrator Pool",
+          buckets: [
+            { id: "g5h", name: "Five Hour", window: "5h", remainingFraction: 0.85 },
+            { id: "g7d", name: "Weekly", window: "7d", remainingFraction: 0.91 },
+          ],
+        },
+      ],
+    };
+    const carbonBadge = mod.extractAgyTopbarQuotaBadge(tierStatus, "gemini-4-carbon-high");
+    assert.equal(carbonBadge.line1, "5h 85%");
+    assert.equal(carbonBadge.line2, "7d 91%");
+
     // 4. Pi provider quotas with mocked auth.json & fetchFn
     const authPath = path.join(tempDir, "auth.json");
     fs.writeFileSync(

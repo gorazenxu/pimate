@@ -175,7 +175,7 @@ export function extractAgyTopbarQuotaBadge(
   const matchedGroup =
     status.groups.find((g) => {
       const hint = `${g.name || ""} ${g.description || ""}`;
-      return is3p ? /claude|gpt|3p/i.test(hint) : /gemini|hydrogen|neon|flash/i.test(hint);
+      return is3p ? /claude|gpt|3p/i.test(hint) : /gemini|hydrogen|neon|carbon|argon|orchestrator|flash/i.test(hint);
     }) || status.groups[0];
 
   if (!matchedGroup || !Array.isArray(matchedGroup.buckets) || matchedGroup.buckets.length === 0) {

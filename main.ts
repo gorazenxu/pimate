@@ -177,6 +177,7 @@ export default class PiAgentPlugin extends Plugin {
     );
 
     AgyAgentClient.setAutoSwitchHandler((info) => {
+      this.notifyAgyAccountSwitched(info.toEmail);
       new Notice(info.message || `已自动切换 AGY 账号为 ${info.toEmail}`);
     });
 
@@ -365,6 +366,7 @@ export default class PiAgentPlugin extends Plugin {
           return;
         }
         const activeEmail = liveEmail || store.activeEmail;
+        const plugin = this;
         class AgyAccountModal extends FuzzySuggestModal<string> {
           getItems(): string[] {
             return emails;
@@ -376,10 +378,7 @@ export default class PiAgentPlugin extends Plugin {
             void (async () => {
               const res = await switchAgyAccount(email);
               if (res.ok) {
-                AgyAgentClient.clearModelsCache();
-                for (const leaf of this.app.workspace.getLeavesOfType(PI_AGENT_VIEW_TYPE)) {
-                  void (leaf.view as any)?.refreshTopbarQuota?.();
-                }
+                plugin.notifyAgyAccountSwitched(email);
                 new Notice(`Switched AGY account to ${email}`);
               } else {
                 new Notice(res.error || "Failed to switch AGY account");
@@ -566,6 +565,18 @@ export default class PiAgentPlugin extends Plugin {
       }
     } catch (e) {
       console.error("[Pimate] 自动检测已配置模型失败:", e);
+    }
+  }
+
+  public notifyAgyAccountSwitched(_toEmail?: string): void {
+    AgyAgentClient.clearModelsCache();
+    for (const leaf of this.app.workspace.getLeavesOfType(PI_AGENT_VIEW_TYPE)) {
+      const view = leaf.view as unknown as Partial<PiAgentView> | undefined;
+      if (typeof view?.handleAgyAccountSwitched === "function") {
+        void view.handleAgyAccountSwitched();
+      } else {
+        void (view as any)?.refreshTopbarQuota?.();
+      }
     }
   }
 

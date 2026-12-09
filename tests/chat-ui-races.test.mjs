@@ -43,7 +43,7 @@ compiled.paths = Module._nodeModulePaths(root);
 const requireOriginal = compiled.require.bind(compiled);
 compiled.require = name => name === "obsidian" ? obsidian : requireOriginal(name);
 compiled._compile(bundle.outputFiles[0].text, compiled.filename);
-const { PiAgentView, deriveAgyUsageDeltas, parseUsageFile, scanUsageIncremental } = compiled.exports;
+const { PiAgentView, AgyAgentClient, deriveAgyUsageDeltas, parseUsageFile, scanUsageIncremental } = compiled.exports;
 globalThis.window = globalThis;
 globalThis.activeDocument = new EventTarget();
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => {
@@ -753,6 +753,78 @@ test("closed or switched model popup ignores late results and delayed listeners"
   const task = v.toggleModelPopup(anchor); v.closeModelPopup();
   gate.resolve({ success: true, data: { models: [{ id: "model" }] } }); await task;
   await tick(); assert.equal(v.modelPopupEl, null);
+});
+
+test("AGY model list finishes loading if the conversation client changes mid-request", async () => {
+  const gate = deferred();
+  const { v, tab } = view({ engine: "antigravity", getAvailableModels: () => gate.promise });
+  const anchor = v.chatContainer.createDiv();
+  const models = [{ id: "hydrogen", provider: "antigravity", name: "Hydrogen" }];
+  let renderedModels;
+  v.renderModelPopup = (_anchor, result) => { renderedModels = result; };
+
+  const opening = v.toggleModelPopup(anchor);
+  assert.equal(v.modelPopupEl.children[0].textContent, "Loading models...");
+  v.client = tab.client = { engine: "antigravity" };
+  gate.resolve({ success: true, data: { models } });
+  await opening;
+
+  assert.equal(v.modelPopupEl, null);
+  assert.deepEqual(renderedModels, models);
+});
+
+test("AGY model lookup failure closes the loading popup and shows a retry notice", async () => {
+  const { v } = view({ engine: "antigravity", getAvailableModels: async () => ({ success: false }) });
+  v.setModelsCacheForEngine("antigravity", []);
+  const anchor = v.chatContainer.createDiv();
+
+  await v.toggleModelPopup(anchor);
+
+  assert.equal(v.modelPopupEl, null);
+  assert.match(notices.at(-1), /try again/i);
+});
+
+test("AGY effort popup survives client change mid-request and cleans up loading popup on empty catalog", async () => {
+  const gate = deferred();
+  const origGetAvailable = AgyAgentClient.getAvailableModels;
+  AgyAgentClient.getAvailableModels = () => gate.promise;
+  try {
+    const { v, tab } = view({ engine: "antigravity" });
+    v.setModelsCacheForEngine("antigravity", []);
+    const anchor = v.chatContainer.createDiv();
+    let rendered = false;
+    v.renderEffortPopup = () => { rendered = true; };
+
+    const opening = v.toggleEffortPopup(anchor);
+    assert.equal(v.effortPopupEl.children[0].textContent, "Loading effort options...");
+    v.client = tab.client = { engine: "antigravity" };
+    gate.resolve([{ id: "gemini-4-hydrogen-high", provider: "antigravity", name: "Gemini 4 Hydrogen (High)" }]);
+    await opening;
+
+    assert.equal(v.effortPopupEl, null);
+    assert.equal(rendered, true);
+  } finally {
+    AgyAgentClient.getAvailableModels = origGetAvailable;
+  }
+});
+
+test("handleAgyAccountSwitched clears AGY caches and recycles idle AGY tab clients", async () => {
+  const { v, tab } = view({ engine: "antigravity" });
+  v.setModelsCacheForEngine("antigravity", [{ id: "gemini-4-hydrogen-high", provider: "antigravity", name: "H" }]);
+  let switched = 0;
+  const fakeAgyClient = Object.create(AgyAgentClient.prototype);
+  fakeAgyClient.onAccountSwitched = async () => { switched++; };
+  tab.client = fakeAgyClient;
+  v.refreshTopbarQuota = () => {};
+  const origGetAvailable = AgyAgentClient.getAvailableModels;
+  AgyAgentClient.getAvailableModels = async () => [];
+  try {
+    await v.handleAgyAccountSwitched();
+    assert.equal(switched, 1);
+    assert.equal(v.getModelsCacheForEngine("antigravity"), null);
+  } finally {
+    AgyAgentClient.getAvailableModels = origGetAvailable;
+  }
 });
 
 test("repeated effort clicks cancel pending open; changing tab prevents reopening", async () => {

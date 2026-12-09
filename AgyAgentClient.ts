@@ -134,7 +134,18 @@ const AGY_ABORT_CLOSE_GRACE_MS = 250;
 // agy's print-mode wall-clock timeout so long multi-step / subagent turns can
 // run until completion or manual user stop.
 export const AGY_PRINT_TIMEOUT = "0";
-const AGY_MODELS_CACHE_TTL_MS = 30_000;
+export const DEFAULT_AGY_MODEL_ID = "gemini-4-hydrogen-high";
+export const DEFAULT_AGY_MODEL_BASE_ID = "gemini-4-hydrogen";
+const AGY_MODELS_CACHE_TTL_MS = 5 * 60_000;
+const AGY_MODELS_DISK_CACHE_TTL_MS = 24 * 60 * 60_000;
+
+function isNodeTestEnvironment(): boolean {
+  return Boolean(
+    process.env.NODE_TEST_CONTEXT ||
+      process.execArgv.includes("--test") ||
+      process.argv.includes("--test")
+  );
+}
 
 export const AGY_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type AgyEffortLevel = (typeof AGY_EFFORT_LEVELS)[number];
@@ -294,7 +305,7 @@ export function clampAgyEffortForModel(
 ): { modelId: string; effort: AgyEffortLevel | "" } {
   const trimmed = modelId.trim();
   if (!trimmed) {
-    return { modelId: "gemini-3.8-flash-high", effort: "high" };
+    return { modelId: DEFAULT_AGY_MODEL_ID, effort: "high" };
   }
   if (isAgyFixedEffortModel(trimmed)) {
     return {
@@ -344,8 +355,11 @@ export function pickAgyTitleModel(
     const preferredIds = [
       "gemini-3.8-flash-low",
       "gemini-4-hydrogen-low",
+      "gemini-4-carbon-low",
       "gemini-3.8-flash-medium",
       "gemini-4-hydrogen-medium",
+      "gemini-4-carbon-medium",
+      "gemini-4-neon-low",
     ];
     for (const candidateId of preferredIds) {
       const hit = cachedModels.find((m) => m.id === candidateId);
@@ -870,6 +884,8 @@ export class AgyAgentClient extends EventEmitter {
   private activeHistoryTurn: AgyHistoryOverlayTurn | null = null;
   private historyNeedsReload = false;
   private toolCallStates = new Map<string, "active" | "done">();
+  private activeTurnBlocks: AgyHistoryBlock[] = [];
+  private pendingAccountRestart = false;
 
   private lastAssistantText = "";
   private lastAssistantThinking = "";
@@ -903,7 +919,7 @@ export class AgyAgentClient extends EventEmitter {
     this.options = { ...options };
     this.conversationId = options.conversationId || null;
     this.conversationOrigin = options.conversationId ? "resumed" : "pimate";
-    this.currentModelId = options.modelId || "gemini-3.8-flash-high";
+    this.currentModelId = options.modelId || DEFAULT_AGY_MODEL_ID;
     this.currentEffort = options.effort || "high";
     this.trackUsage = options.trackUsage !== false;
     this.usageLoadPromise = this.trackUsage
@@ -1043,6 +1059,7 @@ export class AgyAgentClient extends EventEmitter {
       if (
         !line.includes("USER_INPUT") &&
         !line.includes("PLANNER_RESPONSE") &&
+        !line.includes("ERROR_MESSAGE") &&
         (pendingToolCalls.length === 0 || !line.includes("GENERIC"))
       ) {
         return;
@@ -1084,6 +1101,16 @@ export class AgyAgentClient extends EventEmitter {
           if (blocks.length > 0) {
             return emit({ role: "assistant", content: blocks });
           }
+        } else if (
+          entry.type === "ERROR_MESSAGE" &&
+          typeof entry.error === "string" &&
+          entry.error.trim()
+        ) {
+          pendingToolCalls.length = 0;
+          return emit({
+            role: "assistant",
+            content: [{ type: "text", text: `⚠️ ${sanitizeAgyDiagnostic(entry.error.trim())}` }],
+          });
         } else if (
           entry.type === "GENERIC" &&
           typeof entry.content === "string" &&
@@ -1226,6 +1253,28 @@ export class AgyAgentClient extends EventEmitter {
     text: string,
     thinking = this.lastAssistantThinking
   ): AgyHistoryBlock[] {
+    if (this.activeTurnBlocks.length > 0) {
+      const blocks: AgyHistoryBlock[] = this.activeTurnBlocks.map((block) =>
+        block.type === "toolCall"
+          ? { ...block, arguments: { ...block.arguments } }
+          : { ...block }
+      );
+      const streamedText = blocks
+        .map((block) => (block.type === "text" ? block.text : ""))
+        .join("");
+      if (!streamedText && text) {
+        blocks.push({ type: "text", text });
+      } else if (text && streamedText && !streamedText.endsWith(text) && text.startsWith(streamedText)) {
+        const trailing = text.slice(streamedText.length);
+        const lastBlock = blocks[blocks.length - 1];
+        if (lastBlock && lastBlock.type === "text") {
+          lastBlock.text += trailing;
+        } else {
+          blocks.push({ type: "text", text: trailing });
+        }
+      }
+      return blocks;
+    }
     const blocks: AgyHistoryBlock[] = [];
     if (thinking) blocks.push({ type: "thinking", thinking });
     if (text) blocks.push({ type: "text", text });
@@ -1279,6 +1328,8 @@ export class AgyAgentClient extends EventEmitter {
     this.decoder = new StringDecoder("utf8");
     this.isTurnStreaming = false;
     this.toolCallStates.clear();
+    this.activeTurnBlocks = [];
+    this.pendingAccountRestart = false;
   }
 
   private async terminateChild(
@@ -1330,6 +1381,19 @@ export class AgyAgentClient extends EventEmitter {
     return buildAgyModelMeta(modelId, cached);
   }
 
+  private pickFallbackAgyFamily(families: readonly AgyModelFamily[]): AgyModelFamily | undefined {
+    const preferredBases = [
+      DEFAULT_AGY_MODEL_BASE_ID,
+      "gemini-4-carbon",
+      "gemini-4-neon",
+    ];
+    for (const baseId of preferredBases) {
+      const hit = families.find((f) => f.baseId === baseId);
+      if (hit) return hit;
+    }
+    return families.find((f) => !isAgyFixedEffortModel(f.defaultModelId)) || families[0];
+  }
+
   private async resolveLaunchSelection(): Promise<{
     modelId: string;
     effortArg?: string;
@@ -1338,28 +1402,57 @@ export class AgyAgentClient extends EventEmitter {
     const modelId = this.currentModelId;
     const rawEffort = this.currentEffort?.trim().toLowerCase() || "";
     const effort = isAgyEffortLevel(rawEffort) ? rawEffort : "";
+    const cacheKey = this.getModelsCacheKey();
+    const cached = AgyAgentClient.modelsCache.get(cacheKey);
+    const cachedExpiresAt = AgyAgentClient.modelsCacheExpiresAt.get(cacheKey) || 0;
+    const getCatalog = async (): Promise<PiModel[]> => {
+      if (cached && cached.length > 0 && cachedExpiresAt > Date.now()) {
+        return cached;
+      }
+      return AgyAgentClient.getAvailableModels(this.options.agyPath);
+    };
+
+    const resolveFallbackFromCatalog = (
+      availableModels: readonly PiModel[],
+      desiredEffort?: string
+    ): { modelId: string; effectiveEffort: string } | null => {
+      const families = groupAgyModelsByFamily(availableModels);
+      const fallbackFamily = this.pickFallbackAgyFamily(families);
+      if (!fallbackFamily) return null;
+      const resolvedId = resolveAgyFamilyVariant(fallbackFamily, desiredEffort);
+      if (isAgyFixedEffortModel(resolvedId)) {
+        return { modelId: resolvedId, effectiveEffort: "" };
+      }
+      const resolvedSuffix = parseAgyModelEffortSuffix(resolvedId);
+      const resolvedEffort =
+        resolvedSuffix?.effort ||
+        pickClosestAgyEffort(fallbackFamily.levels, desiredEffort);
+      return { modelId: resolvedId, effectiveEffort: resolvedEffort };
+    };
 
     // Orchestrator models have a fixed reasoning budget and reject --effort.
     if (isAgyFixedEffortModel(modelId)) {
-      const cacheKey = this.getModelsCacheKey();
-      const cached = AgyAgentClient.modelsCache.get(cacheKey);
-      let resolvedModelId = modelId;
-      if (cached && cached.some((m) => m.id === modelId)) {
-        resolvedModelId = modelId;
-      } else {
-        const availableModels = await AgyAgentClient.getAvailableModels(this.options.agyPath);
-        if (availableModels.length > 0) {
-          resolvedModelId = resolveAgyOrchestratorAlias(modelId, availableModels);
+      const availableModels = await getCatalog();
+      if (availableModels.length > 0) {
+        const resolvedModelId = resolveAgyOrchestratorAlias(modelId, availableModels);
+        if (availableModels.some((m) => m.id === resolvedModelId)) {
+          return { modelId: resolvedModelId, effectiveEffort: "" };
+        }
+        const fallback = resolveFallbackFromCatalog(availableModels, effort);
+        if (fallback) {
+          console.warn(
+            `[agy] Model ${modelId} is not available for the current account; falling back to ${fallback.modelId}`
+          );
+          return fallback;
         }
       }
-      return { modelId: resolvedModelId, effectiveEffort: "" };
+      return { modelId, effectiveEffort: "" };
     }
 
     const suffix = parseAgyModelEffortSuffix(modelId);
 
     // Models without an effort suffix accept --effort directly.
     if (!suffix) {
-      const cached = AgyAgentClient.modelsCache.get(this.getModelsCacheKey());
       const safeEffort = pickClosestAgyEffort(getAgyModelEffortLevels(modelId, cached), effort);
       return {
         modelId,
@@ -1369,25 +1462,39 @@ export class AgyAgentClient extends EventEmitter {
     }
 
     const encodedEffort = suffix.effort;
-    if (!effort || effort === encodedEffort) {
+    const desiredEffort = effort || encodedEffort;
+    const candidateModelId = `${suffix.baseId}-${desiredEffort}`;
+    const availableModels = await getCatalog();
+    if (availableModels.length === 0) {
+      // Without a verified catalog we cannot fabricate model IDs.
       return { modelId, effectiveEffort: encodedEffort };
     }
 
-    // AGY rejects a model ID carrying one effort together with a different
-    // --effort flag (including -xhigh and -max variants). Prefer the matching
-    // sibling when the installed CLI exposes it (for example
-    // gemini-4-neon-xhigh). Some model families do not publish every effort,
-    // so fall back to the encoded model instead of launching a command that
-    // the CLI will reject.
-    const candidateModelId = `${suffix.baseId}-${effort}`;
-    const availableModels = await AgyAgentClient.getAvailableModels(this.options.agyPath);
     if (availableModels.some((model) => model.id === candidateModelId)) {
-      return { modelId: candidateModelId, effectiveEffort: effort };
+      return { modelId: candidateModelId, effectiveEffort: desiredEffort };
     }
 
-    console.warn(
-      `[agy] Model ${candidateModelId} is not available; using ${modelId} (${encodedEffort} effort)`
-    );
+    const families = groupAgyModelsByFamily(availableModels);
+    const matchingFamily = families.find((f) => f.baseId === suffix.baseId);
+    if (matchingFamily) {
+      const resolvedId = resolveAgyFamilyVariant(matchingFamily, desiredEffort);
+      const resolvedEffort =
+        parseAgyModelEffortSuffix(resolvedId)?.effort ||
+        pickClosestAgyEffort(matchingFamily.levels, desiredEffort);
+      console.warn(
+        `[agy] Model ${candidateModelId} is not available; using ${resolvedId} (${resolvedEffort} effort)`
+      );
+      return { modelId: resolvedId, effectiveEffort: resolvedEffort };
+    }
+
+    const fallback = resolveFallbackFromCatalog(availableModels, desiredEffort);
+    if (fallback) {
+      console.warn(
+        `[agy] Model ${modelId} is not available in the active AGY catalog; falling back to ${fallback.modelId}`
+      );
+      return fallback;
+    }
+
     return { modelId, effectiveEffort: encodedEffort };
   }
 
@@ -1451,6 +1558,48 @@ export class AgyAgentClient extends EventEmitter {
     }
     this.historyNeedsReload = true;
     return true;
+  }
+
+  /**
+   * Seed the client's history baseline from an already-read transcript snapshot
+   * (for example, a cold-start or resume preview) so subsequent staleness checks
+   * and pagination calls avoid re-parsing the same tail.
+   */
+  public primeHistorySnapshot(
+    conversationId: string,
+    snapshot: {
+      messages: AgyHistoryMessage[];
+      truncated: boolean;
+      hasMore: boolean;
+      signature: string | null;
+    },
+    requestedLimit: number
+  ): void {
+    const limit = Math.max(0, Math.floor(requestedLimit));
+    if (
+      !conversationId ||
+      this.conversationId !== conversationId ||
+      this.historyOverlayTurns.length > 0 ||
+      !snapshot.signature
+    ) {
+      return;
+    }
+    this.historyNativeMessages = [...snapshot.messages];
+    this.historyMessages = [...snapshot.messages];
+    this.lastTranscriptTruncated = snapshot.truncated;
+    this.lastTranscriptHasMore = snapshot.hasMore;
+    this.lastTranscriptSignature = snapshot.signature;
+    this.historyLoadedConversationId = conversationId;
+    const isComplete =
+      !snapshot.truncated &&
+      !snapshot.hasMore &&
+      (limit === 0 || (snapshot.messages.length > 0 && snapshot.messages.length < limit));
+    this.historyLoadedLimit = isComplete ? 0 : limit;
+    this.historyIsPartial =
+      limit > 0 &&
+      (snapshot.truncated || snapshot.hasMore || snapshot.messages.length >= limit);
+    this.historyFileSignature = snapshot.signature;
+    this.historyNeedsReload = false;
   }
 
   private resetUsageState(): void {
@@ -1863,6 +2012,12 @@ export class AgyAgentClient extends EventEmitter {
         if (step.state === "ACTIVE") {
           if (toolState) return;
           this.toolCallStates.set(toolCallId, "active");
+          this.activeTurnBlocks.push({
+            type: "toolCall",
+            id: toolCallId,
+            name: toolName,
+            arguments: { ...args },
+          });
           this.emit("event", {
             type: "tool_execution_start",
             toolCallId,
@@ -1876,6 +2031,12 @@ export class AgyAgentClient extends EventEmitter {
         // here keeps those versions renderable; ACTIVE/DONE versions get a
         // single start from the ACTIVE branch above.
         if (toolState !== "active") {
+          this.activeTurnBlocks.push({
+            type: "toolCall",
+            id: toolCallId,
+            name: toolName,
+            arguments: { ...args },
+          });
           this.emit("event", {
             type: "tool_execution_start",
             toolCallId,
@@ -1909,6 +2070,12 @@ export class AgyAgentClient extends EventEmitter {
         }
         if (step.thinking_delta) {
           this.lastAssistantThinking += step.thinking_delta;
+          const prevBlock = this.activeTurnBlocks[this.activeTurnBlocks.length - 1];
+          if (prevBlock && prevBlock.type === "thinking") {
+            prevBlock.thinking += step.thinking_delta;
+          } else {
+            this.activeTurnBlocks.push({ type: "thinking", thinking: step.thinking_delta });
+          }
           this.emit("event", {
             type: "message_update",
             assistantMessageEvent: {
@@ -1920,6 +2087,12 @@ export class AgyAgentClient extends EventEmitter {
 
         if (step.text_delta) {
           this.lastAssistantText += step.text_delta;
+          const prevBlock = this.activeTurnBlocks[this.activeTurnBlocks.length - 1];
+          if (prevBlock && prevBlock.type === "text") {
+            prevBlock.text += step.text_delta;
+          } else {
+            this.activeTurnBlocks.push({ type: "text", text: step.text_delta });
+          }
           this.emit("event", {
             type: "message_update",
             assistantMessageEvent: {
@@ -2050,6 +2223,10 @@ export class AgyAgentClient extends EventEmitter {
       } else {
         this.isTurnStreaming = false;
         this.emit("event", { type: "agent_settled" });
+        if (this.pendingAccountRestart) {
+          this.pendingAccountRestart = false;
+          void this.onAccountSwitched().catch(() => undefined);
+        }
       }
       return;
     }
@@ -2067,6 +2244,10 @@ export class AgyAgentClient extends EventEmitter {
     this.toolCallStates.clear();
     this.emitQueueUpdate();
     this.isTurnStreaming = false;
+    if (this.pendingAccountRestart) {
+      this.pendingAccountRestart = false;
+      void this.onAccountSwitched().catch(() => undefined);
+    }
     this.emit("event", {
       type: "message_update",
       assistantMessageEvent: {
@@ -2176,6 +2357,7 @@ export class AgyAgentClient extends EventEmitter {
     this.ensureHistoryLoaded(0);
     this.lastAssistantText = "";
     this.lastAssistantThinking = "";
+    this.activeTurnBlocks = [];
     this.isTurnStreaming = true;
     this.toolCallStates.clear();
     this.retryablePrompt = null;
@@ -2562,13 +2744,6 @@ export class AgyAgentClient extends EventEmitter {
         error: `Unsupported Antigravity reasoning effort "${level}" (valid: ${AGY_EFFORT_LEVELS.join(", ")})`,
       };
     }
-    if (this.currentEffort === normalized && this.isRunning()) {
-      return {
-        type: "response",
-        command: "set_thinking_level",
-        success: true,
-      };
-    }
     if (this.isTurnStreaming) {
       return {
         type: "response",
@@ -2577,7 +2752,49 @@ export class AgyAgentClient extends EventEmitter {
         error: "Wait for the current Antigravity turn to finish before changing effort",
       };
     }
-    this.currentEffort = normalized;
+
+    let nextModelId = this.currentModelId;
+    let nextEffort: AgyEffortLevel = normalized;
+    const suffix = parseAgyModelEffortSuffix(this.currentModelId);
+    if (suffix) {
+      const cacheKey = this.getModelsCacheKey();
+      let catalog = AgyAgentClient.modelsCache.get(cacheKey);
+      if (!catalog || catalog.length === 0) {
+        catalog = await AgyAgentClient.getAvailableModels(this.options.agyPath);
+      }
+      if (catalog.length > 0) {
+        const families = groupAgyModelsByFamily(catalog);
+        const family =
+          families.find((f) => f.baseId === suffix.baseId) ||
+          this.pickFallbackAgyFamily(families);
+        if (family) {
+          nextModelId = resolveAgyFamilyVariant(family, normalized);
+          nextEffort =
+            parseAgyModelEffortSuffix(nextModelId)?.effort ||
+            pickClosestAgyEffort(family.levels, normalized) ||
+            normalized;
+        }
+      } else {
+        const fallbackLevels = getAgyFallbackEffortLevels(this.currentModelId);
+        nextEffort = pickClosestAgyEffort(fallbackLevels, normalized) || normalized;
+        nextModelId = `${suffix.baseId}-${nextEffort}`;
+      }
+    }
+
+    if (
+      nextModelId === this.currentModelId &&
+      this.currentEffort === nextEffort &&
+      this.isRunning()
+    ) {
+      return {
+        type: "response",
+        command: "set_thinking_level",
+        success: true,
+      };
+    }
+
+    this.currentModelId = nextModelId;
+    this.currentEffort = nextEffort;
     if (this.isRunning() && !this.isTurnStreaming) {
       await this.restart();
     }
@@ -3025,6 +3242,41 @@ export class AgyAgentClient extends EventEmitter {
     await this.startInternal();
   }
 
+  public async onAccountSwitched(): Promise<void> {
+    if (this.destroyed) return;
+    if (this.isTurnStreaming) {
+      this.pendingAccountRestart = true;
+      return;
+    }
+    this.pendingAccountRestart = false;
+    if (!this.process && !this.startPromise) return;
+    await this.enqueueLifecycle(() => this.stopIdleProcessForAccountSwitch());
+  }
+
+  private async stopIdleProcessForAccountSwitch(): Promise<void> {
+    if (this.destroyed) return;
+    if (this.isTurnStreaming) {
+      this.pendingAccountRestart = true;
+      return;
+    }
+    const pendingStart = this.startPromise;
+    if (pendingStart) {
+      await pendingStart.catch(() => undefined);
+      if (this.destroyed) return;
+      if (this.isTurnStreaming) {
+        this.pendingAccountRestart = true;
+        return;
+      }
+    }
+    const child = this.process;
+    if (!child) return;
+    // Invalidate first so the close handler ignores the expected shutdown
+    // and does not surface a spurious disconnected warning.
+    this.invalidateProcess(child);
+    if (this.abortingProcess === child) this.abortingProcess = null;
+    await this.terminateChild(child);
+  }
+
   async destroy(): Promise<void> {
     return this.enqueueLifecycle(() => this.destroyInternal());
   }
@@ -3038,6 +3290,10 @@ export class AgyAgentClient extends EventEmitter {
     this.recentTurnStderr = "";
     this.emitQueueUpdate();
     this.isTurnStreaming = false;
+    if (this.pendingAccountRestart) {
+      this.pendingAccountRestart = false;
+      void this.onAccountSwitched().catch(() => undefined);
+    }
     this.toolCallStates.clear();
     this.processGeneration++;
     this.emit("destroyed");
@@ -3082,6 +3338,46 @@ export class AgyAgentClient extends EventEmitter {
       fs.existsSync(path.join(dataDir, "conversations", `${id}.db`)) ||
       fs.existsSync(path.join(dataDir, "brain", id))
     );
+  }
+
+  static async deleteConversation(conversationId: string, agyPath?: string): Promise<void> {
+    const id = conversationId.trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) {
+      throw new Error("Invalid conversation ID");
+    }
+    const dataDir = AgyAgentClient.getAgyDataDir();
+    const dbPath = path.join(dataDir, "conversations", `${id}.db`);
+    const brainRoot = path.resolve(path.join(dataDir, "brain"));
+    const brainPath = path.join(brainRoot, id);
+
+    if (fs.existsSync(dbPath)) {
+      const resolved = resolveAgySpawn(agyPath);
+      await new Promise<void>((resolve, reject) => {
+        execFile(resolved.cmd, [...resolved.scriptArgs, "conversations", "clean", "--yes", id],
+          { timeout: 30_000, env: process.env }, (error) => {
+            if (error) reject(new Error("AGY could not delete the conversation"));
+            else resolve();
+          });
+      });
+      if (fs.existsSync(dbPath)) {
+        throw new Error("AGY did not remove all conversation data");
+      }
+    }
+
+    if (fs.existsSync(brainPath)) {
+      if (
+        path.dirname(path.resolve(brainPath)) !== brainRoot ||
+        fs.lstatSync(brainPath).isSymbolicLink()
+      ) {
+        throw new Error("Refusing to remove unsafe conversation brain path");
+      }
+      await fs.promises.rm(brainPath, { recursive: true, force: true });
+    }
+
+    AgyAgentClient.conversationsCache = null;
+    if (AgyAgentClient.conversationExists(id)) {
+      throw new Error("AGY did not remove all conversation data");
+    }
   }
 
   static getConversationSummary(conversationId: string): AgyConversationSummary | undefined {
@@ -3277,6 +3573,58 @@ export class AgyAgentClient extends EventEmitter {
     return readCachedAgyQuotaStatus();
   }
 
+  private static getModelsDiskCachePath(): string {
+    const home = process.env.HOME || os.homedir();
+    return path.join(home, ".pimate", "agy-models-cache.json");
+  }
+
+  private static getModelsDiskCacheKey(cacheKey: string): string {
+    return `${cacheKey}\u0000${resolveActiveAgyAccountEmail() || ""}`;
+  }
+
+  private static readModelsDiskCache(cacheKey: string): PiModel[] | null {
+    if (isNodeTestEnvironment()) return null;
+    try {
+      const raw = fs.readFileSync(AgyAgentClient.getModelsDiskCachePath(), "utf8");
+      const parsed = JSON.parse(raw) as {
+        key?: string;
+        updatedAt?: number;
+        models?: PiModel[];
+      };
+      if (
+        parsed?.key !== AgyAgentClient.getModelsDiskCacheKey(cacheKey) ||
+        typeof parsed.updatedAt !== "number" ||
+        Date.now() - parsed.updatedAt > AGY_MODELS_DISK_CACHE_TTL_MS ||
+        !Array.isArray(parsed.models) ||
+        parsed.models.length === 0
+      ) {
+        return null;
+      }
+      return parsed.models;
+    } catch {
+      return null;
+    }
+  }
+
+  private static writeModelsDiskCache(cacheKey: string, models: PiModel[]): void {
+    if (isNodeTestEnvironment() || models.length === 0) return;
+    try {
+      const filePath = AgyAgentClient.getModelsDiskCachePath();
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(
+        filePath,
+        JSON.stringify({
+          key: AgyAgentClient.getModelsDiskCacheKey(cacheKey),
+          updatedAt: Date.now(),
+          models,
+        }),
+        "utf8"
+      );
+    } catch {
+      /* disk cache is best-effort */
+    }
+  }
+
   static clearModelsCache(): void {
     AgyAgentClient.modelsCache.clear();
     AgyAgentClient.modelsCacheExpiresAt.clear();
@@ -3285,11 +3633,18 @@ export class AgyAgentClient extends EventEmitter {
     AgyAgentClient.quotaRequest = null;
     AgyAgentClient.authStatusCache = null;
     clearCachedAgyQuotaStatus();
+    if (!isNodeTestEnvironment()) {
+      try {
+        fs.rmSync(AgyAgentClient.getModelsDiskCachePath(), { force: true });
+      } catch {
+        /* best-effort cleanup */
+      }
+    }
   }
 
   /**
    * Query available models from `agy models`.
-   * Coalesces concurrent requests and caches non-empty results for 30s.
+   * Coalesces concurrent requests and caches non-empty results for 5 minutes.
    */
   static getAvailableModels(
     userAgyPath?: string,
@@ -3305,6 +3660,17 @@ export class AgyAgentClient extends EventEmitter {
       if (cached && cached.length > 0 && expiresAt > now) {
         return Promise.resolve([...cached]);
       }
+      if (!cached || cached.length === 0) {
+        const diskCached = AgyAgentClient.readModelsDiskCache(cacheKey);
+        if (diskCached && diskCached.length > 0) {
+          AgyAgentClient.modelsCache.set(cacheKey, diskCached);
+          AgyAgentClient.modelsCacheExpiresAt.set(
+            cacheKey,
+            now + AGY_MODELS_CACHE_TTL_MS
+          );
+          return Promise.resolve([...diskCached]);
+        }
+      }
       const pending = AgyAgentClient.modelsRequests.get(cacheKey);
       if (pending) {
         return pending.then((models) => [...models]);
@@ -3315,7 +3681,7 @@ export class AgyAgentClient extends EventEmitter {
       execFile(
         resolved.cmd,
         [...resolved.scriptArgs, "models"],
-        { timeout: 15000, env: process.env },
+        { timeout: 30_000, env: process.env },
         (err, stdout) => {
           if (err || !stdout) {
             return resolve([]);
@@ -3328,6 +3694,7 @@ export class AgyAgentClient extends EventEmitter {
               cacheKey,
               Date.now() + AGY_MODELS_CACHE_TTL_MS
             );
+            AgyAgentClient.writeModelsDiskCache(cacheKey, models);
           }
           resolve(models);
         }
@@ -3396,7 +3763,7 @@ export class AgyAgentClient extends EventEmitter {
       execFile(
         resolved.cmd,
         [...resolved.scriptArgs, "models"],
-        { timeout: 15000, env: process.env },
+        { timeout: 30_000, env: process.env },
         (err, stdout, stderr) => {
           const diagnostic = [stderr?.trim(), err?.message].filter(Boolean).join(" ");
           if (err || !stdout) {

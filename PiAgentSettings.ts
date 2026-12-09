@@ -9,6 +9,8 @@ import { updatePiAuthFile } from "./PiAuthFile";
 import { updatePiModelsFile } from "./PiModelsFile";
 import {
   AgyAgentClient,
+  DEFAULT_AGY_MODEL_BASE_ID,
+  DEFAULT_AGY_MODEL_ID,
   clampAgyEffortForModel,
   formatAgyModelDisplayName,
   getAgyModelEffortLevels,
@@ -176,7 +178,7 @@ export const DEFAULT_SETTINGS: PiAgentSettings = {
   dshPath: "dsh",
   activeTabIndex: 0,
   agyPath: "agy",
-  agyModel: "gemini-3.8-flash-high",
+  agyModel: DEFAULT_AGY_MODEL_ID,
   agyEffort: "high",
   agyAutoApproveTools: false,
   piPath: "pi",
@@ -1155,7 +1157,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
           : "Choose the default model for Antigravity. The available reasoning effort levels update below."
       )
       .addDropdown((dropdown) => {
-        const currentVal = this.plugin.settings.agyModel || "gemini-3.8-flash-high";
+        const currentVal = this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID;
         const currentBaseId = parseAgyModelEffortSuffix(currentVal)?.baseId || currentVal;
         // Until the CLI confirms its catalog, keep the current value but do
         // not offer guesses that might not exist for this installation.
@@ -1214,7 +1216,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
       )
       .addDropdown((dropdown) => {
         effortDropdownRef = dropdown;
-        const currentVal = this.plugin.settings.agyModel || "gemini-3.8-flash-high";
+        const currentVal = this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID;
         syncEffortDropdownForModel(currentVal);
         dropdown.onChange(async (val) => {
           if (!val) return;
@@ -1223,7 +1225,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
           const activeBase =
             parseAgyModelEffortSuffix(this.plugin.settings.agyModel || "")?.baseId ||
             this.plugin.settings.agyModel ||
-            "gemini-3.8-flash";
+            DEFAULT_AGY_MODEL_BASE_ID;
           const family = loadedAgyFamilies.find((f) => f.baseId === activeBase);
           this.plugin.settings.agyModel = family
             ? resolveAgyFamilyVariant(family, nextEffort)
@@ -1331,7 +1333,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
           switchBtn.onclick = () => void runAction(async () => {
             const res = await switchAgyAccount(email);
             if (res.ok) {
-              AgyAgentClient.clearModelsCache();
+              this.plugin.notifyAgyAccountSwitched(email);
               new Notice(isZh ? `已切换 AGY 账号：${email}` : `Switched AGY account to ${email}`);
               void onQuotaChanged?.(true);
             }
@@ -1346,7 +1348,10 @@ export class PiAgentSettingTab extends PluginSettingTab {
         removeBtn.disabled = busy;
         removeBtn.onclick = () => void runAction(async () => {
           const res = await removeAgyAccount(email);
-          if (res.ok) void onQuotaChanged?.(true);
+          if (res.ok) {
+            this.plugin.notifyAgyAccountSwitched();
+            void onQuotaChanged?.(true);
+          }
           return res;
         });
       }

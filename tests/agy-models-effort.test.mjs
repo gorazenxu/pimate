@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { test } from "node:test";
 import { Module } from "node:module";
@@ -468,4 +469,93 @@ test("cached AGY quota is hidden after the live account changes", () => {
     else process.env.HOME = previousHome;
     fs.rmSync(tempHome, { recursive: true, force: true });
   }
+});
+
+test("resolveLaunchSelection falls back from removed models when catalog is available, and preserves unverified IDs when empty", async () => {
+  const models = parseAgyModelsOutput(SAMPLE_AGY_MODELS_STDOUT);
+  const client = new AgyAgentClient({
+    agyPath: "agy",
+    modelId: "gemini-3.8-flash-high",
+    effort: "high",
+    trackUsage: false,
+  });
+  const cacheKey = client.getModelsCacheKey();
+
+  // Empty catalog: do not fabricate IDs.
+  AgyAgentClient.clearModelsCache();
+  const origGetModels = AgyAgentClient.getAvailableModels;
+  AgyAgentClient.getAvailableModels = async () => [];
+  try {
+    const emptySel = await client.resolveLaunchSelection();
+    assert.equal(emptySel.modelId, "gemini-3.8-flash-high");
+    assert.equal(emptySel.effectiveEffort, "high");
+
+    // Non-empty catalog without gemini-3.8-flash: falls back to available default family.
+    AgyAgentClient.modelsCache.set(cacheKey, models);
+    AgyAgentClient.modelsCacheExpiresAt.set(cacheKey, Date.now() + 60_000);
+    const fallbackSel = await client.resolveLaunchSelection();
+    assert.equal(fallbackSel.modelId, "gemini-4-neon-high");
+    assert.equal(fallbackSel.effectiveEffort, "high");
+  } finally {
+    AgyAgentClient.getAvailableModels = origGetModels;
+    AgyAgentClient.clearModelsCache();
+  }
+});
+
+test("setThinkingLevel updates suffixed AGY model ID and clamps unsupported family tiers", async () => {
+  const models = parseAgyModelsOutput(SAMPLE_AGY_MODELS_STDOUT);
+  const client = new AgyAgentClient({
+    agyPath: "agy",
+    modelId: "gemini-4-neon-medium",
+    effort: "medium",
+    trackUsage: false,
+  });
+  const cacheKey = client.getModelsCacheKey();
+  AgyAgentClient.modelsCache.set(cacheKey, models);
+  AgyAgentClient.modelsCacheExpiresAt.set(cacheKey, Date.now() + 60_000);
+  try {
+    const res = await client.setThinkingLevel("xhigh");
+    assert.equal(res.success, true);
+    assert.equal(client.currentModelId, "gemini-4-neon-xhigh");
+    assert.equal(client.currentEffort, "xhigh");
+
+    // gpt-oss-120b only supports medium in SAMPLE_AGY_MODELS_STDOUT.
+    client.currentModelId = "gpt-oss-120b-medium";
+    client.currentEffort = "medium";
+    const clampedRes = await client.setThinkingLevel("high");
+    assert.equal(clampedRes.success, true);
+    assert.equal(client.currentModelId, "gpt-oss-120b-medium");
+    assert.equal(client.currentEffort, "medium");
+  } finally {
+    AgyAgentClient.clearModelsCache();
+  }
+});
+
+test("onAccountSwitched stops idle child without destroying client and defers while streaming", async () => {
+  const client = new AgyAgentClient({ agyPath: "agy", trackUsage: false });
+  const killedSignals = [];
+  const fakeChild = new EventEmitter();
+  fakeChild.exitCode = null;
+  fakeChild.signalCode = null;
+  fakeChild.kill = (sig) => {
+    killedSignals.push(sig);
+    fakeChild.exitCode = 0;
+    queueMicrotask(() => fakeChild.emit("close", 0));
+    return true;
+  };
+
+  // Deferred while streaming
+  client.process = fakeChild;
+  client.isTurnStreaming = true;
+  await client.onAccountSwitched();
+  assert.equal(killedSignals.length, 0);
+  assert.equal(client.pendingAccountRestart, true);
+
+  // Idle stop recycles process without setting destroyed = true
+  client.isTurnStreaming = false;
+  client.pendingAccountRestart = false;
+  await client.onAccountSwitched();
+  assert.equal(killedSignals.length, 1);
+  assert.equal(client.process, null);
+  assert.equal(client.destroyed, false);
 });

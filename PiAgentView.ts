@@ -53,6 +53,7 @@ import {
 } from "./PiAgentClient";
 import {
   AgyAgentClient,
+  DEFAULT_AGY_MODEL_ID,
   buildAgyModelMeta,
   clampAgyEffortForModel,
   formatAgyModelDisplayName,
@@ -117,6 +118,7 @@ import {
 import { SessionTreeModal } from "./SessionTreeModal";
 import { getPimateUiText } from "./PimateUiText";
 
+export { AgyAgentClient };
 export const PI_AGENT_VIEW_TYPE = "pimate-chat-view";
 
 // ─── Message Rendering Types ────────────────────────────────────────────
@@ -294,6 +296,7 @@ export class PiAgentView extends ItemView {
   private streamRenderVersions = new WeakMap<HTMLElement, number>();
   private tabStarts = new Map<ChatTab, Promise<void>>();
   private closingTabClients = new Map<AgentClient, { sessionKey?: string; cleanup: Promise<void> }>();
+  private deletingAgyConversations = new Set<string>();
   private tabTrimPromise?: Promise<void>;
   private retryTabTrim = false;
   private viewClosed = false;
@@ -655,7 +658,7 @@ export class PiAgentView extends ItemView {
       const tab = this.activeTab;
       const engine = tab?.engine || this.plugin.settings.defaultEngine || "pi";
       if (engine !== "antigravity") return;
-      const modelId = tab?.modelId || this.plugin.settings.agyModel || "gemini-3.8-flash-high";
+      const modelId = tab?.modelId || this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID;
       this.renderTopbarQuotaBadge(extractAgyTopbarQuotaBadge(data, modelId));
     });
 
@@ -988,7 +991,7 @@ export class PiAgentView extends ItemView {
       ? "antigravity"
       : (this.plugin.settings.provider || "");
     const initialModelId = initialIsAgy
-      ? (this.plugin.settings.agyModel || "gemini-3.8-flash-high")
+      ? (this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID)
       : (this.plugin.settings.modelId || "Sonnet");
     const initialEffort = initialIsAgy
       ? (isAgyFixedEffortModel(initialModelId)
@@ -1441,6 +1444,7 @@ export class PiAgentView extends ItemView {
       this.updateButtons();
     }
     let showedLocalPreview = false;
+    let agyLocalPreview: ReturnType<typeof AgyAgentClient.readTranscriptSnapshot> | null = null;
     if (!canShowSnapshot && !tab.isStreaming) {
       const limit = this.plugin.settings.maxHistoryDisplay;
       if (tab.engine === "antigravity" && tab.sessionId) {
@@ -1449,6 +1453,7 @@ export class PiAgentView extends ItemView {
           limit > 0 ? limit : 0
         );
         if (preview.messages.length > 0) {
+          agyLocalPreview = preview;
           this.activeBranchHistory = preview.hasMore ? null : preview.messages;
           this.historyShownCount = preview.messages.length;
           this.historyTotalCount = preview.messages.length;
@@ -1501,12 +1506,31 @@ export class PiAgentView extends ItemView {
     if (tab.engine === "dsh" && this.isHistoryOpen) void this.renderHistoryPanel();
     let skipAgyReload = false;
     if (tab.engine === "antigravity") {
+      if (agyLocalPreview && tab.sessionId) {
+        const limit = this.plugin.settings.maxHistoryDisplay;
+        (client as AgyAgentClient).primeHistorySnapshot(
+          tab.sessionId,
+          agyLocalPreview,
+          limit > 0 ? limit : 0
+        );
+      }
       // AGY clients stay alive with their tabs. Check transcript stat before
       // discarding the cached snapshot so unchanged tabs switch instantaneously.
       const agyStale = (client as AgyAgentClient).invalidateHistoryCacheIfStale();
       if (canShowSnapshot && client === cachedClient && !agyStale && previousTab !== tab) {
         skipAgyReload = true;
       } else if (canShowSnapshot && client === cachedClient && !agyStale) {
+        skipAgyReload = true;
+      } else if (showedLocalPreview && agyLocalPreview && !agyStale) {
+        tab.historySnapshot = {
+          client,
+          sessionFile: tab.sessionFile,
+          sessionId: tab.sessionId,
+          messages: agyLocalPreview.messages,
+          total: agyLocalPreview.messages.length,
+          complete: !agyLocalPreview.hasMore,
+          partialHistory: agyLocalPreview.hasMore,
+        };
         skipAgyReload = true;
       }
     }
@@ -1777,7 +1801,7 @@ export class PiAgentView extends ItemView {
     }
 
     if (engine === "antigravity") {
-      const modelId = tab?.modelId || settings.agyModel || "gemini-3.8-flash-high";
+      const modelId = tab?.modelId || settings.agyModel || DEFAULT_AGY_MODEL_ID;
       const effort = tab?.thinkingLevel || settings.agyEffort || "high";
       return new AgyAgentClient({
         agyPath: settings.agyPath,
@@ -1859,6 +1883,40 @@ export class PiAgentView extends ItemView {
         if (this.client === piClient) this.client = null;
       }
     }
+  }
+
+  /**
+   * Recycle idle Antigravity CLI subprocesses and clear AGY caches after the
+   * active account changes so subsequent turns use the new OAuth credentials.
+   */
+  public async handleAgyAccountSwitched(): Promise<void> {
+    if (this.viewClosed) return;
+    this.agyModelsCache = null;
+    this.agyHistoryCache = null;
+    const activeEngine = this.activeTab?.engine || this.plugin.settings.defaultEngine || "pi";
+    if (activeEngine === "antigravity") {
+      this.closeModelPopup();
+      this.closeEffortPopup();
+    }
+    for (const tab of this.tabs) {
+      if (tab.engine === "antigravity" && tab.client instanceof AgyAgentClient) {
+        await tab.client.onAccountSwitched().catch(() => undefined);
+      }
+    }
+    if (activeEngine === "antigravity" && !this.activeTab?.isStreaming) {
+      const agyPath = this.plugin.settings.agyPath;
+      void AgyAgentClient.getAvailableModels(agyPath, { force: true })
+        .then((models) => {
+          if (this.viewClosed || this.plugin.settings.agyPath !== agyPath) return;
+          if (models.length > 0) {
+            this.setModelsCacheForEngine("antigravity", models);
+            this.renderActiveTabModelAndEffort();
+          }
+        })
+        .catch(() => undefined);
+    }
+    void this.refreshTopbarQuota({ postTurn: true });
+    if (this.isHistoryOpen) void this.renderHistoryPanel();
   }
 
   private async applyTabRuntimePreferences(tab: ChatTab): Promise<void> {
@@ -1994,11 +2052,22 @@ export class PiAgentView extends ItemView {
         if (this.client === deadClient) this.client = null;
         await deadClient.destroy().catch(() => undefined);
       }
-      if (tab) tab.thinkingLevel = level;
       if (tab?.engine === "antigravity") {
-        this.plugin.settings.agyEffort = level as any;
+        const clamped = clampAgyEffortForModel(
+          tab.modelId || this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID,
+          level,
+          this.agyModelsCache
+        );
+        tab.modelId = clamped.modelId;
+        tab.thinkingLevel = clamped.effort || level;
+        tab.piModelMeta = buildAgyModelMeta(clamped.modelId, this.agyModelsCache);
+        this.plugin.settings.agyModel = clamped.modelId;
+        this.plugin.settings.agyEffort = (clamped.effort || level) as any;
       } else if (tab?.engine !== "dsh") {
+        if (tab) tab.thinkingLevel = level;
         this.plugin.settings.thinkingLevel = level;
+      } else if (tab) {
+        tab.thinkingLevel = level;
       }
       await this.plugin.saveSettings();
       await this.persistSessionTabs();
@@ -2030,8 +2099,14 @@ export class PiAgentView extends ItemView {
       throw new Error(response?.error || "setThinkingLevel failed");
     }
 
-    // Pi may clamp; let getState() be the authoritative source.
+    // Pi/AGY may clamp or adjust suffixed model IDs; let getState() be authoritative.
     await this.syncTabStateFromPi(tab);
+    if (tab.engine === "antigravity") {
+      if (tab.modelId) this.plugin.settings.agyModel = tab.modelId;
+      if (tab.thinkingLevel) this.plugin.settings.agyEffort = tab.thinkingLevel as any;
+      await this.plugin.saveSettings();
+      await this.persistSessionTabs();
+    }
     this.renderActiveTabModelAndEffort();
   }
 
@@ -4156,7 +4231,7 @@ export class PiAgentView extends ItemView {
       return;
     }
     if (isAgy) {
-      const modelId = tab?.modelId || this.plugin.settings.agyModel || "gemini-3.8-flash-high";
+      const modelId = tab?.modelId || this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID;
       const cached = AgyAgentClient.getCachedQuotaStatus();
       this.renderTopbarQuotaBadge(extractAgyTopbarQuotaBadge(cached, modelId));
       try {
@@ -4224,7 +4299,7 @@ export class PiAgentView extends ItemView {
       tab?.modelId ||
       tab?.piModelMeta?.id ||
       (isAgy
-        ? (this.plugin.settings.agyModel || "gemini-3.8-flash-high")
+        ? (this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID)
         : (this.plugin.settings.modelId || ""));
     if (isAgy && modelId && isAgyFixedEffortModel(modelId)) {
       return this.plugin.settings.language === "zh" ? "固定" : "Fixed";
@@ -4255,7 +4330,7 @@ export class PiAgentView extends ItemView {
     this.effortSelector?.removeClass("pi-agent-hidden");
     const isAgy = (tab.engine || this.plugin.settings.defaultEngine) === "antigravity";
     const provider = tab.modelProvider || (isAgy ? "antigravity" : (this.plugin.settings.provider || ""));
-    const modelId = tab.modelId || (isAgy ? (this.plugin.settings.agyModel || "gemini-3.8-flash-high") : (this.plugin.settings.modelId || ""));
+    const modelId = tab.modelId || (isAgy ? (this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID) : (this.plugin.settings.modelId || ""));
     this.updateModelDisplay(provider, modelId);
     if (this.footerEffortCurrent) {
       this.footerEffortCurrent.setText(this.getTabEffortDisplayLabel(tab));
@@ -5457,7 +5532,7 @@ export class PiAgentView extends ItemView {
 
     const titleSelection = pickAgyTitleModel(
       this.agyModelsCache,
-      tab.modelId || settings.agyModel || "gemini-3.8-flash-high",
+      tab.modelId || settings.agyModel || DEFAULT_AGY_MODEL_ID,
       tab.thinkingLevel || settings.agyEffort || "high"
     );
 
@@ -6340,6 +6415,11 @@ export class PiAgentView extends ItemView {
   }
 
   private async openResumeSession(session: ResumeSessionItem): Promise<void> {
+    if (session.engine === "antigravity" && session.conversationId &&
+      this.deletingAgyConversations?.has(session.conversationId.toLowerCase())) {
+      new Notice(this.plugin.settings.language === "zh" ? "此会话正在删除" : "This conversation is being deleted");
+      return;
+    }
     const active = this.activeTab;
     const transition = active?.engineSwitch;
     if (transition) {
@@ -6620,6 +6700,13 @@ export class PiAgentView extends ItemView {
           return;
         }
         await this.recordAgyConversationResume(conversationId, session.preview);
+        if (preview.messages.length > 0) {
+          (client as AgyAgentClient).primeHistorySnapshot(
+            conversationId,
+            preview,
+            limit > 0 ? limit : 0
+          );
+        }
         const needsReload =
           preview.messages.length === 0 ||
           (client as AgyAgentClient).invalidateHistoryCacheIfStale();
@@ -6688,6 +6775,7 @@ export class PiAgentView extends ItemView {
     const tab = this.activeTab;
     const currentEngine = tab?.engine || this.plugin.settings.defaultEngine || "pi";
     const cache = this.getModelsCacheForEngine(currentEngine);
+    const agyPath = this.plugin.settings.agyPath;
     // Allow opening the model selector even when the tab client failed to
     // start (for example after an account/model mismatch): AGY can query
     // `agy models` directly without a running session, and Pi can still fall
@@ -6696,7 +6784,7 @@ export class PiAgentView extends ItemView {
       ? () => client.getAvailableModels()
       : currentEngine === "antigravity"
         ? async () => {
-            const models = await AgyAgentClient.getAvailableModels(this.plugin.settings.agyPath);
+            const models = await AgyAgentClient.getAvailableModels(agyPath);
             return models.length > 0
               ? { success: true, data: { models } }
               : { success: false, error: "Unable to query available Antigravity models" };
@@ -6706,7 +6794,10 @@ export class PiAgentView extends ItemView {
 
     const request = ++this.modelPopupSeq;
     const isCurrent = () => !this.viewClosed && request === this.modelPopupSeq
-      && this.activeTab === tab && this.client === client && anchorEl.isConnected;
+      && this.activeTab === tab && anchorEl.isConnected
+      && (tab?.engine || this.plugin.settings.defaultEngine || "pi") === currentEngine
+      // AGY queries the CLI catalog independently of its conversation client.
+      && (currentEngine === "antigravity" ? this.plugin.settings.agyPath === agyPath : this.client === client);
     const isZh = this.plugin.settings.language === "zh";
 
     // 1. 如果有缓存，立即瞬间弹出渲染，实现“零延迟秒开”！
@@ -6733,9 +6824,11 @@ export class PiAgentView extends ItemView {
 
     // 2. 如果无缓存，先画一个 Loading 占位层，决不让界面卡死无响应
     const parent = anchorEl.parentElement;
+    let loadingPopup: HTMLElement | undefined;
     if (parent) {
-      this.modelPopupEl = parent.createDiv({ cls: "pi-agent-model-popup" });
-      const loadingEl = this.modelPopupEl.createDiv("pi-agent-model-popup-group-title");
+      loadingPopup = parent.createDiv({ cls: "pi-agent-model-popup" });
+      this.modelPopupEl = loadingPopup;
+      const loadingEl = loadingPopup.createDiv("pi-agent-model-popup-group-title");
       loadingEl.setText(isZh ? "正在加载模型列表..." : "Loading models...");
       
       // 注册关闭事件，使得即使在 Loading 期间，用户点击别处也能随时关闭它！
@@ -6756,14 +6849,13 @@ export class PiAgentView extends ItemView {
       const result = await fetchModels();
       if (!isCurrent()) return;
       if (!result.success || !result.data) {
-        if (!cache) this.closeModelPopup();
+        new Notice(isZh ? "加载模型列表失败，请重试。" : "Could not load the model list. Please try again.");
         return;
       }
 
       const models = ((result.data as any).models || []) as PiModel[];
       if (models.length === 0) {
         new Notice(isZh ? "没有可用的模型" : "No models available");
-        this.closeModelPopup();
         return;
       }
 
@@ -6773,8 +6865,9 @@ export class PiAgentView extends ItemView {
       this.renderModelPopup(anchorEl, models);
     } catch (err) {
       if (!isCurrent()) return;
-      this.closeModelPopup();
       new Notice(isZh ? `获取模型失败: ${(err as Error).message}` : `Failed to load models: ${(err as Error).message}`);
+    } finally {
+      if (loadingPopup && this.modelPopupEl === loadingPopup) this.closeModelPopup();
     }
   }
 
@@ -6812,7 +6905,7 @@ export class PiAgentView extends ItemView {
 
     const isAgy = (this.activeTab?.engine || this.plugin.settings.defaultEngine) === "antigravity";
     const currentProvider = this.activeTab?.modelProvider || (isAgy ? "antigravity" : this.plugin.settings.provider) || "";
-    const currentModelId = this.activeTab?.modelId || (isAgy ? (this.plugin.settings.agyModel || "gemini-3.8-flash-high") : this.plugin.settings.modelId) || "";
+    const currentModelId = this.activeTab?.modelId || (isAgy ? (this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID) : this.plugin.settings.modelId) || "";
     const currentEffort = this.activeTab?.thinkingLevel ?? (isAgy ? (this.plugin.settings.agyEffort || "high") : (this.plugin.settings.thinkingLevel ?? ""));
 
     if (isAgy) {
@@ -6897,25 +6990,68 @@ export class PiAgentView extends ItemView {
     // metadata (reasoning / thinkingLevelMap) instead of stale local data.
     const tab = this.activeTab;
     const client = tab?.client;
+    const currentEngine = tab?.engine || this.plugin.settings.defaultEngine || "pi";
+    const isAgy = currentEngine === "antigravity";
+    const agyPath = this.plugin.settings.agyPath;
     const request = ++this.effortPopupSeq;
+    const isCurrent = () =>
+      !this.viewClosed &&
+      request === this.effortPopupSeq &&
+      this.activeTab === tab &&
+      anchorEl.isConnected &&
+      (tab?.engine || this.plugin.settings.defaultEngine || "pi") === currentEngine &&
+      (isAgy ? this.plugin.settings.agyPath === agyPath : tab?.client === client);
+
     this.effortPopupPending = true;
+    let loadingPopup: HTMLElement | undefined;
     try {
-      const isAgy = (tab?.engine || this.plugin.settings.defaultEngine) === "antigravity";
       if (isAgy && (!this.agyModelsCache || this.agyModelsCache.length === 0)) {
-        const models = await AgyAgentClient.getAvailableModels(this.plugin.settings.agyPath);
+        const parent = anchorEl.parentElement;
+        if (parent) {
+          const isZh = this.plugin.settings.language === "zh";
+          loadingPopup = parent.createDiv({ cls: "pi-agent-model-popup" });
+          this.effortPopupEl = loadingPopup;
+          const loadingEl = loadingPopup.createDiv("pi-agent-model-popup-group-title");
+          loadingEl.setText(isZh ? "正在加载思考强度..." : "Loading effort options...");
+          this.effortOutsideClickHandler = (e: MouseEvent) => {
+            if (
+              this.effortPopupEl &&
+              !this.effortPopupEl.contains(e.target as Node) &&
+              !anchorEl.contains(e.target as Node)
+            ) {
+              this.closeEffortPopup();
+            }
+          };
+          const handler = this.effortOutsideClickHandler;
+          window.setTimeout(() => {
+            if (isCurrent() && this.effortOutsideClickHandler === handler) {
+              activeDocument.addEventListener("pointerdown", handler);
+            }
+          }, 0);
+        }
+        const models = await AgyAgentClient.getAvailableModels(agyPath);
+        if (!isCurrent()) return;
         if (models.length > 0) {
           this.setModelsCacheForEngine("antigravity", models);
         }
       }
-      if (client) await this.syncTabStateFromPi(tab!);
+      if (tab?.client) await this.syncTabStateFromPi(tab);
       if (tab && isAgy) {
-        const activeModelId = tab.modelId || this.plugin.settings.agyModel || "gemini-3.8-flash-high";
+        const activeModelId = tab.modelId || this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID;
         tab.piModelMeta = buildAgyModelMeta(activeModelId, this.agyModelsCache);
       }
-      if (this.viewClosed || request !== this.effortPopupSeq || this.activeTab !== tab
-        || tab?.client !== client || !anchorEl.isConnected) return;
+      if (!isCurrent()) return;
+      if (loadingPopup && this.effortPopupEl === loadingPopup) {
+        loadingPopup.remove();
+        this.effortPopupEl = null;
+        if (this.effortOutsideClickHandler) {
+          activeDocument.removeEventListener("pointerdown", this.effortOutsideClickHandler);
+          this.effortOutsideClickHandler = null;
+        }
+      }
       this.renderEffortPopup(anchorEl);
     } finally {
+      if (loadingPopup && this.effortPopupEl === loadingPopup) this.closeEffortPopup();
       if (request === this.effortPopupSeq) this.effortPopupPending = false;
     }
   }
@@ -6981,7 +7117,7 @@ export class PiAgentView extends ItemView {
       tab?.piModelMeta ||
       (isAgy
         ? buildAgyModelMeta(
-            tab?.modelId || this.plugin.settings.agyModel || "gemini-3.8-flash-high",
+            tab?.modelId || this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID,
             this.agyModelsCache
           )
         : undefined);
@@ -7435,7 +7571,7 @@ export class PiAgentView extends ItemView {
                     .onClick(runAgyScopeAction);
                 });
               }
-              if (session.engine !== "antigravity" && session.engine !== "dsh") {
+              if (session.engine !== "dsh") {
                 menu.addItem((item: any) => {
                   item
                     .setTitle(isZh ? "删除此会话" : "Delete session")
@@ -7617,11 +7753,52 @@ export class PiAgentView extends ItemView {
     if (session.engine === "dsh") return;
     if (session.engine === "antigravity") {
       const isZh = this.plugin.settings.language === "zh";
-      new Notice(
-        isZh
-          ? "AGY 历史会话的删除请在 AGY 原生 /resume 中进行"
-          : "Delete Antigravity conversations from AGY's native /resume picker"
-      );
+      const id = session.conversationId?.trim();
+      if (!id || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) {
+        new Notice(isZh ? "会话 ID 无效，无法删除" : "Invalid conversation ID");
+        return;
+      }
+      const key = id.toLowerCase();
+      if (this.deletingAgyConversations.has(key)) return;
+      const confirmed = await new Promise<boolean>((resolve) => {
+        new PiAgentConfirmModal(this.app,
+          isZh ? "删除 AGY 会话？" : "Delete AGY conversation?",
+          isZh
+            ? `确定删除“${session.label}”？这会删除 AGY 中的原始会话，无法撤销。`
+            : `Delete “${session.label}”? This deletes the original AGY conversation and cannot be undone.`,
+          resolve).open();
+      });
+      if (!confirmed || this.deletingAgyConversations.has(key)) return;
+      this.deletingAgyConversations.add(key);
+      try {
+        const open = this.tabs.some(tab => tab.engine === "antigravity" &&
+          this.getAgyConversationId(tab).toLowerCase() === key);
+        if (open) {
+          new Notice(isZh ? "请先关闭使用此会话的标签页，再删除历史记录。" : "Close the tab using this conversation before deleting it.");
+          return;
+        }
+        const pending = [...this.closingTabClients].filter(([client, entry]) =>
+          client.engine === "antigravity" && entry.sessionKey?.toLowerCase() === key);
+        await Promise.all(pending.map(([, entry]) => entry.cleanup));
+        if (pending.some(([client]) => this.closingTabClients.has(client))) {
+          throw new Error(isZh ? "原会话客户端未能退出" : "The conversation client could not be closed");
+        }
+        await AgyAgentClient.deleteConversation(id, this.plugin.settings.agyPath);
+        this.deleteAgySessionTitle(id);
+        this.setAgyConversationScopeOverride(id, null);
+        const entries = this.getAgyConversationIndex();
+        for (const savedId of Object.keys(entries)) {
+          if (this.normalizeAgySessionTitleKey(savedId) === key) delete entries[savedId];
+        }
+        this.invalidateAgyHistoryCache();
+        await this.plugin.saveSettings();
+        new Notice(isZh ? "AGY 会话已删除" : "AGY conversation deleted");
+      } catch (error) {
+        this.invalidateAgyHistoryCache();
+        new Notice(`${isZh ? "删除 AGY 会话失败" : "Could not delete AGY conversation"}: ${(error as Error).message}`);
+      } finally {
+        this.deletingAgyConversations.delete(key);
+      }
       return;
     }
     const confirmed = await new Promise<boolean>((resolve) => {
@@ -9104,7 +9281,7 @@ export class PiAgentView extends ItemView {
       tab.thinkingLevel = "";
     } else if (newEngine === "antigravity") {
       const clamped = clampAgyEffortForModel(
-        this.plugin.settings.agyModel || "gemini-3.8-flash-high",
+        this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID,
         this.plugin.settings.agyEffort || "high",
         this.agyModelsCache
       );
@@ -10720,7 +10897,7 @@ export class PiAgentView extends ItemView {
       this.agyModelsCache = models;
       for (const tab of this.tabs) {
         if (tab.engine === "antigravity") {
-          const activeModelId = tab.modelId || this.plugin.settings.agyModel || "gemini-3.8-flash-high";
+          const activeModelId = tab.modelId || this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID;
           tab.piModelMeta = buildAgyModelMeta(activeModelId, models);
         }
       }
