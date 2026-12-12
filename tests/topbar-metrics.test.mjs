@@ -159,6 +159,31 @@ test("PimateTopbarMetrics: formatting, speed grades, AGY quota, and Pi provider 
 
     const dsBadge = await mod.resolvePiProviderQuota("deepseek", { homeDir: tempDir, authPath, fetchFn: mockFetch, force: true });
     assert.equal(dsBadge, null);
+
+    // 5. configureTopbarMetricsNetwork routes Pi quota through Obsidian requestUrl
+    let requestUrlCalls = 0;
+    mod.configureTopbarMetricsNetwork(async (req) => {
+      requestUrlCalls++;
+      assert.match(req.url, /chatgpt\.com\/backend-api\/wham\/usage/);
+      return {
+        status: 200,
+        text: JSON.stringify({
+          plan_type: "pro",
+          rate_limit: {
+            primary_window: { used_percent: 12, limit_window_seconds: 18000 },
+            secondary_window: { used_percent: 30, limit_window_seconds: 604800 },
+          },
+        }),
+      };
+    });
+    const [viaObsidian, viaObsidianCoalesced] = await Promise.all([
+      mod.resolvePiProviderQuota("openai-codex", { homeDir: tempDir, authPath }),
+      mod.resolvePiProviderQuota("openai-codex", { homeDir: tempDir, authPath }),
+    ]);
+    assert.equal(requestUrlCalls, 1);
+    assert.equal(viaObsidian.line1, "5h 88%");
+    assert.equal(viaObsidian.line2, "7d 70%");
+    assert.equal(viaObsidianCoalesced.line1, "5h 88%");
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

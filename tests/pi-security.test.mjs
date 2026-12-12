@@ -100,3 +100,11 @@ test("invalid source reports error without spawning anything", () => {
   runSkillsCommand("add", "repo;inert", {}, error => { reported = error; });
   assert.ok(reported instanceof Error); assert.equal(invocations.length, count);
 });
+
+test("runSkillsCommand forwards custom env while preserving PATH resolution", () => {
+  runSkillsCommand("find", "obsidian", { env: { PATH: "/custom/bin", HTTPS_PROXY: "http://127.0.0.1:7890" } },
+    error => assert.equal(error, null));
+  const called = invocations.at(-1);
+  assert.equal(called.options.env.HTTPS_PROXY, "http://127.0.0.1:7890");
+  assert.match(called.options.env.PATH, /\/custom\/bin/);
+});

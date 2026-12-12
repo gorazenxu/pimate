@@ -1532,3 +1532,54 @@ test("Pi stops smart review on failure or cancellation, but permits a recovered 
     assert.equal(Boolean(tab.piFailure), outcome === "failure");
   }
 });
+
+test("Pi keeps piFailure status and unpersisted error card across status refresh and history reload", async () => {
+  let statusText = "";
+  const { v, tab } = view({
+    engine: "pi",
+    getMessages: async () => ({ success: true, data: { messages: [{ role: "user", content: "hi" }] } }),
+  });
+  v.setStatus = (text) => { statusText = text; };
+  v.addMessage = (role) => {
+    const patch = (el) => {
+      const origCreateDiv = el.createDiv.bind(el);
+      const wrap = (opts) => {
+        const child = patch(origCreateDiv(opts));
+        if (typeof opts?.text === "string") child.textContent = opts.text;
+        return child;
+      };
+      el.createDiv = wrap;
+      el.createEl = (_tag, opts) => wrap(opts);
+      el.createSpan = wrap;
+      return el;
+    };
+    const contentEl = patch(v.chatContainer.createDiv());
+    const msg = { role, contentEl, el: v.chatContainer.createDiv() };
+    v.renderedMessages.push(msg);
+    return msg;
+  };
+  tab.piFailure = "⚠️ Pi connection timed out. Check your network and proxy.";
+
+  v.renderActiveTabRuntimeStatus();
+  assert.equal(statusText, tab.piFailure);
+
+  // Also test without replace:true (e.g. switching back to a background tab whose first turn failed).
+  await v.loadMessages();
+  assert.equal(v.renderedMessages.length, 2);
+  const errorBlock = v.renderedMessages[1].contentEl.children[0];
+  assert.match(errorBlock.children[0].textContent, /connection timed out/);
+  assert.equal(errorBlock.children.length, 3); // span + retry button + feedback status
+
+  // Fork / Clone / session rebind clears stale failure state from the previous branch.
+  tab.activityNotice = "error";
+  v.forkMessagesByEntryId = new Map();
+  v.forkScopeVersion = 0;
+  v.refreshStateDisplay = async () => {};
+  v.persistSessionTabs = async () => {};
+  v.loadMessages = async () => {};
+  v.refreshForkMessages = async () => {};
+  await v.reloadAfterSessionRebind();
+  assert.equal(tab.piFailure, undefined);
+  assert.equal(tab.activityNotice, undefined);
+  assert.equal(statusText, "✅ Ready");
+});

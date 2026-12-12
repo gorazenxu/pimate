@@ -50,20 +50,22 @@ export function resolveSkillsRunner(options: {
 }
 
 export function runSkillsCommand(action: "add" | "find", input: string,
-  options: { global?: boolean; cwd?: string },
+  options: { global?: boolean; cwd?: string; env?: NodeJS.ProcessEnv },
   callback: (error: Error | null, stdout: string, stderr: string) => void): void {
   try {
     const args = skillsArgs(action, input, options.global);
     const runner = resolveSkillsRunner();
+    const baseEnv = options.env ?? process.env;
+    const pathValue = baseEnv.PATH ?? process.env.PATH ?? "";
     const env = runner.envPathDir
       ? {
-          ...process.env,
+          ...baseEnv,
           PATH: [
             runner.envPathDir,
-            ...(process.env.PATH || "").split(":").filter(dir => dir && dir !== runner.envPathDir),
+            ...pathValue.split(":").filter(dir => dir && dir !== runner.envPathDir),
           ].join(":"),
         }
-      : process.env;
+      : baseEnv;
     execFile(runner.cmd, [...runner.prefix, ...args], {
       cwd: options.cwd, env, shell: false, windowsHide: true,
       timeout: action === "add" ? 120_000 : 15_000, maxBuffer: 2 * 1024 * 1024,

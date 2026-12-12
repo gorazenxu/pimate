@@ -2432,6 +2432,8 @@ export class PiAgentView extends ItemView {
       this.setStatus(`📋 ${queueLabel || `${queueCount} queued`}`, "thinking");
     } else if (tab.isStreaming) {
       this.setStatus("🤔 Thinking...", "thinking");
+    } else if (tab.piFailure && tab.client?.engine === "pi") {
+      this.setStatus(tab.piFailure, "warning");
     } else {
       this.setStatus("✅ Ready", "ok");
     }
@@ -5834,6 +5836,8 @@ export class PiAgentView extends ItemView {
     tab.pendingManualTitle = undefined;
     tab.isStreaming = false;
     tab.activityNotice = undefined;
+    tab.piFailure = undefined;
+    tab.piCancelled = false;
     this.renderTabs();
 
     // 清除聊天框 DOM 状态
@@ -6518,6 +6522,8 @@ export class PiAgentView extends ItemView {
     }
 
     if (!active || this.activeTab !== active) return;
+    active.piFailure = undefined;
+    active.piCancelled = false;
 
     const isZh = this.plugin.settings.language === "zh";
 
@@ -8100,7 +8106,7 @@ export class PiAgentView extends ItemView {
     path.reverse();
     const messages: any[] = [];
     for (const entry of path) this.appendPiHistoryEntry(messages, entry);
-    return { messages, activeEntryCount: path.length };
+    return { messages: this.filterPiHistoryMessages(messages), activeEntryCount: path.length };
   }
 
   /**
@@ -8179,7 +8185,7 @@ export class PiAgentView extends ItemView {
       let treeEntryCount = 0;
       let total = 0;
       const offsets: Array<{ start: number; end: number; id: string; omitted?: boolean }> = [];
-      const keepLimit = limit > 0 ? limit + 8 : 0;
+      const keepLimit = limit > 0 ? limit + 32 : 0;
 
       while (fileOffset < stat.size) {
         const toRead = Math.min(chunkBuf.length, stat.size - fileOffset);
@@ -8210,8 +8216,27 @@ export class PiAgentView extends ItemView {
           const entryId = idMatch?.[1] ?? "";
           if (entryType === "context_edit" && /"replacement"\s*:\s*null/.test(head)) {
             const previous = offsets.at(-1);
-            if (previous && previous.id === head.match(/"targetId"\s*:\s*"([^"]+)"/)?.[1]) {
-              previous.omitted = true;
+            const targetId = head.match(/"targetId"\s*:\s*"([^"]+)"/)?.[1];
+            if (previous && !previous.omitted && previous.id === targetId) {
+              const prevLen = previous.end - previous.start;
+              let isErrorAttempt = false;
+              if (prevLen > 0 && prevLen <= 65536) {
+                try {
+                  const prevBuf = Buffer.allocUnsafe(prevLen);
+                  const readLen = readSync(fd, prevBuf, 0, prevLen, previous.start);
+                  if (readLen > 0) {
+                    const prevEntry = JSON.parse(prevBuf.subarray(0, readLen).toString("utf8")) as SessionEntry;
+                    isErrorAttempt = prevEntry?.type === "message" && prevEntry.message?.stopReason === "error";
+                  }
+                } catch {
+                  isErrorAttempt = false;
+                }
+              }
+              if (isErrorAttempt) {
+                previous.omitted = true;
+                offsets.pop();
+                total = Math.max(0, total - 1);
+              }
             }
           }
           if (requireLinear) {
@@ -8273,8 +8298,9 @@ export class PiAgentView extends ItemView {
         }
       }
 
-      const messages = limit > 0 ? parsed.slice(-limit) : parsed;
-      return { messages, total, isLinear: true };
+      const filtered = this.filterPiHistoryMessages(parsed);
+      const messages = limit > 0 ? filtered.slice(-limit) : filtered;
+      return { messages, total: Math.max(total, filtered.length), isLinear: true };
     } catch {
       return null;
     } finally {
@@ -8335,8 +8361,9 @@ export class PiAgentView extends ItemView {
           // skip malformed
         }
       }
-      const total = messageLines.length;
-      const messages = limit > 0 ? messageLines.slice(-limit) : messageLines;
+      const filtered = this.filterPiHistoryMessages(messageLines);
+      const total = filtered.length;
+      const messages = limit > 0 ? filtered.slice(-limit) : filtered;
       return { messages, total, truncated: useTail };
     } catch (err) {
       console.warn("[pi-agent] readLastMessagesFromFile failed:", err);
@@ -8354,6 +8381,11 @@ export class PiAgentView extends ItemView {
     const client = this.client;
     if (!tab || !client) return;
     tab.historySnapshot = undefined;
+    tab.piFailure = undefined;
+    tab.piCancelled = false;
+    tab.activityNotice = undefined;
+    this.renderTabs();
+    this.renderActiveTabRuntimeStatus();
 
     this.forkMessagesByEntryId.clear();
     const scopeVersion = ++this.forkScopeVersion;
@@ -9333,6 +9365,8 @@ export class PiAgentView extends ItemView {
     tab.historySnapshot = undefined;
     tab.piModelMeta = null;
     tab.activityNotice = undefined;
+    tab.piFailure = undefined;
+    tab.piCancelled = false;
     tab.smartReviewOriginalGoal = null;
     tab.smartReviewContinues = 0;
 
@@ -9659,6 +9693,18 @@ export class PiAgentView extends ItemView {
     if (loadedDshPage) this.historyPrependInsertIndex = this.renderedMessages.length;
     try {
       this.renderHistoryMessages(messages, Boolean(loadedDshPage), !tab.isStreaming);
+      if (!loadedDshPage && !tab.isStreaming && tab.piFailure && client.engine === "pi") {
+        const lastRendered = this.renderedMessages.at(-1);
+        if (!lastRendered?.contentEl?.querySelector(".pi-agent-error-block")) {
+          const reply = this.addMessage("assistant", "");
+          const block = reply.contentEl.createDiv("pi-agent-error-block");
+          block.createSpan({ text: tab.piFailure });
+          const lastMsg = messages.at(-1);
+          if (lastMsg?.role === "user") {
+            this.addPiRetryButton(block, lastMsg as PiHistoryMessage, reply);
+          }
+        }
+      }
     } finally {
       if (loadedDshPage) this.historyPrependInsertIndex = 0;
     }
@@ -9839,15 +9885,35 @@ export class PiAgentView extends ItemView {
     return zh ? "⚠️ Pi 未能完成本轮请求。" : "⚠️ Pi could not complete this turn.";
   }
 
+  private filterPiHistoryMessages(messages: any[]): any[] {
+    const out: any[] = [];
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
+      if (msg?.omittedAttempt) continue;
+      const next = messages[i + 1];
+      if (
+        msg?.role === "assistant" &&
+        msg?.stopReason === "error" &&
+        !msg?.content?.length &&
+        next?.role === "assistant"
+      ) {
+        continue;
+      }
+      out.push(msg);
+    }
+    return out;
+  }
+
   private renderHistoryMessages(messages: any[], prependHistory = false, allowRetry = false, nextPage?: any): void {
     const pi = (this.activeTab?.engine ?? "pi") === "pi";
     let previousUser: PiHistoryMessage | undefined;
     for (let i = 0; i < messages.length; i++) {
       const msg = messages[i];
+      if (pi && msg.omittedAttempt) continue;
       const failed = pi && msg.role === "assistant" && msg.stopReason === "error";
       const next = messages[i + 1] ?? nextPage;
       // Pi persists each attempt. Hide empty attempts superseded by a later reply.
-      if (failed && !msg.content?.length && (msg.omittedAttempt || next?.role === "assistant")) continue;
+      if (failed && !msg.content?.length && next?.role === "assistant") continue;
       const retryUser = failed && allowRetry && !prependHistory && !next && !msg.content?.length
         ? previousUser : undefined;
       this.renderMessageFromHistory(msg, { prependHistory, retryUser });
@@ -9895,13 +9961,20 @@ export class PiAgentView extends ItemView {
         feedback.setText(zh ? "Pi 已断开，请重新打开此会话后重试。" : "Pi disconnected. Reopen this session to retry.");
         return;
       }
+      const promptBody = prompt.replace(/^System instruction for this Pimate turn:\n[\s\S]*?\n\nUser request:\n/, "");
+      const userGoal = this.stripRecentContextGuard(promptBody).trim() || prompt;
       feedback.setText(zh ? "正在重试…" : "Retrying…");
       button.disabled = true;
-      tab.sendsInFlight = 1;
+      tab.sendsInFlight = (tab.sendsInFlight || 0) + 1;
+      tab.pendingUserImages = images.map(image => ({ data: image.data, mimeType: image.mimeType }));
+      tab.smartReviewContinues = 0;
+      tab.smartReviewOriginalGoal = userGoal;
       try {
         const result = await client.prompt(prompt, { images: images.length ? images : undefined });
         if (!result.success) throw new Error("Pi rejected prompt");
       } catch {
+        tab.pendingUserImages = [];
+        tab.smartReviewOriginalGoal = null;
         button.disabled = false;
         feedback.setText(zh ? "Pi 重试失败，请检查连接后再试。" : "Pi retry failed. Check your connection.");
       } finally {

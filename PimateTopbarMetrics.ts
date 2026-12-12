@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as https from "https";
+import type { requestUrl } from "obsidian";
 import type { AgyDirectQuotaStatus } from "./AgyAccounts";
 
 export interface TopbarQuotaBadge {
@@ -43,6 +44,7 @@ interface CachedPiQuotaEntry {
 }
 
 const piQuotaMemCache = new Map<string, CachedPiQuotaEntry>();
+const inFlightPiQuotaRequests = new Map<string, Promise<TopbarQuotaBadge | null>>();
 let piDiskCacheLoaded = false;
 
 function isTestProcess(): boolean {
@@ -209,6 +211,12 @@ export function extractAgyTopbarQuotaBadge(
   };
 }
 
+let topbarRequestUrl: typeof requestUrl | undefined;
+
+export function configureTopbarMetricsNetwork(request: typeof requestUrl): void {
+  topbarRequestUrl = request;
+}
+
 async function fetchJsonGet(
   urlStr: string,
   headers: Record<string, string>,
@@ -224,6 +232,24 @@ async function fetchJsonGet(
       /* ignore */
     }
     return { ok: res.ok, status: res.status, json };
+  }
+
+  if (topbarRequestUrl) {
+    let timer: ReturnType<typeof setTimeout>;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timeout: ${new URL(urlStr).hostname}`)), 6000);
+    });
+    const res = await Promise.race([
+      topbarRequestUrl({ url: urlStr, method: "GET", headers, throw: false }),
+      deadline,
+    ]).finally(() => clearTimeout(timer));
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = JSON.parse(res.text) as Record<string, unknown>;
+    } catch {
+      /* ignore */
+    }
+    return { ok: res.status >= 200 && res.status < 300, status: res.status, json };
   }
 
   return new Promise((resolve, reject) => {
@@ -279,10 +305,17 @@ export async function resolvePiProviderQuota(
     if (now - cached.fetchedAt < staleMs) return cached.badge;
   }
 
-  if (isTestProcess() && !options.fetchFn) {
+  if (isTestProcess() && !options.fetchFn && !topbarRequestUrl) {
     return cached?.badge || null;
   }
 
+  const inFlightKey = `${key}\u0000${options.authPath || ""}\u0000${options.homeDir || ""}`;
+  if (!options.force) {
+    const existing = inFlightPiQuotaRequests.get(inFlightKey);
+    if (existing) return existing;
+  }
+
+  const pending = (async (): Promise<TopbarQuotaBadge | null> => {
   let authData: Record<string, Record<string, unknown>> = {};
   try {
     const authPath = getPiAuthPath(options);
@@ -420,5 +453,15 @@ export async function resolvePiProviderQuota(
       backoffUntil: now + 120_000,
     });
     return cached?.badge || null;
+  }
+  })();
+
+  inFlightPiQuotaRequests.set(inFlightKey, pending);
+  try {
+    return await pending;
+  } finally {
+    if (inFlightPiQuotaRequests.get(inFlightKey) === pending) {
+      inFlightPiQuotaRequests.delete(inFlightKey);
+    }
   }
 }

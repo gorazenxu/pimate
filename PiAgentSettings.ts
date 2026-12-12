@@ -5,6 +5,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { runSkillsCommand } from "./SkillsCommand";
+import { applyPiSystemProxy } from "./PiSystemProxy";
 import { updatePiAuthFile } from "./PiAuthFile";
 import { updatePiModelsFile } from "./PiModelsFile";
 import {
@@ -503,18 +504,33 @@ export class PiAgentSettingTab extends PluginSettingTab {
     return list;
   }
 
+  private async buildSkillsCommandEnv(cwd?: string): Promise<NodeJS.ProcessEnv> {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    await applyPiSystemProxy(env, cwd || process.cwd());
+    if (env.HTTPS_PROXY && !env.npm_config_https_proxy && !env.NPM_CONFIG_HTTPS_PROXY) {
+      env.npm_config_https_proxy = env.HTTPS_PROXY;
+    }
+    return env;
+  }
+
   // 异步命令执行安装技能
   private installSkill(pkgName: string, scope: "global" | "project", callback: (err: string | null, output: string) => void): void {
     const adapter = this.app.vault.adapter as any;
     const basePath = adapter.basePath || "";
     const isGlobal = scope === "global";
-    runSkillsCommand("add", pkgName, { cwd: basePath || undefined, global: isGlobal }, (error, stdout, stderr) => {
-      if (error) {
-        callback(stderr.trim() || error.message || "安装失败", stdout + stderr);
-      } else {
-        callback(null, stdout);
-      }
-    });
+    void this.buildSkillsCommandEnv(basePath || undefined)
+      .then((env) => {
+        runSkillsCommand("add", pkgName, { cwd: basePath || undefined, global: isGlobal, env }, (error, stdout, stderr) => {
+          if (error) {
+            callback(stderr.trim() || error.message || "安装失败", stdout + stderr);
+          } else {
+            callback(null, stdout);
+          }
+        });
+      })
+      .catch((err) => {
+        callback(err instanceof Error ? err.message : String(err), "");
+      });
   }
 
   // 异步在线/本地查询技能
@@ -538,8 +554,9 @@ export class PiAgentSettingTab extends PluginSettingTab {
       });
     } catch (e) {
       console.warn("skills.sh search failed, falling back to local search:", e);
+      const env = await this.buildSkillsCommandEnv();
       return new Promise((resolve) => {
-        runSkillsCommand("find", query, {}, (err, stdout, stderr) => {
+        runSkillsCommand("find", query, { env }, (err, stdout, stderr) => {
           if (err) {
             new Notice(this.plugin.settings.language === "zh"
               ? "技能搜索失败或超时，请稍后重试。"

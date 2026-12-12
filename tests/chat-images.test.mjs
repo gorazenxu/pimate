@@ -319,13 +319,14 @@ test("Pi collapses failed attempts and retries only the last prompt in its origi
   assert.deepEqual(sent, []);
   await Promise.all([button.onclick(), button.onclick()]);
   assert.deepEqual(sent, ["retry me"]);
+  assert.equal(tab.smartReviewOriginalGoal, "retry me");
 });
 
-test("Pi does not restore a failure retracted before a cancelled retry", () => {
+test("Pi does not restore a failure retracted before a cancelled retry, even with partial content", () => {
   const { v } = view();
   const messages = [];
   v.appendPiHistoryEntry(messages, { type: "message", id: "m1",
-    message: { role: "assistant", content: [], stopReason: "error" } });
+    message: { role: "assistant", content: [{ type: "text", text: "partial draft" }], stopReason: "error" } });
   v.appendPiHistoryEntry(messages, { type: "context_edit", targetId: "m1", replacement: null });
   v.renderHistoryMessages(messages);
   assert.equal(v.renderedMessages.length, 0);
