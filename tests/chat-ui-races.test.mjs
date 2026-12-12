@@ -1516,3 +1516,19 @@ test("linear Pi >256KB session skips get_entries RPC while branched session fall
   assert.equal(branchRpcCalls, 1, "branched Pi file must fall back to get_entries");
   assert.equal(v2.renderedMessages.at(-1).entryId, "b-5");
 });
+
+test("Pi stops smart review on failure or cancellation, but permits a recovered turn", () => {
+  for (const outcome of ["failure", "cancelled", "success"]) {
+    const { v, tab } = view({ engine: "pi" });
+    tab.smartReviewOriginalGoal = "current goal";
+    v.recordTabRuntimeState(tab, { type: "agent_start" });
+    v.recordTabRuntimeState(tab, { type: "message_end",
+      message: { role: "assistant", stopReason: "error", errorMessage: "ETIMEDOUT" } });
+    v.recordTabRuntimeState(tab, { type: "auto_retry_end", success: outcome === "success",
+      finalError: outcome === "cancelled" ? "Retry cancelled" : undefined });
+    v.recordTabRuntimeState(tab, { type: "agent_settled" });
+    assert.equal(tab.smartReviewOriginalGoal, outcome === "success" ? "current goal" : null);
+    assert.equal(tab.activityNotice, outcome === "failure" ? "error" : undefined);
+    assert.equal(Boolean(tab.piFailure), outcome === "failure");
+  }
+});

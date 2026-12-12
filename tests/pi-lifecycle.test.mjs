@@ -11,6 +11,7 @@ const bundle = await build({ entryPoints: [`${root}PiAgentClient.ts`], bundle: t
   write: false, platform: "node", format: "cjs", external: ["child_process"] });
 const children = [];
 let replyToStartup = true;
+let holdProxyLookup;
 class Child extends EventEmitter {
   stdout = new EventEmitter(); stderr = new EventEmitter(); stdin = new EventEmitter();
   killed = false; exitCode = null; signalCode = null; signals = []; writes = [];
@@ -30,6 +31,12 @@ const compiled = new Module(`${root}pi-lifecycle-test.cjs`);
 compiled.paths = Module._nodeModulePaths(root);
 const originalRequire = compiled.require.bind(compiled);
 compiled.require = name => name === "child_process" ? { ...childProcess,
+  execFile: (file, args, options, done) => {
+    assert.equal(file, "/usr/sbin/scutil");
+    assert.deepEqual(args, ["--proxy"]);
+    if (holdProxyLookup) holdProxyLookup(done);
+    else done(null, "HTTPSEnable : 0");
+  },
   spawn: (executable, args, options) => {
     const child = new Child();
     child.spawnExecutable = executable;
@@ -285,4 +292,39 @@ test("oversized partial Pi RPC output releases buffers and rejects outstanding r
   assert.equal(c.pendingChunkChars, 0);
   assert.equal(c.pendingChunks.length, 0);
   assert.equal(c.isRunning(), false);
+});
+
+test("Pi only accepts fixed local HTTPS proxies, with validated ports", async () => {
+  const proxyModule = await build({ entryPoints: [root + "PiSystemProxy.ts"], bundle: true,
+    write: false, platform: "node", format: "cjs" });
+  const compiledProxy = new Module(root + "proxy-test.cjs");
+  compiledProxy._compile(proxyModule.outputFiles[0].text, compiledProxy.filename = root + "proxy-test.cjs");
+  const { localHttpsProxy } = compiledProxy.exports;
+  const config = "HTTPSEnable : 1\n HTTPSProxy : 127.0.0.1\n HTTPSPort : 7890";
+  assert.equal(localHttpsProxy(config), "http://127.0.0.1:7890");
+  assert.equal(localHttpsProxy(config.replace("127.0.0.1", "::1")), "http://[::1]:7890");
+  for (const invalid of [config.replace("7890", "65536"), config.replace("127.0.0.1", "remote.test"),
+    config.replace("Enable : 1", "Enable : 0"), config + "\nProxyAutoConfigEnable : 1"]) {
+    assert.equal(localHttpsProxy(invalid), undefined);
+  }
+});
+
+test("destroy during system proxy lookup prevents a late Pi launch", {
+  skip: process.platform !== "darwin" || !!process.env.PI_CODING_AGENT_DIR ||
+    Object.keys(process.env).some(key => /^(https?|all)_proxy$/i.test(key)),
+}, async () => {
+  const c = makeClient();
+  const before = children.length;
+  let finish;
+  holdProxyLookup = done => { finish = done; };
+  try {
+    const started = assert.rejects(c.start(), /destroyed/i);
+    await tick();
+    const closed = c.destroy();
+    finish(null, "HTTPSEnable : 0");
+    await Promise.all([started, closed]);
+    assert.equal(children.length, before);
+  } finally {
+    holdProxyLookup = undefined;
+  }
 });

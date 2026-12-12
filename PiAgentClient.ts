@@ -3,6 +3,7 @@ import { StringDecoder } from "string_decoder";
 import { EventEmitter } from "events";
 import * as path from "path";
 import * as fs from "fs";
+import { applyPiSystemProxy } from "./PiSystemProxy";
 import { inspectAgentCli, type AgentCliInstallation } from "./AgentCliInstallation";
 import {
   isPiCommandFromPath,
@@ -497,6 +498,11 @@ export class PiAgentClient extends EventEmitter {
       string,
       string
     >;
+    if (this.engine === "pi") {
+      await applyPiSystemProxy(env, this.options.cwd || process.cwd());
+      if (this.destroyed) throw new Error("Client destroyed");
+      if (generation !== this.processGeneration) throw new Error("Pi startup cancelled");
+    }
     const trimmedKey = this.options.apiKey?.trim();
     if (trimmedKey && !trimmedKey.startsWith("!")) {
       // Set common API key env vars based on provider

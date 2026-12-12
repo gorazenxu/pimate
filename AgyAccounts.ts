@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as http from "http";
-import * as https from "https";
+import type { requestUrl } from "obsidian";
 import * as crypto from "crypto";
 import { execFileSync, spawn, spawnSync } from "child_process";
 
@@ -579,56 +579,74 @@ export function resolveAgyOAuthConfigs(options: AgyAccountsOptions = {}): AgyOAu
   return [];
 }
 
+let agyRequestUrl: typeof requestUrl | undefined;
+
+export function configureAgyAccountNetwork(request: typeof requestUrl): void {
+  agyRequestUrl = request;
+}
+
+// requestUrl has no abort signal. Briefly coalesce retries after a timeout,
+// then let a new request take over even if the transport never settles.
+const pendingAccountRequests = new Map<string, Promise<{ status: number; text: string }>>();
+const MAX_ACCOUNT_REQUESTS = 8;
+
+function requestAccountData(
+  url: string,
+  init: { method?: string; headers?: Record<string, string>; body?: string; timeoutMs?: number }
+): Promise<{ status: number; text: string }> {
+  if (!agyRequestUrl) throw new Error("AGY account network is unavailable");
+  const key = crypto.createHash("sha256").update(JSON.stringify([url, init])).digest("hex");
+  const pending = pendingAccountRequests.get(key);
+  if (pending) return pending;
+  if (pendingAccountRequests.size >= MAX_ACCOUNT_REQUESTS) {
+    throw new Error("AGY network busy. Try again later.");
+  }
+  let deadlineTimer: ReturnType<typeof setTimeout>;
+  let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  const release = () => {
+    if (pendingAccountRequests.get(key) === result) pendingAccountRequests.delete(key);
+  };
+  const request = agyRequestUrl({
+    url, method: init.method || "GET", headers: init.headers, body: init.body, throw: false,
+  }).finally(() => {
+    clearTimeout(recoveryTimer);
+    release();
+  });
+  const deadline = new Promise<never>((_, reject) => {
+    deadlineTimer = setTimeout(() => {
+      recoveryTimer = setTimeout(release, 5000);
+      reject(new Error(`Request timeout: ${new URL(url).hostname}`));
+    }, init.timeoutMs ?? 15000);
+  });
+  const result = Promise.race([request, deadline]).finally(() => clearTimeout(deadlineTimer));
+  pendingAccountRequests.set(key, result);
+  return result;
+}
+
 async function httpJsonRequest(
   urlStr: string,
   init: { method?: string; headers?: Record<string, string>; body?: string; timeoutMs?: number },
   customFetch?: typeof fetch
 ): Promise<{ ok: boolean; status: number; json: Record<string, unknown> | null; text: string }> {
+  let status: number;
+  let text: string;
   if (customFetch) {
-    const res = await customFetch(urlStr, init);
-    const text = await res.text();
-    let json: Record<string, unknown> | null = null;
-    try {
-      json = JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      /* ignore */
-    }
-    return { ok: res.ok, status: res.status, json, text };
+    const response = await customFetch(urlStr, init);
+    status = response.status;
+    text = await response.text();
+  } else {
+    const response = await requestAccountData(urlStr, init);
+    status = response.status;
+    text = response.text;
   }
 
-  return new Promise((resolve, reject) => {
-    const u = new URL(urlStr);
-    const mod = u.protocol === "https:" ? https : http;
-    const req = mod.request(
-      u,
-      {
-        method: init.method || "GET",
-        headers: init.headers || {},
-        timeout: init.timeoutMs || 15000,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          let json: Record<string, unknown> | null = null;
-          try {
-            json = JSON.parse(text) as Record<string, unknown>;
-          } catch {
-            /* ignore */
-          }
-          const status = res.statusCode || 0;
-          resolve({ ok: status >= 200 && status < 300, status, json, text });
-        });
-      }
-    );
-    req.on("timeout", () => {
-      req.destroy(new Error(`Request timeout: ${u.hostname}`));
-    });
-    req.on("error", reject);
-    if (init.body) req.write(init.body);
-    req.end();
-  });
+  let json: Record<string, unknown> | null = null;
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    // Some HTTP errors return a plain text response.
+  }
+  return { ok: status >= 200 && status < 300, status, json, text };
 }
 
 function openBrowserUrl(targetUrl: string, customOpen?: (url: string) => void | Promise<void>): void {
@@ -1539,6 +1557,9 @@ export async function refreshAgyAccountQuota(
     const q = await fetchQuotaSnapshot(fresh.accessToken, options);
     const latestStore = loadAgyAccountsStore(options);
     if (!latestStore.accounts[email]) return { ok: false, error: `未找到账号 ${email}`, store: latestStore };
+    if (latestStore.accounts[email].refreshToken !== acc.refreshToken) {
+      return { ok: false, email, error: "账号凭据已变更，请重新刷新", store: latestStore };
+    }
     latestStore.accounts[email] = {
       ...latestStore.accounts[email],
       accessToken: fresh.accessToken,
@@ -1554,6 +1575,21 @@ export async function refreshAgyAccountQuota(
   } catch (e) {
     return { ok: false, email, error: e instanceof Error ? e.message : String(e), store };
   }
+}
+
+async function refreshQuotaBatch(emails: string[], options: AgyAccountsOptions) {
+  let index = 0;
+  let okCount = 0;
+  let lastError: string | undefined;
+  async function worker() {
+    while (index < emails.length) {
+      const result = await refreshAgyAccountQuota(emails[index++], options);
+      if (result.ok) okCount++;
+      else lastError = result.error;
+    }
+  }
+  await Promise.all([worker(), worker()]);
+  return { okCount, lastError };
 }
 
 let consecutiveAutoRefreshErrors = 0;
@@ -1599,13 +1635,8 @@ export async function refreshStaleAgyAccountQuotas(
     if (!staleEmails.length) {
       return { ok: true, refreshedCount: 0, skippedCount, store };
     }
-    let refreshedCount = 0;
-    let hadError = false;
-    for (const email of staleEmails) {
-      const res = await refreshAgyAccountQuota(email, options);
-      if (res.ok) refreshedCount++;
-      else hadError = true;
-    }
+    const { okCount: refreshedCount } = await refreshQuotaBatch(staleEmails, options);
+    const hadError = refreshedCount < staleEmails.length;
     if (hadError && refreshedCount === 0) {
       consecutiveAutoRefreshErrors++;
       if (consecutiveAutoRefreshErrors >= 2) {
@@ -1631,13 +1662,7 @@ export async function refreshAllAgyAccountQuotas(options: AgyAccountsOptions = {
   const store = loadAgyAccountsStore(options);
   const emails = Object.keys(store.accounts);
   if (!emails.length) return { ok: true, message: "暂无已登记账号", store };
-  let okCount = 0;
-  let lastError: string | undefined;
-  for (const email of emails) {
-    const res = await refreshAgyAccountQuota(email, options);
-    if (res.ok) okCount++;
-    else lastError = res.error;
-  }
+  const { okCount, lastError } = await refreshQuotaBatch(emails, options);
   if (okCount > 0) {
     consecutiveAutoRefreshErrors = 0;
     autoRefreshBackoffUntilMs = 0;
@@ -1652,8 +1677,16 @@ export async function refreshAllAgyAccountQuotas(options: AgyAccountsOptions = {
 }
 
 export async function switchAgyAccount(targetEmail: string, options: AgyAccountsOptions = {}): Promise<AgyActionResult> {
+  return switchWithFreshCredentials(targetEmail, options);
+}
+
+async function switchWithFreshCredentials(
+  targetEmail: string,
+  options: AgyAccountsOptions,
+  canCommit?: (store: AgyAccountsStore) => boolean
+): Promise<AgyActionResult & { superseded?: boolean }> {
   const email = normalizeEmail(targetEmail);
-  const store = loadAgyAccountsStore(options);
+  let store = loadAgyAccountsStore(options);
   const acc = store.accounts[email];
   if (!acc) return { ok: false, error: `未找到账号 ${email}`, store };
 
@@ -1663,6 +1696,17 @@ export async function switchAgyAccount(targetEmail: string, options: AgyAccounts
   } catch (e) {
     return { ok: false, error: `刷新 ${email} 凭据失败: ${e instanceof Error ? e.message : String(e)}`, store };
   }
+
+  // Re-read after OAuth: another vault may have changed accounts or settings.
+  store = loadAgyAccountsStore(options);
+  const latest = store.accounts[email];
+  if (!latest || latest.refreshToken !== acc.refreshToken || (canCommit && !canCommit(store))) {
+    return { ok: false, superseded: true, error: "账号状态已变更，本次切换已取消", store };
+  }
+  fresh = fresh === acc ? latest : {
+    ...latest, accessToken: fresh.accessToken, expiresAt: fresh.expiresAt, idToken: fresh.idToken,
+    updatedAtMs: fresh.updatedAtMs,
+  };
 
   const paths = getAgyPaths(options);
   const expiryMs = Date.parse(fresh.expiresAt);
@@ -1958,25 +2002,39 @@ export async function evaluateAgyAutoSwitch(
   if (!otherEmails.length) {
     return { switched: false, skippedReason: "no_candidates", store };
   }
-  for (const candEmail of otherEmails) {
-    if (isAgyAccountQuotaStale(store.accounts[candEmail], nowMs)) {
-      await refreshAgyAccountQuota(candEmail, options).catch(() => { /* best-effort */ });
-    }
-  }
-  store = loadAgyAccountsStore(options);
+  const stale = otherEmails.filter(email => isAgyAccountQuotaStale(store.accounts[email], nowMs));
+  if (isAgyAccountQuotaStale(activeAcc, nowMs)) stale.unshift(activeEmail);
+  if (stale.length) await refreshQuotaBatch(stale, options);
 
-  let bestEmail = "";
-  let bestVal = -1;
-  for (const candEmail of Object.keys(store.accounts)) {
-    if (candEmail === activeEmail) continue;
-    const cand = store.accounts[candEmail];
-    if (!cand?.refreshToken) continue;
-    const val = cand.quota?.[cfg.target];
-    if (typeof val === "number" && Number.isFinite(val) && val > cfg.thresholdPct && val > bestVal) {
-      bestVal = val;
-      bestEmail = candEmail;
-    }
+  const decisionTime = () => options.nowMs ?? Date.now();
+  function stillEligible(latest: AgyAccountsStore): boolean {
+    const current = normalizeAutoSwitchConfig(latest.autoSwitch);
+    const account = latest.accounts[activeEmail];
+    const value = account?.quota?.[cfg.target];
+    return current.enabled && current.target === cfg.target && current.thresholdPct === cfg.thresholdPct &&
+      current.cooldownSec === cfg.cooldownSec && current.lastSwitchAtMs === cfg.lastSwitchAtMs &&
+      latest.activeEmail === activeEmail && !isAgyAccountQuotaStale(account, decisionTime()) &&
+      typeof value === "number" && Number.isFinite(value) && value <= cfg.thresholdPct &&
+      resolveActiveAgyAccountEmail(options, true) === activeEmail;
   }
+
+  function bestBackup(latest: AgyAccountsStore): string {
+    let best = "";
+    let highest = cfg.thresholdPct;
+    for (const [email, candidate] of Object.entries(latest.accounts)) {
+      if (email === activeEmail || !candidate.refreshToken || isAgyAccountQuotaStale(candidate, decisionTime())) continue;
+      const value = candidate.quota?.[cfg.target];
+      if (typeof value === "number" && Number.isFinite(value) && value > highest) {
+        best = email;
+        highest = value;
+      }
+    }
+    return best;
+  }
+
+  store = loadAgyAccountsStore(options);
+  if (!stillEligible(store)) return { switched: false, skippedReason: "state_changed", store };
+  const bestEmail = bestBackup(store);
 
   if (!bestEmail) {
     const errMsg = "当前额度已低于阈值，但暂无余量充足的备用账号";
@@ -1988,21 +2046,26 @@ export async function evaluateAgyAutoSwitch(
     return { switched: false, skippedReason: "no_eligible_candidate", error: errMsg, store };
   }
 
-  const swRes = await switchAgyAccount(bestEmail, options);
+  const swRes = await switchWithFreshCredentials(bestEmail, options,
+    latest => stillEligible(latest) && bestBackup(latest) === bestEmail);
   const nextStore = loadAgyAccountsStore(options);
+  if (swRes.superseded || (!swRes.ok && !stillEligible(nextStore))) {
+    return { switched: false, skippedReason: "state_changed", store: nextStore };
+  }
   if (!swRes.ok) {
     nextStore.autoSwitch = {
-      ...cfg,
+      ...normalizeAutoSwitchConfig(nextStore.autoSwitch),
       lastResult: { ok: false, fromEmail: activeEmail, toEmail: bestEmail, atMs: nowMs, error: swRes.error || "自动切号失败" },
     };
     saveAgyAccountsStore(nextStore, options);
     return { switched: false, skippedReason: "switch_failed", error: swRes.error, store: nextStore };
   }
 
+  const bestVal = swRes.store?.accounts[bestEmail]?.quota?.[cfg.target];
   const okMsg = `已自动从 ${activeEmail} 切换至 ${bestEmail}（${cfg.target} 余量 ${bestVal}%）`;
   nextStore.autoSwitch = {
-    ...cfg,
-    lastSwitchAtMs: nowMs,
+    ...normalizeAutoSwitchConfig(nextStore.autoSwitch),
+    lastSwitchAtMs: decisionTime(),
     lastResult: { ok: true, fromEmail: activeEmail, toEmail: bestEmail, atMs: nowMs, message: okMsg },
   };
   saveAgyAccountsStore(nextStore, options);

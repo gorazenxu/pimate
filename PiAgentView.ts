@@ -47,6 +47,7 @@ import {
   type RpcEvent,
   type AssistantMessageEvent,
   type MessageContent,
+  type Message as PiHistoryMessage,
   type ForkMessage,
   type SessionEntry,
   type PiModel as PiModelFromClient,
@@ -209,6 +210,9 @@ interface ChatTab {
   client: AgentClient | null;
   isStreaming: boolean;
   activityNotice?: "completed" | "error";
+  piFailure?: string;
+  piCancelled?: boolean;
+  reviewGeneration?: number;
   queueCount?: number;
   pendingUIRequests?: Array<{ event: RpcEvent; client: AgentClient }>;
   steeringCount?: number;
@@ -1438,7 +1442,7 @@ export class PiAgentView extends ItemView {
       this.historyShownCount = messages.length;
       this.historyTotalCount = snapshot.total;
       this.historyHasMoreRemote = tab.engine === "antigravity" && Boolean(snapshot.partialHistory);
-      for (const message of messages) this.renderMessageFromHistory(message);
+      this.renderHistoryMessages(messages, false, !tab.isStreaming);
       this.renderHistoryBanner();
       this.scrollToBottom(true, true);
       this.updateButtons();
@@ -1458,7 +1462,7 @@ export class PiAgentView extends ItemView {
           this.historyShownCount = preview.messages.length;
           this.historyTotalCount = preview.messages.length;
           this.historyHasMoreRemote = preview.hasMore;
-          for (const message of preview.messages) this.renderMessageFromHistory(message);
+          this.renderHistoryMessages(preview.messages);
           this.renderHistoryBanner();
           this.scrollToBottom(true, true);
           showedLocalPreview = true;
@@ -1476,7 +1480,7 @@ export class PiAgentView extends ItemView {
           this.historyShownCount = preview.messages.length;
           this.historyTotalCount = preview.total;
           this.historyHasMoreRemote = Boolean(preview.truncated);
-          for (const message of preview.messages) this.renderMessageFromHistory(message);
+          this.renderHistoryMessages(preview.messages);
           this.renderHistoryBanner();
           this.scrollToBottom(true, true);
           showedLocalPreview = true;
@@ -2334,6 +2338,31 @@ export class PiAgentView extends ItemView {
   }
 
   private recordTabRuntimeState(tab: ChatTab, event: RpcEvent): void {
+    if (event.type === "agent_start") tab.reviewGeneration = (tab.reviewGeneration ?? 0) + 1;
+    if (tab.client?.engine === "pi") {
+      const msg = event.message as PiHistoryMessage | undefined;
+      if (event.type === "agent_start" || (event.type === "message_start" && msg?.role === "user")) {
+        tab.piFailure = undefined;
+        tab.piCancelled = false;
+      }
+      if (event.type === "message_end" && msg?.role === "assistant") {
+        tab.piCancelled = msg.stopReason === "aborted";
+        tab.piFailure = msg.stopReason === "error" ? this.piFailureText(msg.errorMessage) : undefined;
+      }
+      if (event.type === "auto_retry_end") {
+        tab.piCancelled = event.finalError === "Retry cancelled";
+        if (event.success || tab.piCancelled) tab.piFailure = undefined;
+        else tab.piFailure ??= this.piFailureText(event.finalError);
+      }
+      if (event.type === "agent_settled") {
+        if (event.aborted === true) {
+          tab.piCancelled = true;
+          tab.piFailure = undefined;
+        }
+        if (tab.piFailure || tab.piCancelled) tab.smartReviewOriginalGoal = null;
+        if (tab.piFailure) tab.activityNotice = "error";
+      }
+    }
     switch (event.type) {
       case "agent_start":
         tab.isStreaming = true;
@@ -2351,7 +2380,7 @@ export class PiAgentView extends ItemView {
         break;
       case "message_update": {
         const delta = event.assistantMessageEvent as AssistantMessageEvent | undefined;
-        if (delta?.type === "error" && delta.errorCategory !== "cancelled") {
+        if (tab.client?.engine !== "pi" && delta?.type === "error" && delta.errorCategory !== "cancelled") {
           tab.activityNotice = "error";
           this.renderTabs();
         }
@@ -2437,12 +2466,23 @@ export class PiAgentView extends ItemView {
         this.stopSpeedIndicator();
         this.updateButtons();
         this.renderActiveTabRuntimeStatus();
+        if (tab?.piFailure && tab.client?.engine === "pi" && !this.hardSteerInFlight) {
+          this.setStatus(tab.piFailure, "warning");
+          const last = this.renderedMessages.at(-1);
+          if (!last?.contentEl?.querySelector(".pi-agent-error-block")) {
+            const reply = this.addMessage("assistant", "");
+            reply.contentEl.createDiv("pi-agent-error-block").setText(tab.piFailure);
+            this.scrollToBottom();
+          }
+        }
         // A hard steer immediately follows this settled event with a fresh
         // prompt. Reloading history or starting Smart Review in between would
         // race that replacement prompt and can revive the old direction.
         if (!this.hardSteerInFlight && event.preserveDisplayedMessages !== true) {
           void this.refreshForkMessagesAndReloadHistory();
-          void this.maybeAutoContinueSmartReview(tab || undefined);
+          if (!tab?.piFailure && !tab?.piCancelled && event.aborted !== true) {
+            void this.maybeAutoContinueSmartReview(tab || undefined);
+          }
         }
         break;
 
@@ -2757,6 +2797,8 @@ export class PiAgentView extends ItemView {
         break;
 
       case "error": {
+        // Pi reports the final outcome after retries. An individual attempt can recover.
+        if (this.activeTab?.client?.engine === "pi") break;
         const followBottom = this.captureBottomFollow();
         const message = this.ensureAssistantStreamMessage();
         message.el.removeClass("is-tool-only");
@@ -5053,6 +5095,8 @@ export class PiAgentView extends ItemView {
       return;
     }
 
+    const generation = tab.reviewGeneration;
+    const goal = tab.smartReviewOriginalGoal;
     let result;
     try {
       result = await client.getLastAssistantText();
@@ -5060,7 +5104,8 @@ export class PiAgentView extends ItemView {
       console.warn("[pimate] smart review: failed to fetch last assistant text", err);
       return;
     }
-    if (!this.isCurrentTabClient(tab, client)) return;
+    if (!this.isCurrentTabClient(tab, client) || tab.isStreaming || tab.piCancelled || tab.piFailure ||
+        tab.reviewGeneration !== generation || tab.smartReviewOriginalGoal !== goal) return;
     if (!result.success) return;
     const text = ((result.data as any)?.text as string | null | undefined) ?? "";
     if (!text.trim()) return;
@@ -6510,9 +6555,7 @@ export class PiAgentView extends ItemView {
         this.historyShownCount = preview.messages.length;
         this.historyTotalCount = preview.total;
         this.historyHasMoreRemote = Boolean(preview.truncated);
-        for (const msg of preview.messages) {
-          this.renderMessageFromHistory(msg);
-        }
+        this.renderHistoryMessages(preview.messages);
         this.renderHistoryBanner();
         this.scrollToBottom(true, true);
       }
@@ -7988,6 +8031,18 @@ export class PiAgentView extends ItemView {
     return msg;
   }
 
+  private appendPiHistoryEntry(messages: any[], entry: SessionEntry): void {
+    // Pi retracts a failed attempt before sleeping. A cancellation during
+    // backoff leaves that edit as the last record, without another reply.
+    if (entry.type === "context_edit" && entry.replacement === null) {
+      const last = messages.at(-1);
+      if (last?.entryId === entry.targetId && last?.stopReason === "error") last.omittedAttempt = true;
+      return;
+    }
+    const message = this.sessionEntryToHistoryMessage(entry);
+    if (message) messages.push(message);
+  }
+
   private sessionEntryToHistoryMessage(entry: SessionEntry): any | null {
     if (!entry?.id) return null;
     if (entry.type === "message" && entry.message) {
@@ -8043,9 +8098,8 @@ export class PiAgentView extends ItemView {
     }
 
     path.reverse();
-    const messages = path
-      .map((entry) => this.sessionEntryToHistoryMessage(entry))
-      .filter((message): message is any => !!message);
+    const messages: any[] = [];
+    for (const entry of path) this.appendPiHistoryEntry(messages, entry);
     return { messages, activeEntryCount: path.length };
   }
 
@@ -8124,7 +8178,7 @@ export class PiAgentView extends ItemView {
       let prevTreeId: string | null = null;
       let treeEntryCount = 0;
       let total = 0;
-      const offsets: Array<{ start: number; end: number }> = [];
+      const offsets: Array<{ start: number; end: number; id: string; omitted?: boolean }> = [];
       const keepLimit = limit > 0 ? limit + 8 : 0;
 
       while (fileOffset < stat.size) {
@@ -8154,6 +8208,12 @@ export class PiAgentView extends ItemView {
           const entryType = typeMatch[1];
           const idMatch = head.match(/"id"\s*:\s*"([^"]+)"/);
           const entryId = idMatch?.[1] ?? "";
+          if (entryType === "context_edit" && /"replacement"\s*:\s*null/.test(head)) {
+            const previous = offsets.at(-1);
+            if (previous && previous.id === head.match(/"targetId"\s*:\s*"([^"]+)"/)?.[1]) {
+              previous.omitted = true;
+            }
+          }
           if (requireLinear) {
             if (entryType === "leaf_change" || (entryType !== "session" && !entryId)) {
               return null;
@@ -8184,6 +8244,7 @@ export class PiAgentView extends ItemView {
           ) {
             total++;
             offsets.push({
+              id: entryId,
               start: completeStart,
               end: completeEnd,
             });
@@ -8205,6 +8266,7 @@ export class PiAgentView extends ItemView {
         try {
           const entry = JSON.parse(lineBuf.subarray(0, n).toString("utf8")) as SessionEntry;
           const historyMessage = this.sessionEntryToHistoryMessage(entry);
+          if (historyMessage && range.omitted && historyMessage.stopReason === "error") historyMessage.omittedAttempt = true;
           if (historyMessage) parsed.push(historyMessage);
         } catch {
           if (requireLinear) return null;
@@ -8268,8 +8330,7 @@ export class PiAgentView extends ItemView {
         if (!line.trim()) continue;
         try {
           const entry = JSON.parse(line) as SessionEntry;
-          const historyMessage = this.sessionEntryToHistoryMessage(entry);
-          if (historyMessage) messageLines.push(historyMessage);
+          this.appendPiHistoryEntry(messageLines, entry);
         } catch {
           // skip malformed
         }
@@ -9597,9 +9658,7 @@ export class PiAgentView extends ItemView {
     this.dshHistoryCursor = dshCursor;
     if (loadedDshPage) this.historyPrependInsertIndex = this.renderedMessages.length;
     try {
-      for (const msg of messages) {
-        this.renderMessageFromHistory(msg, loadedDshPage ? { prependHistory: true } : undefined);
-      }
+      this.renderHistoryMessages(messages, Boolean(loadedDshPage), !tab.isStreaming);
     } finally {
       if (loadedDshPage) this.historyPrependInsertIndex = 0;
     }
@@ -9687,9 +9746,7 @@ export class PiAgentView extends ItemView {
     this.historyPrependAnchorEl = this.historyBannerEl?.nextElementSibling as HTMLElement | null;
     this.historyPrependInsertIndex = 0;
     try {
-      for (const msg of newOnes) {
-        this.renderMessageFromHistory(msg, { prependHistory: true });
-      }
+      this.renderHistoryMessages(newOnes, true, false, visibleMessages[newOnes.length]);
     } finally {
       this.historyPrependAnchorEl = null;
       this.historyPrependInsertIndex = 0;
@@ -9770,12 +9827,96 @@ export class PiAgentView extends ItemView {
     message.el.toggleClass("is-tool-only", hasTool && !hasText && !hasThinking);
   }
 
+  private piFailureText(error: unknown): string {
+    const zh = this.plugin.settings.language !== "en";
+    const reason = typeof error === "string" ? error : "";
+    if (/connect timeout|UND_ERR_CONNECT_TIMEOUT|ETIMEDOUT/i.test(reason)) {
+      return zh ? "⚠️ Pi 连接模型超时，请检查网络和代理设置。" : "⚠️ Pi connection timed out. Check your network and proxy.";
+    }
+    if (/401|unauthorized|authentication/i.test(reason)) {
+      return zh ? "⚠️ Pi 模型认证失败，请检查登录状态。" : "⚠️ Pi authentication failed. Check your sign-in.";
+    }
+    return zh ? "⚠️ Pi 未能完成本轮请求。" : "⚠️ Pi could not complete this turn.";
+  }
+
+  private renderHistoryMessages(messages: any[], prependHistory = false, allowRetry = false, nextPage?: any): void {
+    const pi = (this.activeTab?.engine ?? "pi") === "pi";
+    let previousUser: PiHistoryMessage | undefined;
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
+      const failed = pi && msg.role === "assistant" && msg.stopReason === "error";
+      const next = messages[i + 1] ?? nextPage;
+      // Pi persists each attempt. Hide empty attempts superseded by a later reply.
+      if (failed && !msg.content?.length && (msg.omittedAttempt || next?.role === "assistant")) continue;
+      const retryUser = failed && allowRetry && !prependHistory && !next && !msg.content?.length
+        ? previousUser : undefined;
+      this.renderMessageFromHistory(msg, { prependHistory, retryUser });
+      previousUser = msg.role === "user" ? msg : undefined;
+    }
+  }
+
+  private addPiRetryButton(block: HTMLElement, user: PiHistoryMessage, reply: RenderedMessage): void {
+    const tab = this.activeTab;
+    const client = tab?.client;
+    if (!tab || client?.engine !== "pi") return;
+    const parts = Array.isArray(user.content) ? user.content : [];
+    const images = getMessageImages(parts).map(image => ({
+      type: "image", data: image.data!, mimeType: image.mimeType!,
+    }));
+    if (parts.filter(part => part.type !== "text").length !== images.length) return;
+    const raw = typeof user.content === "string" ? user.content : parts.map(part => part.text || "").join("");
+    const prompt = stripPiImageDimensionNotes(raw, images.length);
+    if (!prompt.trim() && !images.length) return;
+    const zh = this.plugin.settings.language !== "en";
+    const sessionId = tab.sessionId;
+    const sessionFile = tab.sessionFile;
+    const generation = tab.reviewGeneration;
+    const button = block.createEl("button", {
+      cls: "pi-agent-error-retry", text: zh ? "↻ 重试本轮" : "↻ Retry this turn",
+    });
+    const feedback = block.createDiv({ attr: { role: "status" } });
+    button.onclick = async () => {
+      if (button.disabled || !button.isConnected || this.viewClosed || this.activeTab !== tab) return;
+      if (tab.client !== client || tab.sessionId !== sessionId || tab.sessionFile !== sessionFile ||
+          tab.reviewGeneration !== generation || this.renderedMessages.at(-1) !== reply) {
+        button.disabled = true;
+        feedback.setText(zh ? "会话已更新，请从最新消息重试。" : "Conversation changed. Retry from the latest message.");
+        return;
+      }
+      if (tab.engineSwitch || tab.reloadInFlight || tab.isCompacting || this.abortInFlight || this.hardSteerInFlight) {
+        feedback.setText(zh ? "会话正在切换或整理，请稍后重试。" : "Session is updating. Try again shortly.");
+        return;
+      }
+      if (tab.isStreaming || tab.sendsInFlight || tab.queueCount) {
+        feedback.setText(zh ? "还有消息正在处理，请等本轮结束后重试。" : "Wait for pending messages to finish.");
+        return;
+      }
+      if (!client.isRunning()) {
+        feedback.setText(zh ? "Pi 已断开，请重新打开此会话后重试。" : "Pi disconnected. Reopen this session to retry.");
+        return;
+      }
+      feedback.setText(zh ? "正在重试…" : "Retrying…");
+      button.disabled = true;
+      tab.sendsInFlight = 1;
+      try {
+        const result = await client.prompt(prompt, { images: images.length ? images : undefined });
+        if (!result.success) throw new Error("Pi rejected prompt");
+      } catch {
+        button.disabled = false;
+        feedback.setText(zh ? "Pi 重试失败，请检查连接后再试。" : "Pi retry failed. Check your connection.");
+      } finally {
+        tab.sendsInFlight--;
+        this.scheduleTabTrim();
+      }
+    };
+  }
+
   /** Render a single message from a history payload (file or RPC). */
   private renderMessageFromHistory(
     msg: any,
-    options: { prependHistory?: boolean } = {}
+    options: { prependHistory?: boolean; retryUser?: PiHistoryMessage } = {}
   ): void {
-    const messageOptions = { ...options, entryId: msg.entryId };
+    const messageOptions = { prependHistory: options.prependHistory, entryId: msg.entryId };
     if (msg.role === "user") {
       const content =
         typeof msg.content === "string"
@@ -9806,7 +9947,8 @@ export class PiAgentView extends ItemView {
       const hasVisibleText = blocks.some((block: any) => block.type === "text" && String(block.text || "").trim());
       const hasVisibleThinking = blocks.some((block: any) => block.type === "thinking" && String(block.thinking || "").trim());
       const hasToolCall = blocks.some((block: any) => block.type === "toolCall");
-      if (!hasVisibleText && !hasVisibleThinking && !hasToolCall) return;
+      const failed = (this.activeTab?.engine ?? "pi") === "pi" && msg.stopReason === "error" && !msg.omittedAttempt;
+      if (!hasVisibleText && !hasVisibleThinking && !hasToolCall && !failed) return;
 
       const rendered = this.addMessage("assistant", "", messageOptions);
       this.currentAssistantMsg = rendered;
@@ -9837,6 +9979,11 @@ export class PiAgentView extends ItemView {
             });
           }
         }
+      }
+      if (failed) {
+        const block = rendered.contentEl.createDiv("pi-agent-error-block");
+        block.createSpan({ text: this.piFailureText(msg.errorMessage) });
+        if (options.retryUser) this.addPiRetryButton(block, options.retryUser, rendered);
       }
       this.finalizeAssistantMessageVisibility(rendered);
       this.currentAssistantMsg = null;

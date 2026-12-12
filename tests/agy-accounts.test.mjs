@@ -468,3 +468,105 @@ test("direct quota refresh never pairs a system email with another OAuth file's 
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test("AGY releases a timed-out OAuth slot and ignores late completion during a retry", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pimate-agy-timeout-"));
+  try {
+    const mod = await loadAgyAccountsModule(dir);
+    const opts = { homeDir: dir, baseDir: path.join(dir, "agy"),
+      oauthClientId: "mock", oauthClientSecret: "mock", writeSystemCred: () => assert.fail("late switch") };
+    const email = "expired@example.com";
+    mod.saveAgyAccountsStore({ version: 1, accounts: {
+      [email]: { email, refreshToken: "expired", expiresAt: new Date(0).toISOString() },
+    } }, opts);
+    let calls = 0, finish;
+    mod.configureAgyAccountNetwork(() => {
+      calls++;
+      return new Promise(resolve => { finish = resolve; });
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const first = mod.switchAgyAccount(email, opts);
+    t.mock.timers.tick(15001);
+    assert.match((await first).error, /Request timeout/);
+    assert.match((await mod.switchAgyAccount(email, opts)).error, /Request timeout/);
+    assert.equal(calls, 1);
+    const late = finish;
+    t.mock.timers.tick(5001);
+    const next = mod.switchAgyAccount(email, opts);
+    assert.equal(calls, 2);
+    late({ status: 200, text: '{"access_token":"late"}' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(mod.loadAgyAccountsStore(opts).accounts[email].accessToken, undefined);
+    const sameRetry = mod.switchAgyAccount(email, opts);
+    assert.equal(calls, 2);
+    finish({ status: 401, text: '{}' });
+    assert.equal((await next).ok, false);
+    assert.equal((await sameRetry).ok, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-switch revalidates the live account, threshold and enabled flag after OAuth", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pimate-switch-race-"));
+  try {
+    const mod = await loadAgyAccountsModule(dir);
+    const a = "current@example.com", b = "backup@example.com";
+    const account = (email, value) => ({ email, refreshToken: email, expiresAt: new Date(0).toISOString(),
+      quota: { gemini5h: value, updatedAtMs: Date.now() } });
+    for (const change of ["disable", "threshold", "manual", "recovered"]) {
+      let live = a, writes = 0;
+      const opts = { baseDir: dir, homeDir: dir, oauthClientId: "mock", oauthClientSecret: "mock",
+        readSystemCred: () => ({ id_token_email: live }),
+        writeSystemCred: () => { writes++; return { ok: true }; },
+        fetchFn: async () => {
+          if (change === "disable") mod.updateAgyAutoSwitchConfig({ enabled: false }, opts);
+          if (change === "threshold") mod.updateAgyAutoSwitchConfig({ thresholdPct: 3 }, opts);
+          if (change === "manual") live = "other@example.com";
+          if (change === "recovered") {
+            const store = mod.loadAgyAccountsStore(opts);
+            store.accounts[a].quota.gemini5h = 99;
+            mod.saveAgyAccountsStore(store, opts);
+          }
+          return { status: 200, text: async () => '{"access_token":"fresh","expires_in":3600}' };
+        } };
+      mod.saveAgyAccountsStore({ version: 1, activeEmail: a, accounts: { [a]: account(a, 5), [b]: account(b, 95) },
+        autoSwitch: { enabled: true, target: "gemini5h", thresholdPct: 10, cooldownSec: 60 } }, opts);
+      const result = await mod.evaluateAgyAutoSwitch(opts);
+      assert.equal(result.skippedReason, "state_changed", change);
+      assert.equal(writes, 0);
+      if (change === "disable") assert.equal(mod.loadAgyAccountsStore(opts).autoSwitch.enabled, false);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AGY quota batch uses two account workers and retains successful results", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pimate-batch-"));
+  try {
+    const mod = await loadAgyAccountsModule(dir);
+    let active = 0, peak = 0;
+    const opts = { baseDir: dir, homeDir: dir, fetchFn: async (url, init) => {
+      if (url.includes("loadCodeAssist")) {
+        peak = Math.max(peak, ++active);
+        await new Promise(resolve => setImmediate(resolve));
+        active--;
+        if (init.headers.Authorization === "Bearer bad") return { status: 401, text: async () => "{}" };
+      }
+      return { status: 200, text: async () => "{}" };
+    } };
+    const accounts = {};
+    for (const name of ["one", "bad", "three", "four"]) {
+      const email = name + "@example.com";
+      accounts[email] = { email, accessToken: name, refreshToken: name, expiresAt: new Date(Date.now()+3600000).toISOString() };
+    }
+    mod.saveAgyAccountsStore({ version: 1, accounts }, opts);
+    const result = await mod.refreshAllAgyAccountQuotas(opts);
+    assert.equal(peak, 2);
+    assert.match(result.message, /3\/4/);
+    assert.equal(Object.values(result.store.accounts).filter(a => a.quota).length, 3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -91,6 +91,7 @@ class Element {
     this.parentElement = null;
   }
   empty() { for (const child of [...this.children]) child.remove(); this.ownText = ""; }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
   querySelectorAll(selector) {
     return this.children.flatMap(child => [
       ...(selector.startsWith(".") ? child.classes.has(selector.slice(1)) : child.tag === selector) ? [child] : [],
@@ -293,4 +294,39 @@ test("extractAgyVaultImagePaths and history restoration safely recover AGY vault
   const imgs = v.renderedMessages[0].el.querySelectorAll("img");
   assert.equal(imgs.length, 1);
   assert.equal(imgs[0].getAttribute("src"), "app://local/999agy对话图片/agy-20261124-1-abc.jpg");
+});
+
+test("Pi collapses failed attempts and retries only the last prompt in its original tab", async () => {
+  const sent = [];
+  const { v, tab } = view({ engine: "pi", isRunning: () => true,
+    prompt: async text => { sent.push(text); return { success: true }; } });
+  v.scheduleTabTrim = () => {};
+  const user = { role: "user", content: "retry me" };
+  const failure = { role: "assistant", content: [], stopReason: "error", errorMessage: "UND_ERR_CONNECT_TIMEOUT" };
+  v.renderHistoryMessages([user, failure, failure, failure, failure], false, true);
+  assert.equal(v.renderedMessages.length, 2);
+  const block = v.chatContainer.querySelector(".pi-agent-error-block");
+  assert.match(block.textContent, /timed out/);
+  const button = block.querySelector("button");
+  button.isConnected = true;
+  v.activeTabId = "other";
+  await button.onclick();
+  v.activeTabId = tab.id;
+  tab.isStreaming = true;
+  await button.onclick();
+  assert.match(block.textContent, /pending messages/);
+  tab.isStreaming = false;
+  assert.deepEqual(sent, []);
+  await Promise.all([button.onclick(), button.onclick()]);
+  assert.deepEqual(sent, ["retry me"]);
+});
+
+test("Pi does not restore a failure retracted before a cancelled retry", () => {
+  const { v } = view();
+  const messages = [];
+  v.appendPiHistoryEntry(messages, { type: "message", id: "m1",
+    message: { role: "assistant", content: [], stopReason: "error" } });
+  v.appendPiHistoryEntry(messages, { type: "context_edit", targetId: "m1", replacement: null });
+  v.renderHistoryMessages(messages);
+  assert.equal(v.renderedMessages.length, 0);
 });
