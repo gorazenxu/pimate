@@ -1016,7 +1016,7 @@ test("AGY effort options exclude off/minimal and reflect per-model xhigh/fixed b
   const orchResult = v.buildThinkingLevelOptions(tab);
   assert.deepEqual(orchResult.options, []);
   assert.match(orchResult.note, /AGY CLI|fixed reasoning budget/);
-  assert.equal(v.getTabEffortDisplayLabel(tab), "Fixed");
+  assert.equal(v.getTabEffortDisplayLabel(tab), "Default");
 
   // Non-reasoning Pi models keep the generic non-configurable note.
   const { v: piView, tab: piTab } = view(null);
@@ -1111,8 +1111,26 @@ test("deriveAgyUsageDeltas keeps pimate-origin multi-turn first observations and
       conversationId: "pimate-conv",
       cwd: "/",
       model: "gemini-4-hydrogen-medium",
-      observedAt: 2000,
+      observedAt: 1200,
+      numTurns: 0,
+      origin: "pimate",
+      cumulative: { input: 0, output: 0, thinking: 0, cacheRead: 0, total: 0 },
+    },
+    {
+      conversationId: "pimate-conv",
+      cwd: "/",
+      model: "gemini-4-hydrogen-medium",
+      observedAt: 1300,
       numTurns: 3,
+      origin: "pimate",
+      cumulative: { input: 510, output: 100, thinking: 20, cacheRead: 0, total: 610 },
+    },
+    {
+      conversationId: "pimate-conv",
+      cwd: "/",
+      model: "gemini-4-hydrogen-medium",
+      observedAt: 2000,
+      numTurns: 4,
       origin: "pimate",
       cumulative: { input: 200, output: 50, thinking: 10, cacheRead: 0, total: 250 },
     },
@@ -1130,8 +1148,9 @@ test("deriveAgyUsageDeltas keeps pimate-origin multi-turn first observations and
   assert.equal(rows[0].baseline, false);
   assert.equal(rows[0].delta.total, 600);
   assert.equal(rows[1].baseline, false);
-  assert.equal(rows[1].delta.total, 250);
-  assert.equal(rows[2].baseline, true);
+  assert.equal(rows[1].delta.total, 10);
+  assert.equal(rows[2].delta.total, 250);
+  assert.equal(rows[3].baseline, true);
 });
 
 test("switching back to an unchanged AGY tab uses historySnapshot and skips loadMessages", async () => {
@@ -1582,4 +1601,32 @@ test("Pi keeps piFailure status and unpersisted error card across status refresh
   assert.equal(tab.piFailure, undefined);
   assert.equal(tab.activityNotice, undefined);
   assert.equal(statusText, "✅ Ready");
+});
+
+test("Orchestrator config keeps explicit default tab isolated and aborts mutation when streaming", async () => {
+  const { v, tab } = view(null);
+  tab.engine = "antigravity";
+  tab.modelId = "gemini-pro-orchestrator-neon";
+  tab.agyOrchestrator = {};
+  v.plugin.settings.agyOrchestratorPlannerEffort = "medium";
+  v.plugin.settings.agyOrchestratorExecutorModel = "gemini-helium";
+  v.plugin.settings.agyOrchestratorExecutorEffort = "high";
+  v.plugin.settings.saveSettings = async () => {};
+  v.plugin.saveSettings = async () => {};
+  v.persistSessionTabs = async () => {};
+  v.renderActiveTabModelAndEffort = () => {};
+
+  // Explicit empty {} on tab must NOT inherit global Helium setting.
+  assert.deepEqual(v.getEffectiveAgyOrchestratorConfig(tab), {});
+  // Uninitialized undefined DOES inherit global default.
+  assert.deepEqual(
+    v.getEffectiveAgyOrchestratorConfig({ ...tab, agyOrchestrator: undefined }),
+    { plannerEffort: "medium", executorModel: "gemini-helium", executorEffort: "high" }
+  );
+
+  // While streaming, updateActiveTabAgyOrchestratorConfig must not mutate tab or settings.
+  tab.isStreaming = true;
+  await v.updateActiveTabAgyOrchestratorConfig({ executorModel: "gemini-4-neon", executorEffort: "low" });
+  assert.deepEqual(tab.agyOrchestrator, {});
+  assert.equal(v.plugin.settings.agyOrchestratorExecutorModel, "gemini-helium");
 });

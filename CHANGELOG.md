@@ -10,6 +10,21 @@ commit 时把对应条目挪到对应版本的 📦 Released 下。
 
 ---
 
+## 📦 v1.2.12
+
+- 修：AGY 切换模型、思考档位或 Orchestrator 规则时改为即时关闭旧空闲子进程（不再同步阻塞等待 6–8 秒重启），并立即关闭模型弹窗；下次发消息时按最终配置启动一次。
+- 修：为 AGY 配置变更增加代际校验（`configGeneration`），防止旧进程晚到的 `init` 事件把刚切回的 `Orchestrator` 模型覆盖回普通模型。
+- 新：补充 `gemini-helium` 的官方标准 API 单价（\$1.50 / \$7.50 / \$0.075 每百万 tokens），用量明细表正常显示参考费用。
+- 新：AGY Orchestrator 会话在用量统计和活动看板中改为流式读取本地 `transcript.jsonl` 的 `PLANNER_RESPONSE` 记录，按实际执行的规划器/执行器子模型（如 Neon / Helium / Hydrogen / Sonnet）拆分 Token 与计价，缺失日志时回退原快照。
+- 新：Antigravity CLI Orchestrator 模式支持按会话配置规划器思考强度（Planner Effort）、执行器模型（Executor Model，如 Gemini Helium、Hydrogen、Neon、Claude Sonnet 5.5）及执行器思考强度，通过 `--settings` 注入模型 ID 而不改写全局 CLI `settings.json`。
+- 优：Orchestrator 规划器/执行器列表改为完全由实时模型目录驱动，并优化顶部栏与账号额度池匹配（非 3P 统一归入 Gemini 池），未来新增模型无需修改代码即可直接适配。
+- 新：Pimate 可直接为当前 AGY 会话执行原生上下文压缩，并在确认写入压缩检查点后提示成功。
+- 修：Pi 的 Fork/Clone 历史消息只计一次用量，AGY 的全零快照不再导致重复累计。看板和明细共用缓存命中率公式。
+
+## 🛠 Working / Uncommitted
+
+---
+
 ## 📦 v1.2.11
 
 - 修：Pi 顶部栏供应商额度查询与 `npx skills` 搜索/安装接入系统代理和 Obsidian 网络层；合并重复的额度请求，减少并发网络调用。

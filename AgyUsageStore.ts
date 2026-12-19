@@ -1,6 +1,7 @@
-import { promises as fs } from "fs";
+import { createReadStream, promises as fs } from "fs";
 import * as os from "os";
 import * as path from "path";
+import { createInterface } from "readline";
 
 export interface AgyUsageTotals {
   input: number;
@@ -20,8 +21,196 @@ export interface AgyUsageSnapshot {
   cumulative: AgyUsageTotals;
 }
 
+export interface AgyUsageDeltaRow {
+  snapshot: AgyUsageSnapshot;
+  delta: AgyUsageTotals;
+  baseline: boolean;
+  fromTranscript?: boolean;
+}
+
+export interface AgyTranscriptUsageEntry {
+  observedAt: number;
+  model: string;
+  input: number;
+  output: number;
+  thinking: number;
+  cacheRead: number;
+  total: number;
+}
+
 const STORE_VERSION = 1;
 const FLUSH_DELAY_MS = 400;
+const AGY_CONVERSATION_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const transcriptUsageCache = new Map<
+  string,
+  { sig: string; entries: AgyTranscriptUsageEntry[] }
+>();
+
+export function clearAgyTranscriptUsageCache(): void {
+  transcriptUsageCache.clear();
+}
+
+export async function readAgyTranscriptUsage(
+  conversationId: string,
+  dataDir?: string
+): Promise<AgyTranscriptUsageEntry[] | null> {
+  const id = conversationId.trim();
+  if (!AGY_CONVERSATION_UUID_RE.test(id)) return null;
+  const resolvedDataDir = dataDir || path.join(getHomeDir(), ".gemini", "antigravity-cli");
+  const transcriptPath = path.join(
+    resolvedDataDir,
+    "brain",
+    id,
+    ".system_generated",
+    "logs",
+    "transcript.jsonl"
+  );
+
+  let stat: Awaited<ReturnType<typeof fs.stat>>;
+  try {
+    stat = await fs.stat(transcriptPath);
+  } catch {
+    return null;
+  }
+  const sig = `${stat.mtimeMs}:${stat.size}`;
+  const cacheKey = `${resolvedDataDir}\u0000${id}`;
+  const cached = transcriptUsageCache.get(cacheKey);
+  if (cached && cached.sig === sig) {
+    return cached.entries;
+  }
+
+  const entries: AgyTranscriptUsageEntry[] = [];
+  const stream = createReadStream(transcriptPath, { encoding: "utf8" });
+  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      if (!line.includes('"PLANNER_RESPONSE"')) continue;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (parsed?.type !== "PLANNER_RESPONSE") continue;
+      const input = nonNegativeNumber(parsed.input_tokens);
+      const output = nonNegativeNumber(parsed.output_tokens);
+      const thinking = nonNegativeNumber(parsed.thinking_tokens);
+      const cacheRead = nonNegativeNumber(parsed.cache_read_tokens);
+      if (input <= 0 && output <= 0 && thinking <= 0 && cacheRead <= 0) continue;
+      const rawModel = typeof parsed.model === "string" ? parsed.model.trim() : "";
+      const rawTs = typeof parsed.created_at === "string" ? Date.parse(parsed.created_at) : NaN;
+      entries.push({
+        observedAt: Number.isFinite(rawTs) && rawTs > 0 ? rawTs : 0,
+        model: rawModel || "unknown",
+        input,
+        output,
+        thinking,
+        cacheRead,
+        total: input + output,
+      });
+    }
+  } catch {
+    return null;
+  } finally {
+    lines.close();
+    stream.destroy();
+  }
+
+  if (entries.length === 0) return null;
+  transcriptUsageCache.set(cacheKey, { sig, entries });
+  return entries;
+}
+
+/**
+ * Expand Orchestrator conversations into per-step, per-model usage rows by
+ * streaming their local `transcript.jsonl` (`PLANNER_RESPONSE` records).
+ * Non-Orchestrator conversations and conversations whose transcript is missing
+ * keep their original `AgyUsageStore` delta rows untouched.
+ */
+export async function expandAgyUsageDeltasWithTranscripts(
+  deltas: AgyUsageDeltaRow[],
+  options: {
+    dataDir?: string;
+    isOrchestratorModel?: (modelId: string) => boolean;
+  } = {}
+): Promise<{ deltas: AgyUsageDeltaRow[]; expandedConversationIds: Set<string> }> {
+  const isOrch =
+    options.isOrchestratorModel || ((modelId: string) => /orchestrator/i.test(modelId || ""));
+  const orchConversationIds = new Set<string>();
+  const fallbackByConv = new Map<string, AgyUsageSnapshot>();
+
+  for (const row of deltas) {
+    const convId = row.snapshot.conversationId;
+    if (!fallbackByConv.has(convId)) {
+      fallbackByConv.set(convId, row.snapshot);
+    }
+    if (isOrch(row.snapshot.model)) {
+      orchConversationIds.add(convId);
+    }
+  }
+
+  const expandedConversationIds = new Set<string>();
+  if (orchConversationIds.size === 0) {
+    return { deltas, expandedConversationIds };
+  }
+
+  const transcriptEntriesByConv = new Map<string, AgyTranscriptUsageEntry[]>();
+  await Promise.all(
+    [...orchConversationIds].map(async (convId) => {
+      const entries = await readAgyTranscriptUsage(convId, options.dataDir);
+      if (entries && entries.length > 0) {
+        transcriptEntriesByConv.set(convId, entries);
+        expandedConversationIds.add(convId);
+      }
+    })
+  );
+
+  if (expandedConversationIds.size === 0) {
+    return { deltas, expandedConversationIds };
+  }
+
+  const result: AgyUsageDeltaRow[] = [];
+  const emittedExpanded = new Set<string>();
+  for (const row of deltas) {
+    const convId = row.snapshot.conversationId;
+    if (!expandedConversationIds.has(convId)) {
+      result.push(row);
+      continue;
+    }
+    if (emittedExpanded.has(convId)) continue;
+    emittedExpanded.add(convId);
+
+    const fallback = fallbackByConv.get(convId)!;
+    const entries = transcriptEntriesByConv.get(convId)!;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const totals: AgyUsageTotals = {
+        input: entry.input,
+        output: entry.output,
+        thinking: entry.thinking,
+        cacheRead: entry.cacheRead,
+        total: entry.total,
+      };
+      result.push({
+        snapshot: {
+          conversationId: convId,
+          cwd: fallback.cwd,
+          model: entry.model,
+          observedAt: entry.observedAt || fallback.observedAt,
+          numTurns: i + 1,
+          origin: fallback.origin,
+          cumulative: totals,
+        },
+        delta: totals,
+        baseline: false,
+        fromTranscript: true,
+      });
+    }
+  }
+
+  return { deltas: result, expandedConversationIds };
+}
 
 function getHomeDir(): string {
   return process.env.HOME || os.homedir();

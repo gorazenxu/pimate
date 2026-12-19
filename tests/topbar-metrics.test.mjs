@@ -184,6 +184,29 @@ test("PimateTopbarMetrics: formatting, speed grades, AGY quota, and Pi provider 
     assert.equal(viaObsidian.line1, "5h 88%");
     assert.equal(viaObsidian.line2, "7d 70%");
     assert.equal(viaObsidianCoalesced.line1, "5h 88%");
+
+    // 6. extractAgyTopbarQuotaBadge matches Helium and unseen future Google models to Gemini pool
+    const quotaStatus = {
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [
+            { window: "5h", remainingFraction: 0.72 },
+            { window: "weekly", remainingFraction: 0.55 },
+          ],
+        },
+        {
+          name: "Claude / 3P Models",
+          buckets: [
+            { window: "5h", remainingFraction: 0.91 },
+            { window: "weekly", remainingFraction: 0.84 },
+          ],
+        },
+      ],
+    };
+    assert.equal(mod.extractAgyTopbarQuotaBadge(quotaStatus, "gemini-helium-high").line1, "5h 72%");
+    assert.equal(mod.extractAgyTopbarQuotaBadge(quotaStatus, "gemini-5-lithium-high").line1, "5h 72%");
+    assert.equal(mod.extractAgyTopbarQuotaBadge(quotaStatus, "claude-sonnet-5-5-high").line1, "5h 91%");
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

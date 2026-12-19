@@ -1,5 +1,6 @@
 import type { AgyUsageSnapshot, AgyUsageTotals } from "./AgyUsageStore";
 import type { DshPerFileMap } from "./DshUsageStore";
+import { computeHitRate, isNewPiUsageRecord, type PiUsageRecord } from "./UsageAccounting";
 import {
   calculateAgyCost,
   calculateReferenceFallbackCost,
@@ -46,7 +47,7 @@ export interface ActivityDashboardDataset {
 export type PiPerFileMap = Record<
   string,
   {
-    records: Array<[number, string, string, number, number, number, number, number, number]>;
+    records: PiUsageRecord[];
     requestRecords?: Array<[number, string, string]>;
   }
 >;
@@ -243,6 +244,7 @@ export function buildActivityDashboardDataset(params: {
   const agySessions = new Set<string>();
 
   if (engineScope === "all" || engineScope === "pi") {
+    const seenUsage = new Set<string>();
     for (const fileEntry of Object.values(params.piPerFile || {})) {
       const records = fileEntry?.records || [];
       const reqs = fileEntry?.requestRecords || [];
@@ -250,6 +252,7 @@ export function buildActivityDashboardDataset(params: {
         piSessions += 1;
       }
       for (const r of records) {
+        if (!isNewPiUsageRecord(r, seenUsage)) continue;
         const ts = Number(r[0]) || 0;
         const model = String(r[2] || "unknown");
         const input = Math.max(0, Number(r[3]) || 0);
@@ -416,11 +419,9 @@ export function buildActivityDashboardDataset(params: {
     }
   }
 
-  const totalInputWithCache = totalUncachedInput + totalCacheRead;
-  const cacheReadPct =
-    totalInputWithCache > 0
-      ? Number(((totalCacheRead / totalInputWithCache) * 100).toFixed(1))
-      : null;
+  // The dashboard's uncached input already includes cache writes.
+  const hitRate = computeHitRate(totalUncachedInput, totalCacheRead);
+  const cacheReadPct = hitRate === null ? null : Number((hitRate * 100).toFixed(1));
 
   return {
     engineScope,

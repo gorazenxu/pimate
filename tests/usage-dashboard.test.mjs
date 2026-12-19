@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { Module } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -145,6 +148,25 @@ test("buildActivityDashboardDataset merges Pi + AGY, excludes baseline from dail
   assert.equal(piOnly.todayTokens, 1_010_000);
 });
 
+test("Pi usage counts copied entries once and includes cache writes in the hit rate", () => {
+  const now = new Date(2026, 11, 1, 12);
+  const original = [now.getTime(), "provider", "model", 10, 5, 40, 50, 105, 1, "original"];
+  const separateCall = [...original.slice(0, 9), "separate"];
+  const legacy = original.slice(0, 9);
+  const data = buildActivityDashboardDataset({
+    piPerFile: {
+      original: { records: [original, legacy] },
+      fork: { records: [[...original], separateCall, [...legacy]] },
+    },
+    engineScope: "pi",
+    now,
+  });
+  assert.equal(data.grandTotalTokens, 420);
+  assert.equal(data.todayTokens, 420);
+  assert.equal(data.totalCostUSD, 4);
+  assert.equal(data.cacheReadPct, 40);
+});
+
 test("computeDashboardTimelineWindow anchors to firstUseDate under 1 year and rolls over 1 year", () => {
   const today = new Date(2026, 11, 1); // 2026-12-01
   const shortWin = computeDashboardTimelineWindow("2026-08-28", today, 0);
@@ -157,4 +179,138 @@ test("computeDashboardTimelineWindow anchors to firstUseDate under 1 year and ro
   const longWin = computeDashboardTimelineWindow("2025-01-01", today, 0);
   assert.equal(longWin.canPrev, true);
   assert.equal(longWin.canNext, false);
+});
+
+test("expandAgyUsageDeltasWithTranscripts splits Orchestrator usage per model and falls back cleanly", async () => {
+  const storeBundle = await build({
+    entryPoints: [`${root}AgyUsageStore.ts`],
+    bundle: true,
+    write: false,
+    platform: "node",
+    format: "cjs",
+    logLevel: "silent",
+  });
+  const storeMod = new Module(`${root}agy-usage-store-test.cjs`);
+  storeMod.paths = Module._nodeModulePaths(root);
+  storeMod._compile(storeBundle.outputFiles[0].text, `${root}agy-usage-store-test.cjs`);
+  const {
+    clearAgyTranscriptUsageCache,
+    expandAgyUsageDeltasWithTranscripts,
+  } = storeMod.exports;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pimate-orch-usage-"));
+  const orchId = "11111111-2222-3333-4444-555555555555";
+  const missingId = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+  const normalId = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+  const logDir = path.join(tmpDir, "brain", orchId, ".system_generated", "logs");
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(logDir, "transcript.jsonl"),
+    [
+      JSON.stringify({ type: "USER_INPUT", content: "hi" }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        model: "gemini-4-neon-medium",
+        created_at: "2026-12-19T10:00:00.000Z",
+        input_tokens: 1000,
+        output_tokens: 200,
+        cache_read_tokens: 5000,
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        model: "gemini-helium-high",
+        created_at: "2026-12-19T10:00:05.000Z",
+        input_tokens: 2000,
+        output_tokens: 300,
+        cache_read_tokens: 8000,
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        model: "gemini-4-hydrogen-high",
+        created_at: "2026-12-19T10:00:10.000Z",
+        input_tokens: 3000,
+        output_tokens: 400,
+        cache_read_tokens: 9000,
+      }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  try {
+    clearAgyTranscriptUsageCache();
+    const inputDeltas = [
+      {
+        snapshot: {
+          conversationId: orchId,
+          cwd: "/vault",
+          model: "gemini-pro-orchestrator-neon",
+          observedAt: Date.parse("2026-12-19T10:00:12.000Z"),
+          numTurns: 1,
+          origin: "pimate",
+          cumulative: { input: 6000, output: 900, thinking: 0, cacheRead: 22000, total: 6900 },
+        },
+        delta: { input: 6000, output: 900, thinking: 0, cacheRead: 22000, total: 6900 },
+        baseline: false,
+      },
+      {
+        snapshot: {
+          conversationId: missingId,
+          cwd: "/vault",
+          model: "gemini-pro-orchestrator-neon",
+          observedAt: Date.parse("2026-12-19T10:05:00.000Z"),
+          numTurns: 1,
+          origin: "pimate",
+          cumulative: { input: 100, output: 20, thinking: 0, cacheRead: 0, total: 120 },
+        },
+        delta: { input: 100, output: 20, thinking: 0, cacheRead: 0, total: 120 },
+        baseline: false,
+      },
+      {
+        snapshot: {
+          conversationId: normalId,
+          cwd: "/vault",
+          model: "gemini-4-hydrogen-high",
+          observedAt: Date.parse("2026-12-19T10:06:00.000Z"),
+          numTurns: 1,
+          origin: "pimate",
+          cumulative: { input: 500, output: 50, thinking: 0, cacheRead: 0, total: 550 },
+        },
+        delta: { input: 500, output: 50, thinking: 0, cacheRead: 0, total: 550 },
+        baseline: false,
+      },
+    ];
+
+    const { deltas, expandedConversationIds } = await expandAgyUsageDeltasWithTranscripts(
+      inputDeltas,
+      { dataDir: tmpDir }
+    );
+
+    assert.equal(expandedConversationIds.has(orchId), true);
+    assert.equal(expandedConversationIds.has(missingId), false);
+    assert.equal(expandedConversationIds.has(normalId), false);
+    assert.equal(deltas.length, 5); // 3 transcript rows + missing fallback + normal untouched
+
+    const orchRows = deltas.filter((d) => d.snapshot.conversationId === orchId);
+    assert.deepEqual(
+      orchRows.map((r) => r.snapshot.model),
+      ["gemini-4-neon-medium", "gemini-helium-high", "gemini-4-hydrogen-high"]
+    );
+    assert.equal(orchRows.every((r) => r.fromTranscript === true), true);
+    assert.equal(orchRows.reduce((s, r) => s + r.delta.input, 0), 6000);
+    assert.equal(orchRows.reduce((s, r) => s + r.delta.output, 0), 900);
+    assert.equal(orchRows.reduce((s, r) => s + r.delta.cacheRead, 0), 22000);
+
+    // Fallback row for deleted transcript is preserved untouched
+    const fallbackRow = deltas.find((d) => d.snapshot.conversationId === missingId);
+    assert.equal(fallbackRow?.snapshot.model, "gemini-pro-orchestrator-neon");
+    assert.equal(fallbackRow?.delta.total, 120);
+
+    // Non-orchestrator conversation is untouched
+    const normalRow = deltas.find((d) => d.snapshot.conversationId === normalId);
+    assert.equal(normalRow?.snapshot.model, "gemini-4-hydrogen-high");
+    assert.equal(normalRow?.fromTranscript, undefined);
+  } finally {
+    clearAgyTranscriptUsageCache();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

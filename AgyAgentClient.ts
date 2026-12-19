@@ -37,10 +37,27 @@ import {
   type AgyHistoryOverlayTurn,
 } from "./AgyHistoryMerge";
 
+export interface AgyOrchestratorConfig {
+  /** Optional reasoning effort for the Orchestrator's planner model (e.g. "low" | "medium" | "high" | "xhigh"). */
+  plannerEffort?: string;
+  /** Optional executor model family baseId (e.g. "gemini-helium", "gemini-4-hydrogen", "claude-sonnet-5-5"). */
+  executorModel?: string;
+  /** Optional reasoning effort for the Orchestrator's executor model. */
+  executorEffort?: string;
+}
+
+export interface AgyOrchestratorSettingsPayload {
+  orchestrator: {
+    planner?: string;
+    executor?: string;
+  };
+}
+
 export interface AgyAgentClientOptions {
   agyPath?: string;
   modelId?: string;
   effort?: string;
+  orchestrator?: AgyOrchestratorConfig;
   cwd?: string;
   /** Obsidian Vault root that AGY should explicitly register as a workspace. */
   workspacePath?: string;
@@ -213,7 +230,7 @@ export function getAgyFallbackEffortLevels(modelId: string): AgyEffortLevel[] {
   if (isAgyFixedEffortModel(modelId)) return [];
   const suffix = parseAgyModelEffortSuffix(modelId);
   const baseId = (suffix?.baseId || modelId).trim().toLowerCase();
-  if (baseId === "gemini-4-neon" || baseId === "gemini-4-hydrogen") {
+  if (baseId === "gemini-4-neon" || baseId === "gemini-4-hydrogen" || baseId === "gemini-helium") {
     return ["low", "medium", "high", "xhigh"];
   }
   if (baseId === "gpt-oss-120b") {
@@ -354,9 +371,11 @@ export function pickAgyTitleModel(
   if (cachedModels && cachedModels.length > 0) {
     const preferredIds = [
       "gemini-3.8-flash-low",
+      "gemini-helium-low",
       "gemini-4-hydrogen-low",
       "gemini-4-carbon-low",
       "gemini-3.8-flash-medium",
+      "gemini-helium-medium",
       "gemini-4-hydrogen-medium",
       "gemini-4-carbon-medium",
       "gemini-4-neon-low",
@@ -500,6 +519,205 @@ export function parseAgyModelsOutput(stdout: string): PiModel[] {
 }
 
 const AGY_EFFORT_LABEL_SUFFIX_RE = /\s*\((?:low|medium|high|xhigh|extra|max)\)\s*$/i;
+
+export function normalizeAgyOrchestratorConfig(
+  config?: AgyOrchestratorConfig | null
+): AgyOrchestratorConfig {
+  if (!config) return {};
+  const plannerEffort = config.plannerEffort?.trim().toLowerCase() || "";
+  const executorModel = config.executorModel?.trim() || "";
+  const executorEffort = config.executorEffort?.trim().toLowerCase() || "";
+  const out: AgyOrchestratorConfig = {};
+  if (plannerEffort && isAgyEffortLevel(plannerEffort)) {
+    out.plannerEffort = plannerEffort;
+  }
+  if (executorModel) {
+    out.executorModel = executorModel;
+  }
+  if (executorEffort && isAgyEffortLevel(executorEffort)) {
+    out.executorEffort = executorEffort;
+  }
+  return out;
+}
+
+/**
+ * Resolve the planner model family for an Orchestrator model purely from the
+ * live model catalog so newly introduced Orchestrator variants (e.g.
+ * `Orchestrator (Xenon)`) work without code updates.
+ */
+export function resolveAgyOrchestratorPlannerFamily(
+  orchestratorModelId: string,
+  cachedModels?: readonly PiModel[] | null
+): AgyModelFamily | null {
+  const trimmed = orchestratorModelId.trim();
+  if (!trimmed || !isAgyFixedEffortModel(trimmed) || !cachedModels || cachedModels.length === 0) {
+    return null;
+  }
+  const families = getAgyOrchestratorExecutorFamilies(cachedModels);
+  if (families.length === 0) return null;
+
+  const modelEntry = cachedModels.find((m) => m.id.trim() === trimmed);
+  const parenMatch = modelEntry?.name?.match(/\(([^)]+)\)/);
+  const suffixMatch = trimmed.match(/^gemini-pro-orchestrator-(.+)$/i);
+  const rawToken = (parenMatch?.[1] || suffixMatch?.[1] || "").trim().toLowerCase();
+
+  if (rawToken) {
+    const exactMatch = families.find((f) => {
+      const baseLower = f.baseId.toLowerCase();
+      const nameLower = f.name.toLowerCase();
+      return baseLower.endsWith(`-${rawToken}`) || baseLower === rawToken || nameLower.includes(rawToken);
+    });
+    if (exactMatch) return exactMatch;
+    const looseMatch = families.find((f) => f.baseId.toLowerCase().includes(rawToken));
+    if (looseMatch) return looseMatch;
+    if (rawToken === "g1-pro" || rawToken === "g1") {
+      const argonOrCarbon = families.find((f) =>
+        /argon|carbon/i.test(`${f.baseId} ${f.name}`)
+      );
+      if (argonOrCarbon) return argonOrCarbon;
+    }
+    return null;
+  }
+
+  // Bare `gemini-pro-orchestrator` maps to Carbon/Argon when present.
+  return (
+    families.find((f) => /carbon/i.test(`${f.baseId} ${f.name}`)) ||
+    families.find((f) => /argon/i.test(`${f.baseId} ${f.name}`)) ||
+    null
+  );
+}
+
+/**
+ * Return all non-Orchestrator model families available as Orchestrator executors
+ * from the live model catalog.
+ */
+export function getAgyOrchestratorExecutorFamilies(
+  cachedModels?: readonly PiModel[] | null
+): AgyModelFamily[] {
+  if (!cachedModels || cachedModels.length === 0) return [];
+  return groupAgyModelsByFamily(cachedModels).filter(
+    (family) => !isAgyFixedEffortModel(family.defaultModelId)
+  );
+}
+
+/**
+ * Build the per-session `--settings` JSON payload for `agy` using concrete
+ * model IDs (required by `agy` CLI 1.6.x; display names fail to initialize).
+ * Returns `null` when no effective overrides apply.
+ */
+export function buildAgyOrchestratorSettingsPayload(
+  orchestratorModelId: string,
+  config?: AgyOrchestratorConfig | null,
+  cachedModels?: readonly PiModel[] | null
+): AgyOrchestratorSettingsPayload | null {
+  if (!isAgyFixedEffortModel(orchestratorModelId)) return null;
+  const normalized = normalizeAgyOrchestratorConfig(config);
+  const orchestrator: { planner?: string; executor?: string } = {};
+
+  if (normalized.plannerEffort) {
+    const plannerFamily = resolveAgyOrchestratorPlannerFamily(orchestratorModelId, cachedModels);
+    if (plannerFamily) {
+      const plannerId = resolveAgyFamilyVariant(plannerFamily, normalized.plannerEffort);
+      if (plannerId) {
+        orchestrator.planner = plannerId;
+      }
+    }
+  }
+
+  if (normalized.executorModel) {
+    const executorFamilies = getAgyOrchestratorExecutorFamilies(cachedModels);
+    if (executorFamilies.length > 0) {
+      const target = normalized.executorModel.toLowerCase();
+      const targetBase = (parseAgyModelEffortSuffix(normalized.executorModel)?.baseId || normalized.executorModel).toLowerCase();
+      const executorFamily = executorFamilies.find(
+        (f) =>
+          f.baseId.toLowerCase() === target ||
+          f.baseId.toLowerCase() === targetBase ||
+          f.defaultModelId.toLowerCase() === target ||
+          Object.values(f.variants).some((v) => v?.toLowerCase() === target)
+      );
+      if (executorFamily) {
+        const preferredEffort =
+          normalized.executorEffort ||
+          parseAgyModelEffortSuffix(normalized.executorModel)?.effort;
+        const executorId = resolveAgyFamilyVariant(executorFamily, preferredEffort);
+        if (executorId) {
+          orchestrator.executor = executorId;
+        }
+      }
+    }
+  }
+
+  if (!orchestrator.planner && !orchestrator.executor) {
+    return null;
+  }
+  return { orchestrator };
+}
+
+function shortAgyEffortLabel(effort: string): string {
+  switch (effort.trim().toLowerCase()) {
+    case "low":
+      return "Low";
+    case "medium":
+      return "Med";
+    case "high":
+      return "High";
+    case "xhigh":
+      return "XHigh";
+    case "max":
+      return "Max";
+    default:
+      return effort;
+  }
+}
+
+function shortAgyFamilyName(nameOrId: string): string {
+  const cleaned = stripAgyEffortLabelSuffix(nameOrId)
+    .replace(/^(Gemini|Claude|OpenAI)\s+/i, "")
+    .replace(/^gemini-(?:\d+(?:\.\d+)?-)?/i, "")
+    .replace(/^claude-/i, "")
+    .trim();
+  if (!cleaned) return nameOrId;
+  if (/^[a-z]/.test(cleaned)) {
+    return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  }
+  return cleaned;
+}
+
+export function formatAgyOrchestratorSummary(
+  config: AgyOrchestratorConfig | undefined | null,
+  cachedModels: readonly PiModel[] | null | undefined,
+  isZh: boolean
+): string {
+  const normalized = normalizeAgyOrchestratorConfig(config);
+  const pShort = normalized.plannerEffort ? shortAgyEffortLabel(normalized.plannerEffort) : "";
+  let execLabel = "";
+  if (normalized.executorModel) {
+    const families = getAgyOrchestratorExecutorFamilies(cachedModels);
+    const target = normalized.executorModel.toLowerCase();
+    const targetBase = (parseAgyModelEffortSuffix(normalized.executorModel)?.baseId || normalized.executorModel).toLowerCase();
+    const family = families.find(
+      (f) =>
+        f.baseId.toLowerCase() === target ||
+        f.baseId.toLowerCase() === targetBase ||
+        f.defaultModelId.toLowerCase() === target
+    );
+    const baseName = shortAgyFamilyName(family?.name || normalized.executorModel);
+    const eShort = normalized.executorEffort ? shortAgyEffortLabel(normalized.executorEffort) : "";
+    execLabel = eShort ? `${baseName} · ${eShort}` : baseName;
+  }
+
+  if (pShort && execLabel) {
+    return `P:${pShort} · ${execLabel}`;
+  }
+  if (execLabel) {
+    return execLabel;
+  }
+  if (pShort) {
+    return isZh ? `规划 ${pShort}` : `Plan ${pShort}`;
+  }
+  return isZh ? "默认" : "Default";
+}
 
 export interface AgyModelFamily {
   /** Base family identifier (without `-low`/`-medium`/`-high`/`-xhigh`/`-max`). */
@@ -852,6 +1070,8 @@ export class AgyAgentClient extends EventEmitter {
   private decoder = new StringDecoder("utf8");
   private destroyed = false;
   private processGeneration = 0;
+  private configGeneration = 0;
+  private activeProcessConfigGen = 0;
   private startPromise: Promise<void> | null = null;
   // AGY can be called by startup, tab switching, model changes, and history
   // restore at nearly the same time. Serialize lifecycle mutations so a
@@ -862,6 +1082,7 @@ export class AgyAgentClient extends EventEmitter {
   private conversationId: string | null = null;
   private currentModelId: string;
   private currentEffort: string;
+  private currentOrchestrator: AgyOrchestratorConfig = {};
   private availableTools: string[] = [];
   private pendingPrompts: PendingAgyPrompt[] = [];
   private activePrompt: ActiveAgyPrompt | null = null;
@@ -921,6 +1142,7 @@ export class AgyAgentClient extends EventEmitter {
     this.conversationOrigin = options.conversationId ? "resumed" : "pimate";
     this.currentModelId = options.modelId || DEFAULT_AGY_MODEL_ID;
     this.currentEffort = options.effort || "high";
+    this.currentOrchestrator = normalizeAgyOrchestratorConfig(options.orchestrator);
     this.trackUsage = options.trackUsage !== false;
     this.usageLoadPromise = this.trackUsage
       ? this.restorePersistedUsage(this.conversationId)
@@ -1741,10 +1963,13 @@ export class AgyAgentClient extends EventEmitter {
     if (this.destroyed) throw new Error("Client destroyed");
     if (this.isRunning()) return;
 
+    const launchConfigGen = this.configGeneration;
     const launchSelection = await this.resolveLaunchSelection();
     if (this.destroyed) throw new Error("Client destroyed");
+    if (this.configGeneration !== launchConfigGen) return;
     this.currentModelId = launchSelection.modelId;
     this.currentEffort = launchSelection.effectiveEffort;
+    this.activeProcessConfigGen = launchConfigGen;
 
     const resolved = resolveAgySpawn(this.options.agyPath);
     const args: string[] = [
@@ -1782,6 +2007,17 @@ export class AgyAgentClient extends EventEmitter {
     }
     if (launchSelection.effortArg) {
       args.push("--effort", launchSelection.effortArg);
+    }
+    if (isAgyFixedEffortModel(this.currentModelId)) {
+      const cachedModels = AgyAgentClient.modelsCache.get(this.getModelsCacheKey());
+      const settingsPayload = buildAgyOrchestratorSettingsPayload(
+        this.currentModelId,
+        this.currentOrchestrator,
+        cachedModels
+      );
+      if (settingsPayload) {
+        args.push("--settings", JSON.stringify(settingsPayload));
+      }
     }
     if (this.conversationId) {
       args.push("--conversation", this.conversationId);
@@ -1960,7 +2196,11 @@ export class AgyAgentClient extends EventEmitter {
     // 1. Session Init
     if (eventName === "init") {
       this.conversationId = data.conversation_id || this.conversationId;
-      if (typeof data.init?.model === "string" && data.init.model.trim()) {
+      if (
+        this.activeProcessConfigGen === this.configGeneration &&
+        typeof data.init?.model === "string" &&
+        data.init.model.trim()
+      ) {
         this.currentModelId = data.init.model.trim();
       }
       this.availableTools = data.init?.tools || [];
@@ -2703,6 +2943,7 @@ export class AgyAgentClient extends EventEmitter {
       };
     }
     this.currentModelId = modelId;
+    this.configGeneration++;
     // When the user explicitly selects a suffixed AGY model (e.g.
     // gemini-4-neon-xhigh), align currentEffort to that suffix so
     // resolveLaunchSelection honors the chosen tier instead of silently
@@ -2712,14 +2953,66 @@ export class AgyAgentClient extends EventEmitter {
     } else if (fixedEffort) {
       this.currentEffort = "";
     }
-    if (this.isRunning() && !this.isTurnStreaming) {
-      await this.restart();
+    if ((this.isRunning() || this.startPromise) && !this.isTurnStreaming) {
+      void this.recycleIdleProcess();
     }
     return {
       type: "response",
       command: "set_model",
       success: true,
       data: this.buildModelMeta(this.currentModelId),
+    };
+  }
+
+  getOrchestratorConfig(): AgyOrchestratorConfig {
+    return { ...this.currentOrchestrator };
+  }
+
+  /**
+   * Update per-session Orchestrator planner/executor overrides without mutating
+   * `~/.gemini/antigravity-cli/settings.json`.
+   */
+  async setOrchestratorConfig(config: AgyOrchestratorConfig): Promise<RpcResponse> {
+    if (this.isTurnStreaming) {
+      return {
+        type: "response",
+        command: "set_orchestrator_config",
+        success: false,
+        error: "Wait for the current Antigravity turn to finish before changing Orchestrator settings",
+      };
+    }
+
+    const cacheKey = this.getModelsCacheKey();
+    let cachedModels = AgyAgentClient.modelsCache.get(cacheKey);
+    if ((!cachedModels || cachedModels.length === 0) && isAgyFixedEffortModel(this.currentModelId)) {
+      cachedModels = await AgyAgentClient.getAvailableModels(this.options.agyPath);
+    }
+    const prevPayload = buildAgyOrchestratorSettingsPayload(
+      this.currentModelId,
+      this.currentOrchestrator,
+      cachedModels
+    );
+    const nextConfig = normalizeAgyOrchestratorConfig(config);
+    const nextPayload = buildAgyOrchestratorSettingsPayload(
+      this.currentModelId,
+      nextConfig,
+      cachedModels
+    );
+
+    this.currentOrchestrator = nextConfig;
+    const changed = JSON.stringify(prevPayload) !== JSON.stringify(nextPayload);
+    if (changed) {
+      this.configGeneration++;
+      if (isAgyFixedEffortModel(this.currentModelId) && (this.isRunning() || this.startPromise) && !this.isTurnStreaming) {
+        void this.recycleIdleProcess();
+      }
+    }
+
+    return {
+      type: "response",
+      command: "set_orchestrator_config",
+      success: true,
+      data: this.getOrchestratorConfig(),
     };
   }
 
@@ -2795,8 +3088,9 @@ export class AgyAgentClient extends EventEmitter {
 
     this.currentModelId = nextModelId;
     this.currentEffort = nextEffort;
-    if (this.isRunning() && !this.isTurnStreaming) {
-      await this.restart();
+    this.configGeneration++;
+    if ((this.isRunning() || this.startPromise) && !this.isTurnStreaming) {
+      void this.recycleIdleProcess();
     }
     return {
       type: "response",
@@ -3086,12 +3380,70 @@ export class AgyAgentClient extends EventEmitter {
   }
 
   async compact(): Promise<RpcResponse> {
-    return {
-      type: "response",
-      command: "compact",
-      success: false,
-      error: "Context compaction is not exposed by Antigravity CLI",
-    };
+    return this.enqueueLifecycle(async () => {
+      const fail = (error: string): RpcResponse => ({
+        type: "response", command: "compact", success: false, error,
+      });
+      const id = this.conversationId || "";
+      if (this.destroyed || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+        return fail("There is no saved AGY conversation to compact.");
+      }
+      if (this.startPromise || this.isTurnStreaming || this.pendingPrompts.length) {
+        return fail("Wait for AGY to finish the current request and queue.");
+      }
+      const transcript = AgyAgentClient.getTranscriptPath(AgyAgentClient.getAgyDataDir(), id);
+      const lastCheckpoint = () => {
+        const { raw } = AgyAgentClient.readTranscriptTail(transcript, 1);
+        return raw.split("\n").reverse().find(line => {
+          if (!line.includes('"CHECKPOINT"')) return false;
+          try {
+            return JSON.parse(line).type === "CHECKPOINT";
+          } catch {
+            return false;
+          }
+        });
+      };
+      try {
+        await this.closeIdleChild();
+        const before = lastCheckpoint();
+        const { cmd, scriptArgs } = resolveAgySpawn(this.options.agyPath);
+        const args = [...scriptArgs, "--conversation", id, "--print", "/compact",
+          "--output-format", "json", "--print-timeout", "90s",
+          "--settings", '{"disableSlashCommands":false}'];
+        if (this.currentModelId) args.push("--model", this.currentModelId);
+        const homeDir = process.env.HOME || "";
+        const customPath = [
+          path.join(homeDir, ".local", "bin"),
+          "/opt/homebrew/bin",
+          "/usr/local/bin",
+          process.env.PATH || "",
+        ].filter(Boolean).join(path.delimiter);
+        const result = await new Promise<any>((resolve, reject) => {
+          execFile(cmd, args, {
+            cwd: this.options.cwd || process.cwd(),
+            env: { ...process.env, PATH: customPath },
+            timeout: 100_000,
+            maxBuffer: 2 * 1024 * 1024, windowsHide: true,
+          }, (err, stdout, stderr) => {
+            try {
+              resolve(JSON.parse(stdout));
+            } catch {
+              reject(new Error(stderr.trim() || (err?.killed ? "AGY compaction timed out." : "AGY did not return a compaction result.")));
+            }
+          });
+        });
+        this.invalidateHistoryCache();
+        if (result.conversation_id !== id || result.status !== "SUCCESS") {
+          return fail(sanitizeAgyDiagnostic(result.error || "AGY could not compact this conversation."));
+        }
+        const after = lastCheckpoint();
+        if (!after || after === before) return fail("AGY did not write a new compaction checkpoint.");
+        if (result.usage && this.updateUsage(result.usage)) this.persistUsageSnapshot(result.num_turns);
+        return { type: "response", command: "compact", success: true };
+      } catch (err) {
+        return fail(sanitizeAgyDiagnostic((err as Error).message));
+      }
+    });
   }
 
   async bash(command: string): Promise<RpcResponse> {
@@ -3242,6 +3594,23 @@ export class AgyAgentClient extends EventEmitter {
     await this.startInternal();
   }
 
+  private async recycleIdleProcess(): Promise<void> {
+    if (this.destroyed || this.isTurnStreaming) return;
+    if (!this.process && !this.startPromise) return;
+    await this.enqueueLifecycle(() => this.stopIdleProcessForConfigChange());
+  }
+
+  private async stopIdleProcessForConfigChange(): Promise<void> {
+    if (this.destroyed || this.isTurnStreaming) return;
+    const pendingStart = this.startPromise;
+    if (pendingStart) {
+      await pendingStart.catch(() => undefined);
+      if (this.destroyed || this.isTurnStreaming) return;
+    }
+    if (this.activeProcessConfigGen === this.configGeneration) return;
+    await this.closeIdleChild();
+  }
+
   public async onAccountSwitched(): Promise<void> {
     if (this.destroyed) return;
     if (this.isTurnStreaming) {
@@ -3268,6 +3637,10 @@ export class AgyAgentClient extends EventEmitter {
         return;
       }
     }
+    await this.closeIdleChild();
+  }
+
+  private async closeIdleChild(): Promise<void> {
     const child = this.process;
     if (!child) return;
     // Invalidate first so the close handler ignores the expected shutdown
@@ -3323,7 +3696,7 @@ export class AgyAgentClient extends EventEmitter {
 
   // ─── Static Helpers ────────────────────────────────────────────────────────
 
-  private static getAgyDataDir(): string {
+  static getAgyDataDir(): string {
     const home = process.env.HOME || os.homedir();
     return path.join(home, ".gemini", "antigravity-cli");
   }

@@ -15,9 +15,12 @@ import {
   clampAgyEffortForModel,
   formatAgyModelDisplayName,
   getAgyModelEffortLevels,
+  getAgyOrchestratorExecutorFamilies,
   groupAgyModelsByFamily,
+  isAgyFixedEffortModel,
   parseAgyModelEffortSuffix,
   resolveAgyFamilyVariant,
+  resolveAgyOrchestratorPlannerFamily,
   type AgyEffortLevel,
   type AgyModelFamily,
   type AgyQuotaStatus,
@@ -110,6 +113,9 @@ export interface PersistedSessionTab {
   modelProvider?: string;
   modelId?: string;
   thinkingLevel?: string;
+  agyOrchestratorPlannerEffort?: string;
+  agyOrchestratorExecutorModel?: string;
+  agyOrchestratorExecutorEffort?: string;
 }
 
 /**
@@ -145,6 +151,9 @@ export interface PiAgentSettings {
   agyPath: string;
   agyModel: string;
   agyEffort: "low" | "medium" | "high" | "xhigh" | "max";
+  agyOrchestratorPlannerEffort: string;
+  agyOrchestratorExecutorModel: string;
+  agyOrchestratorExecutorEffort: string;
   agyAutoApproveTools: boolean;
   piPath: string;
   provider: string;
@@ -181,6 +190,9 @@ export const DEFAULT_SETTINGS: PiAgentSettings = {
   agyPath: "agy",
   agyModel: DEFAULT_AGY_MODEL_ID,
   agyEffort: "high",
+  agyOrchestratorPlannerEffort: "",
+  agyOrchestratorExecutorModel: "",
+  agyOrchestratorExecutorEffort: "",
   agyAutoApproveTools: false,
   piPath: "pi",
   provider: "",
@@ -1121,6 +1133,13 @@ export class PiAgentSettingTab extends PluginSettingTab {
     let loadedAgyModels: PiModel[] = [];
     let loadedAgyFamilies: AgyModelFamily[] = [];
     let effortDropdownRef: import("obsidian").DropdownComponent | null = null;
+    let effortSettingRef: Setting | null = null;
+    let orchPlannerSettingRef: Setting | null = null;
+    let orchPlannerDropdownRef: import("obsidian").DropdownComponent | null = null;
+    let orchExecutorSettingRef: Setting | null = null;
+    let orchExecutorDropdownRef: import("obsidian").DropdownComponent | null = null;
+    let orchExecutorEffortSettingRef: Setting | null = null;
+    let orchExecutorEffortDropdownRef: import("obsidian").DropdownComponent | null = null;
 
     const effortLabelMap: Record<AgyEffortLevel, string> = {
       max: isZh ? "Max (极限思考)" : "Max (Maximum)",
@@ -1130,6 +1149,71 @@ export class PiAgentSettingTab extends PluginSettingTab {
       low: isZh ? "Low (快速)" : "Low (Fast)",
     };
     const displayOrder: AgyEffortLevel[] = ["max", "xhigh", "high", "medium", "low"];
+
+    const syncOrchestratorSettings = (selectedModelOrBaseId: string) => {
+      const isOrch = isAgyFixedEffortModel(selectedModelOrBaseId);
+      effortSettingRef?.settingEl.toggleClass("pi-agent-hidden", isOrch);
+      orchPlannerSettingRef?.settingEl.toggleClass("pi-agent-hidden", !isOrch);
+      orchExecutorSettingRef?.settingEl.toggleClass("pi-agent-hidden", !isOrch);
+      orchExecutorEffortSettingRef?.settingEl.toggleClass("pi-agent-hidden", !isOrch);
+      if (!isOrch) return;
+
+      const plannerFamily = resolveAgyOrchestratorPlannerFamily(selectedModelOrBaseId, loadedAgyModels);
+      const execFamilies = getAgyOrchestratorExecutorFamilies(loadedAgyModels);
+
+      if (orchPlannerDropdownRef) {
+        orchPlannerDropdownRef.selectEl.empty();
+        orchPlannerDropdownRef.addOption("", isZh ? "跟随 CLI 默认" : "CLI default");
+        const plannerLevels = plannerFamily?.levels || [];
+        for (const level of displayOrder) {
+          if (plannerLevels.includes(level)) {
+            orchPlannerDropdownRef.addOption(level, effortLabelMap[level]);
+          }
+        }
+        const savedPlanner = this.plugin.settings.agyOrchestratorPlannerEffort || "";
+        const validPlanner = savedPlanner && plannerLevels.includes(savedPlanner as AgyEffortLevel) ? savedPlanner : "";
+        orchPlannerDropdownRef.setValue(validPlanner);
+        orchPlannerDropdownRef.setDisabled(plannerLevels.length === 0);
+      }
+
+      const savedExec = this.plugin.settings.agyOrchestratorExecutorModel || "";
+      const selectedExecFamily = execFamilies.find(
+        (f) => f.baseId === savedExec || f.defaultModelId === savedExec
+      );
+      if (orchExecutorDropdownRef) {
+        orchExecutorDropdownRef.selectEl.empty();
+        orchExecutorDropdownRef.addOption("", isZh ? "跟随 CLI 默认" : "CLI default");
+        for (const fam of execFamilies) {
+          orchExecutorDropdownRef.addOption(fam.baseId, fam.name);
+        }
+        if (savedExec && !selectedExecFamily) {
+          orchExecutorDropdownRef.addOption(
+            savedExec,
+            `${formatAgyModelDisplayName(savedExec, loadedAgyModels)} (${isZh ? "当前值" : "current"})`
+          );
+        }
+        orchExecutorDropdownRef.setValue(selectedExecFamily?.baseId || savedExec);
+        orchExecutorDropdownRef.setDisabled(execFamilies.length === 0);
+      }
+
+      if (orchExecutorEffortDropdownRef) {
+        orchExecutorEffortDropdownRef.selectEl.empty();
+        orchExecutorEffortDropdownRef.addOption("", isZh ? "跟随模型默认" : "Model default");
+        const execLevels = selectedExecFamily?.levels || [];
+        for (const level of displayOrder) {
+          if (execLevels.includes(level)) {
+            orchExecutorEffortDropdownRef.addOption(level, effortLabelMap[level]);
+          }
+        }
+        const savedExecEffort = this.plugin.settings.agyOrchestratorExecutorEffort || "";
+        const validExecEffort =
+          savedExecEffort && execLevels.includes(savedExecEffort as AgyEffortLevel)
+            ? savedExecEffort
+            : "";
+        orchExecutorEffortDropdownRef.setValue(validExecEffort);
+        orchExecutorEffortDropdownRef.setDisabled(!selectedExecFamily || execLevels.length === 0);
+      }
+    };
 
     const syncEffortDropdownForModel = (
       selectedBaseId: string
@@ -1163,6 +1247,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
         }
       }
 
+      syncOrchestratorSettings(clamped.modelId || selectedBaseId);
       return clamped;
     };
 
@@ -1224,7 +1309,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
       });
 
     // agy reasoning effort
-    new Setting(modelGroup)
+    effortSettingRef = new Setting(modelGroup)
       .setName(isZh ? "默认思考强度档位 (Reasoning Effort)" : "Default Reasoning Effort")
       .setDesc(
         isZh
@@ -1250,6 +1335,57 @@ export class PiAgentSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         });
       });
+
+    orchPlannerSettingRef = new Setting(modelGroup)
+      .setName(isZh ? "Orchestrator 规划器思考强度 (Planner Effort)" : "Orchestrator Planner Effort")
+      .setDesc(
+        isZh
+          ? "按会话通过 --settings 注入，不会修改全局 CLI settings.json。"
+          : "Injected per session via --settings; never modifies the global CLI settings.json."
+      )
+      .addDropdown((dropdown) => {
+        orchPlannerDropdownRef = dropdown;
+        dropdown.onChange(async (val) => {
+          this.plugin.settings.agyOrchestratorPlannerEffort = val || "";
+          await this.plugin.saveSettings();
+        });
+      });
+
+    orchExecutorSettingRef = new Setting(modelGroup)
+      .setName(isZh ? "Orchestrator 执行器模型 (Executor Model)" : "Orchestrator Executor Model")
+      .setDesc(
+        isZh
+          ? "从当前账号的 AGY 模型目录动态读取，支持未来新增模型。"
+          : "Dynamically populated from the active account's AGY model catalog."
+      )
+      .addDropdown((dropdown) => {
+        orchExecutorDropdownRef = dropdown;
+        dropdown.onChange(async (val) => {
+          this.plugin.settings.agyOrchestratorExecutorModel = val || "";
+          if (!val) {
+            this.plugin.settings.agyOrchestratorExecutorEffort = "";
+          }
+          syncOrchestratorSettings(this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID);
+          await this.plugin.saveSettings();
+        });
+      });
+
+    orchExecutorEffortSettingRef = new Setting(modelGroup)
+      .setName(isZh ? "Orchestrator 执行器思考强度 (Executor Effort)" : "Orchestrator Executor Effort")
+      .setDesc(
+        isZh
+          ? "留空则使用所选执行器模型的默认档位。"
+          : "Leave empty to use the selected executor model's default effort."
+      )
+      .addDropdown((dropdown) => {
+        orchExecutorEffortDropdownRef = dropdown;
+        dropdown.onChange(async (val) => {
+          this.plugin.settings.agyOrchestratorExecutorEffort = val || "";
+          await this.plugin.saveSettings();
+        });
+      });
+
+    syncOrchestratorSettings(this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID);
   }
 
   private renderAgyAccountsCard(

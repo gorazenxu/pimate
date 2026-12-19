@@ -2855,6 +2855,174 @@ button.pi-agent-mini-action {
   margin-left: 20px;
 }
 
+.pi-agent-effort-popup-note {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  padding: 4px 6px;
+}
+
+.pi-agent-orch-popup {
+  min-width: 272px;
+  width: 272px;
+  max-width: 300px;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--background-primary);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+}
+
+.pi-agent-orch-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pi-agent-orch-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+
+.pi-agent-orch-chips {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--background-secondary);
+}
+
+button.pi-agent-orch-chip {
+  appearance: none;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  margin: 0;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+button.pi-agent-orch-chip:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+button.pi-agent-orch-chip.is-active {
+  background: rgba(var(--pi-brand-rgb), 0.14);
+  color: var(--pi-brand);
+  font-weight: 600;
+}
+
+.pi-agent-orch-divider {
+  height: 1px;
+  background: var(--background-modifier-border);
+  margin: 0 2px;
+  opacity: 0.6;
+}
+
+.pi-agent-orch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 168px;
+  overflow-y: auto;
+}
+
+.pi-agent-orch-list::-webkit-scrollbar {
+  width: 4px;
+}
+
+.pi-agent-orch-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.pi-agent-orch-list::-webkit-scrollbar-thumb {
+  background: var(--background-modifier-border);
+  border-radius: 2px;
+}
+
+.pi-agent-orch-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--text-muted);
+  user-select: none;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.pi-agent-orch-item:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.pi-agent-orch-item.is-active {
+  background: rgba(var(--pi-brand-rgb), 0.12);
+  color: var(--pi-brand);
+  font-weight: 500;
+}
+
+.pi-agent-orch-item-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: inherit;
+}
+
+.pi-agent-orch-item-icon svg {
+  width: 12px;
+  height: 12px;
+}
+
+.pi-agent-orch-item-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  color: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pi-agent-orch-item-check {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  visibility: hidden;
+  color: var(--pi-brand);
+}
+
+.pi-agent-orch-item.is-active .pi-agent-orch-item-check {
+  visibility: visible;
+}
+
+.pi-agent-orch-footer {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-faint);
+  padding: 6px 2px 0;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
 /* =========================================================================
    Models Config Modal (内置模型凭证配置弹窗样式)
    ========================================================================= */

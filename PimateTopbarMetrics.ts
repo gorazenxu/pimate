@@ -173,11 +173,12 @@ export function extractAgyTopbarQuotaBadge(
   modelId: string
 ): TopbarQuotaBadge | null {
   if (!status || !Array.isArray(status.groups) || status.groups.length === 0) return null;
-  const is3p = /claude|anthropic|gpt|oss/i.test(modelId || "");
+  const is3p = /claude|anthropic|gpt|oss|3p/i.test(modelId || "");
   const matchedGroup =
     status.groups.find((g) => {
       const hint = `${g.name || ""} ${g.description || ""}`;
-      return is3p ? /claude|gpt|3p/i.test(hint) : /gemini|hydrogen|neon|carbon|argon|orchestrator|flash/i.test(hint);
+      const is3pGroup = /claude|anthropic|gpt|oss|3p/i.test(hint);
+      return is3p ? is3pGroup : !is3pGroup;
     }) || status.groups[0];
 
   if (!matchedGroup || !Array.isArray(matchedGroup.buckets) || matchedGroup.buckets.length === 0) {

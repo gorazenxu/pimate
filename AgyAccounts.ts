@@ -802,11 +802,21 @@ function pickEarlierResetTime(a: string | undefined, b: string | undefined): str
 }
 
 function classifyPool(modelId: string): "gemini" | "claude" | null {
-  const id = modelId.toLowerCase();
-  if (id.includes("claude") || id.includes("anthropic") || id.includes("gpt") || id.includes("oss")) {
+  const id = modelId.trim().toLowerCase();
+  if (!id) return null;
+  if (id.includes("claude") || id.includes("anthropic") || id.includes("gpt") || id.includes("oss") || id.includes("3p")) {
     return "claude";
   }
-  if (id.includes("gemini") || id.includes("neon") || id.includes("hydrogen") || id.includes("carbon") || id.includes("argon")) {
+  if (
+    id.includes("gemini") ||
+    id.includes("neon") ||
+    id.includes("hydrogen") ||
+    id.includes("helium") ||
+    id.includes("carbon") ||
+    id.includes("argon") ||
+    id.includes("orchestrator") ||
+    id.includes("flash")
+  ) {
     return "gemini";
   }
   return null;
@@ -881,14 +891,16 @@ function extractQuotaFromPayloads(
       .join(" ")
       .toLowerCase();
     let pool: "gemini" | "claude" | null = null;
-    if (hints.includes("3p") || hints.includes("claude") || hints.includes("gpt")) {
+    if (hints.includes("3p") || hints.includes("claude") || hints.includes("anthropic") || hints.includes("gpt") || hints.includes("oss")) {
       pool = "claude";
     } else if (
       hints.includes("gemini") ||
       hints.includes("hydrogen") ||
+      hints.includes("helium") ||
       hints.includes("neon") ||
       hints.includes("carbon") ||
       hints.includes("argon") ||
+      hints.includes("orchestrator") ||
       hints.includes("flash")
     ) {
       pool = "gemini";
@@ -1060,7 +1072,7 @@ function synthesizeCompleteDirectQuotaGroups(
   quota: AgyQuotaSnapshot
 ): AgyDirectQuotaGroup[] {
   const out = [...groups];
-  const hasGeminiGroup = out.some((g) => /gemini|hydrogen|neon|argon|carbon|flash/i.test(`${g.name} ${g.description || ""}`));
+  const hasGeminiGroup = out.some((g) => !/claude|anthropic|3p|gpt|oss/i.test(`${g.name} ${g.description || ""}`));
   if (!hasGeminiGroup && (quota.gemini5h !== null || quota.gemini7d !== null)) {
     const geminiBuckets: AgyDirectQuotaBucket[] = [];
     if (quota.gemini7d !== null) {

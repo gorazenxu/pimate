@@ -58,11 +58,16 @@ import {
   buildAgyModelMeta,
   clampAgyEffortForModel,
   formatAgyModelDisplayName,
+  formatAgyOrchestratorSummary,
+  getAgyOrchestratorExecutorFamilies,
   groupAgyModelsByFamily,
   isAgyFixedEffortModel,
+  normalizeAgyOrchestratorConfig,
   parseAgyModelEffortSuffix,
   pickAgyTitleModel,
   resolveAgyFamilyVariant,
+  resolveAgyOrchestratorPlannerFamily,
+  type AgyOrchestratorConfig,
   type AgyConversationSummary,
   type AgyConversationWorkspaceStatus,
 } from "./AgyAgentClient";
@@ -73,6 +78,7 @@ import {
 } from "./AgyPricing";
 import {
   AgyUsageStore,
+  expandAgyUsageDeltasWithTranscripts,
   getAgyUsageStorePath,
   type AgyUsageSnapshot,
   type AgyUsageTotals,
@@ -96,6 +102,7 @@ import {
   type ActivityDashboardDataset,
   type DashboardEngineScope,
 } from "./PimateUsageDashboard";
+import { computeHitRate, isNewPiUsageRecord, type PiUsageRecord } from "./UsageAccounting";
 import { normalizeAgyFileLinks } from "./AgyFileLinkUtils";
 import {
   extractAgyVaultImagePaths,
@@ -220,6 +227,7 @@ interface ChatTab {
   modelProvider?: string;
   modelId?: string;
   thinkingLevel?: string;
+  agyOrchestrator?: AgyOrchestratorConfig;
   // Last known model metadata reported by Pi (only in memory; do not persist).
   // Used to derive available thinking levels without re-querying every popup.
   piModelMeta?: PiModel | null;
@@ -1163,6 +1171,21 @@ export class PiAgentView extends ItemView {
         modelProvider: engine === "dsh" ? "dsh" : pTab?.modelProvider || (engine === "antigravity" ? "antigravity" : this.plugin.settings.provider),
         modelId: pTab?.modelId || (engine === "dsh" ? "" : engine === "antigravity" ? this.plugin.settings.agyModel : this.plugin.settings.modelId),
         thinkingLevel: pTab?.thinkingLevel || (engine === "dsh" ? "" : engine === "antigravity" ? this.plugin.settings.agyEffort : this.plugin.settings.thinkingLevel),
+        agyOrchestrator: engine === "antigravity"
+          ? normalizeAgyOrchestratorConfig(
+              pTab
+                ? {
+                    plannerEffort: pTab.agyOrchestratorPlannerEffort,
+                    executorModel: pTab.agyOrchestratorExecutorModel,
+                    executorEffort: pTab.agyOrchestratorExecutorEffort,
+                  }
+                : {
+                    plannerEffort: this.plugin.settings.agyOrchestratorPlannerEffort,
+                    executorModel: this.plugin.settings.agyOrchestratorExecutorModel,
+                    executorEffort: this.plugin.settings.agyOrchestratorExecutorEffort,
+                  }
+            )
+          : undefined,
         sessionFile: pTab?.sessionFile,
         sessionId: pTab?.sessionId,
         restored: !!pTab?.sessionFile || !!pTab?.sessionId,
@@ -1196,6 +1219,13 @@ export class PiAgentView extends ItemView {
       modelProvider: defaultEngine === "dsh" ? "dsh" : defaultEngine === "antigravity" ? "antigravity" : this.plugin.settings.provider,
       modelId: defaultEngine === "dsh" ? "" : defaultEngine === "antigravity" ? this.plugin.settings.agyModel : this.plugin.settings.modelId,
       thinkingLevel: defaultEngine === "dsh" ? "" : defaultEngine === "antigravity" ? this.plugin.settings.agyEffort : this.plugin.settings.thinkingLevel,
+      agyOrchestrator: defaultEngine === "antigravity"
+        ? normalizeAgyOrchestratorConfig({
+            plannerEffort: this.plugin.settings.agyOrchestratorPlannerEffort,
+            executorModel: this.plugin.settings.agyOrchestratorExecutorModel,
+            executorEffort: this.plugin.settings.agyOrchestratorExecutorEffort,
+          })
+        : undefined,
       requiresBranchHistoryRpc: false,
     };
     this.tabs.push(tab);
@@ -1811,6 +1841,7 @@ export class PiAgentView extends ItemView {
         agyPath: settings.agyPath,
         modelId,
         effort,
+        orchestrator: this.getEffectiveAgyOrchestratorConfig(tab),
         cwd: vaultBasePath,
         workspacePath: vaultBasePath,
         conversationId: tab?.sessionId,
@@ -1954,7 +1985,7 @@ export class PiAgentView extends ItemView {
 
   private async updateActiveTabModel(provider: string, modelId: string): Promise<void> {
     const tab = this.activeTab;
-    if (!tab?.client || !tab.client.isRunning()) {
+    if (!tab?.client || (tab.engine !== "antigravity" && !tab.client.isRunning())) {
       // A failed Pi process cannot accept set_model. Save the user's explicit
       // selection for this tab so a subsequent tab switch can restart it,
       // without discarding its session or silently choosing another model.
@@ -2031,6 +2062,53 @@ export class PiAgentView extends ItemView {
     // If an effort popup is open, the displayed model just changed; close it
     // so the user reopens with the new model's options.
     if (this.activeTab === tab && this.effortPopupEl) this.closeEffortPopup();
+  }
+
+  private getEffectiveAgyOrchestratorConfig(
+    tab?: ChatTab | null
+  ): AgyOrchestratorConfig {
+    if (tab?.agyOrchestrator !== undefined) {
+      return normalizeAgyOrchestratorConfig(tab.agyOrchestrator);
+    }
+    return normalizeAgyOrchestratorConfig({
+      plannerEffort: this.plugin.settings.agyOrchestratorPlannerEffort,
+      executorModel: this.plugin.settings.agyOrchestratorExecutorModel,
+      executorEffort: this.plugin.settings.agyOrchestratorExecutorEffort,
+    });
+  }
+
+  private async updateActiveTabAgyOrchestratorConfig(
+    nextConfig: AgyOrchestratorConfig
+  ): Promise<void> {
+    const tab = this.activeTab;
+    const isZh = this.plugin.settings.language === "zh";
+    if (tab?.isStreaming) {
+      new Notice(
+        isZh
+          ? "请等当前 Antigravity 回复结束后再调整 Orchestrator 配置"
+          : "Wait for the current Antigravity turn to finish before changing Orchestrator settings"
+      );
+      return;
+    }
+
+    const normalized = normalizeAgyOrchestratorConfig(nextConfig);
+    if (tab?.client instanceof AgyAgentClient) {
+      const resp = await tab.client.setOrchestratorConfig(normalized);
+      if (!resp.success) {
+        new Notice(resp.error || "Failed to update Orchestrator settings");
+        return;
+      }
+    }
+
+    if (tab) {
+      tab.agyOrchestrator = normalized;
+    }
+    this.plugin.settings.agyOrchestratorPlannerEffort = normalized.plannerEffort || "";
+    this.plugin.settings.agyOrchestratorExecutorModel = normalized.executorModel || "";
+    this.plugin.settings.agyOrchestratorExecutorEffort = normalized.executorEffort || "";
+    await this.plugin.saveSettings();
+    await this.persistSessionTabs();
+    this.renderActiveTabModelAndEffort();
   }
 
   private async updateActiveTabThinkingLevel(level: string): Promise<void> {
@@ -4346,7 +4424,11 @@ export class PiAgentView extends ItemView {
         ? (this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID)
         : (this.plugin.settings.modelId || ""));
     if (isAgy && modelId && isAgyFixedEffortModel(modelId)) {
-      return this.plugin.settings.language === "zh" ? "固定" : "Fixed";
+      return formatAgyOrchestratorSummary(
+        this.getEffectiveAgyOrchestratorConfig(tab),
+        this.agyModelsCache,
+        this.plugin.settings.language === "zh"
+      );
     }
     const level =
       fallbackLevel ??
@@ -4765,6 +4847,12 @@ export class PiAgentView extends ItemView {
   private async sendMessage(streamingBehavior?: "steer" | "followUp"): Promise<void> {
     const tab = this.activeTab;
     if (!tab) return;
+    if (tab.engine === "antigravity" && tab.isCompacting) {
+      new Notice(this.plugin.settings.language === "en"
+        ? "Wait for AGY to finish compacting the context."
+        : "AGY 正在压缩上下文，请稍后发送。");
+      return;
+    }
     const transition = tab.engineSwitch;
     if (transition) {
       const input = this.inputEl;
@@ -5935,19 +6023,24 @@ export class PiAgentView extends ItemView {
     const client = tab?.client;
     if (!tab || !client) return;
     const isZh = this.plugin.settings.language === "zh";
+    if (tab.isCompacting) return;
     if (tab.reloadInFlight) {
       new Notice(isZh ? "Pi 正在重新加载资源，请稍候" : "Pi resources are reloading");
       return;
     }
     tab.isCompacting = true;
+    this.setStatus(isZh ? "正在压缩上下文…" : "Compacting context…", "thinking");
     // 保险：60 秒后还在 thinking 就强制重置（防止事件丢失导致水印死转）
     const safetyTimer = window.setTimeout(() => {
-      this.setStatus("⚠️ Compaction stuck (no event)", "warning");
+      if (this.activeTab === tab && tab.client === client) {
+        this.setStatus("⚠️ Compaction is taking longer than expected", "warning");
+      }
     }, 60_000);
     try {
       const result = await client.compact(customInstructions?.trim() || undefined);
       // 响应回来后强制重置状态，不管 compaction_end 事件是否被正确处理
       window.clearTimeout(safetyTimer);
+      if (this.viewClosed || this.activeTab !== tab || tab.client !== client) return;
       this.setStatus("✅ Ready", "ok");
       if (result.success) {
         this.compactedContextActive = true;
@@ -5955,11 +6048,14 @@ export class PiAgentView extends ItemView {
         this.addCompactionSummaryMessage(summary, (result.data as any)?.tokensBefore);
         new Notice(isZh ? "上下文已压缩；可见对话已保留" : "Context compacted; visible chat preserved");
       } else {
-        new Notice(isZh ? "上下文压缩失败" : "Compaction failed");
+        const label = isZh ? "上下文压缩失败" : "Compaction failed";
+        new Notice(result.error ? `${label} · ${result.error}` : label);
       }
     } catch (err) {
       window.clearTimeout(safetyTimer);
-      this.setStatus("✅ Ready", "ok");
+      if (!this.viewClosed && this.activeTab === tab && tab.client === client) {
+        this.setStatus("✅ Ready", "ok");
+      }
       new Notice(`Compaction failed: ${(err as Error).message}`);
     } finally {
       tab.isCompacting = false;
@@ -6979,10 +7075,10 @@ export class PiAgentView extends ItemView {
         itemEl.onclick = (e) => {
           e.stopPropagation();
           const targetModelId = resolveAgyFamilyVariant(family, currentEffort);
+          this.closeModelPopup();
           this.runAsync(async () => {
             await this.updateActiveTabModel("antigravity", targetModelId);
             new Notice(isZh ? `模型已切换为 ${family.name}` : `Model set to ${family.name}`);
-            this.closeModelPopup();
           });
         };
       }
@@ -7005,10 +7101,10 @@ export class PiAgentView extends ItemView {
 
           itemEl.onclick = (e) => {
             e.stopPropagation();
+            this.closeModelPopup();
             this.runAsync(async () => {
               await this.updateActiveTabModel(model.provider, model.id);
               new Notice(isZh ? `模型已切换为 ${shortName}` : `Model set to ${shortName}`);
-              this.closeModelPopup();
             });
           };
         }
@@ -7233,6 +7329,17 @@ export class PiAgentView extends ItemView {
 
     const isZh = this.plugin.settings.language === "zh";
     const tab = this.activeTab;
+    const isAgy = (tab?.engine || this.plugin.settings.defaultEngine) === "antigravity";
+    const activeModelId =
+      tab?.modelId ||
+      tab?.piModelMeta?.id ||
+      (isAgy ? (this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID) : "");
+
+    if (isAgy && activeModelId && isAgyFixedEffortModel(activeModelId)) {
+      this.renderAgyOrchestratorPopup(anchorEl, parent, activeModelId, isZh);
+      return;
+    }
+
     const { options, note } = this.buildThinkingLevelOptions(tab);
 
     this.effortPopupEl = parent.createDiv({ cls: "pi-agent-effort-popup" });
@@ -7283,6 +7390,192 @@ export class PiAgentView extends ItemView {
           await this.updateActiveTabThinkingLevel(option.id);
         });
       }
+    }
+
+    this.effortOutsideClickHandler = (e: MouseEvent) => {
+      if (this.effortPopupEl && !this.effortPopupEl.contains(e.target as Node) && !anchorEl.contains(e.target as Node)) {
+        this.closeEffortPopup();
+      }
+    };
+    const handler = this.effortOutsideClickHandler;
+    window.setTimeout(() => {
+      if (!this.viewClosed && this.effortPopupEl && this.effortOutsideClickHandler === handler) {
+        activeDocument.addEventListener("pointerdown", handler);
+      }
+    }, 0);
+  }
+
+  private renderAgyOrchestratorPopup(
+    anchorEl: HTMLElement,
+    parent: HTMLElement,
+    orchestratorModelId: string,
+    isZh: boolean
+  ): void {
+    const popupEl = parent.createDiv({ cls: "pi-agent-effort-popup pi-agent-orch-popup" });
+    this.effortPopupEl = popupEl;
+
+    const renderContents = () => {
+      if (this.effortPopupEl !== popupEl) return;
+      popupEl.empty();
+
+      const tab = this.activeTab;
+      const config = this.getEffectiveAgyOrchestratorConfig(tab);
+      const cachedModels = this.agyModelsCache;
+      const plannerFamily = resolveAgyOrchestratorPlannerFamily(orchestratorModelId, cachedModels);
+      const execFamilies = getAgyOrchestratorExecutorFamilies(cachedModels);
+
+      const rerenderAfterUpdate = (nextConfig: AgyOrchestratorConfig) => {
+        this.runAsync(async () => {
+          await this.updateActiveTabAgyOrchestratorConfig(nextConfig);
+          renderContents();
+        });
+      };
+
+      // Section 1: Planner Effort
+      const plannerSection = popupEl.createDiv({ cls: "pi-agent-orch-section" });
+      const plannerTitle = plannerFamily
+        ? (isZh ? `规划器 · ${plannerFamily.name}` : `Planner · ${plannerFamily.name}`)
+        : (isZh ? "规划器思考强度" : "Planner Effort");
+      plannerSection.createDiv({ text: plannerTitle, cls: "pi-agent-orch-title" });
+      const plannerChips = plannerSection.createDiv({ cls: "pi-agent-orch-chips" });
+
+      const addPlannerChip = (label: string, effortVal: string) => {
+        const isActive = (config.plannerEffort || "") === effortVal;
+        const chip = plannerChips.createEl("button", {
+          type: "button",
+          text: label,
+          cls: `pi-agent-orch-chip ${isActive ? "is-active" : ""}`,
+        });
+        chip.onclick = (e) => {
+          e.stopPropagation();
+          rerenderAfterUpdate({
+            ...config,
+            plannerEffort: effortVal || undefined,
+          });
+        };
+      };
+
+      addPlannerChip(isZh ? "默认" : "Default", "");
+      if (plannerFamily) {
+        for (const level of plannerFamily.levels) {
+          addPlannerChip(this.getThinkingLevelLabel(level), level);
+        }
+      } else if (!cachedModels?.length) {
+        plannerSection.createDiv({
+          text: isZh ? "正在读取模型目录…" : "Loading model catalog…",
+          cls: "pi-agent-effort-popup-note",
+        });
+      }
+
+      // Section 2: Executor Model
+      popupEl.createDiv({ cls: "pi-agent-orch-divider" });
+      const execSection = popupEl.createDiv({ cls: "pi-agent-orch-section" });
+      execSection.createDiv({
+        text: isZh ? "执行器模型 (Executor)" : "Executor Model",
+        cls: "pi-agent-orch-title",
+      });
+      const execList = execSection.createDiv({ cls: "pi-agent-orch-list" });
+
+      const addExecItem = (label: string, baseId: string, iconModelId?: string) => {
+        const isActive = (config.executorModel || "") === baseId;
+        const item = execList.createDiv({
+          cls: `pi-agent-orch-item ${isActive ? "is-active" : ""}`,
+        });
+        const iconEl = item.createSpan({ cls: "pi-agent-orch-item-icon" });
+        if (iconModelId) {
+          setIcon(iconEl, this.getProviderIconName("antigravity", iconModelId));
+        } else {
+          setIcon(iconEl, "sliders-horizontal");
+        }
+        item.createSpan({ text: label, cls: "pi-agent-orch-item-name" });
+        item.createSpan({ text: "✓", cls: "pi-agent-orch-item-check" });
+        item.onclick = (e) => {
+          e.stopPropagation();
+          if (!baseId) {
+            rerenderAfterUpdate({
+              plannerEffort: config.plannerEffort,
+              executorModel: undefined,
+              executorEffort: undefined,
+            });
+            return;
+          }
+          const targetFam = execFamilies.find((f) => f.baseId === baseId);
+          const nextEffort =
+            config.executorEffort && targetFam?.levels.includes(config.executorEffort as any)
+              ? config.executorEffort
+              : undefined;
+          rerenderAfterUpdate({
+            ...config,
+            executorModel: baseId,
+            executorEffort: nextEffort,
+          });
+        };
+      };
+
+      addExecItem(isZh ? "CLI 默认" : "CLI default", "");
+      for (const fam of execFamilies) {
+        addExecItem(fam.name, fam.baseId, fam.defaultModelId);
+      }
+
+      // Section 3: Executor Effort (when an executor is chosen)
+      const activeExecFamily = config.executorModel
+        ? execFamilies.find(
+            (f) =>
+              f.baseId === config.executorModel ||
+              f.defaultModelId === config.executorModel
+          )
+        : undefined;
+      if (activeExecFamily && activeExecFamily.levels.length > 0) {
+        popupEl.createDiv({ cls: "pi-agent-orch-divider" });
+        const execEffortSection = popupEl.createDiv({ cls: "pi-agent-orch-section" });
+        execEffortSection.createDiv({
+          text: isZh ? "执行器思考强度" : "Executor Effort",
+          cls: "pi-agent-orch-title",
+        });
+        const execEffortChips = execEffortSection.createDiv({ cls: "pi-agent-orch-chips" });
+
+        const addExecEffortChip = (label: string, effortVal: string) => {
+          const isActive = (config.executorEffort || "") === effortVal;
+          const chip = execEffortChips.createEl("button", {
+            type: "button",
+            text: label,
+            cls: `pi-agent-orch-chip ${isActive ? "is-active" : ""}`,
+          });
+          chip.onclick = (e) => {
+            e.stopPropagation();
+            rerenderAfterUpdate({
+              ...config,
+              executorEffort: effortVal || undefined,
+            });
+          };
+        };
+
+        addExecEffortChip(isZh ? "默认" : "Default", "");
+        for (const level of activeExecFamily.levels) {
+          addExecEffortChip(this.getThinkingLevelLabel(level), level);
+        }
+      }
+
+      popupEl.createDiv({
+        text: isZh
+          ? "仅当前会话生效，不改写 CLI 全局配置"
+          : "Session-only override; global CLI config unchanged",
+        cls: "pi-agent-orch-footer",
+      });
+    };
+
+    renderContents();
+
+    if (!this.agyModelsCache || this.agyModelsCache.length === 0) {
+      AgyAgentClient.getAvailableModels(this.plugin.settings.agyPath)
+        .then((models) => {
+          if (this.viewClosed || models.length === 0) return;
+          this.agyModelsCache = models;
+          if (this.effortPopupEl === popupEl) {
+            renderContents();
+          }
+        })
+        .catch(() => undefined);
     }
 
     this.effortOutsideClickHandler = (e: MouseEvent) => {
@@ -9272,6 +9565,9 @@ export class PiAgentView extends ItemView {
       modelProvider: tab.modelProvider,
       modelId: tab.modelId,
       thinkingLevel: tab.thinkingLevel,
+      agyOrchestratorPlannerEffort: tab.agyOrchestrator?.plannerEffort,
+      agyOrchestratorExecutorModel: tab.agyOrchestrator?.executorModel,
+      agyOrchestratorExecutorEffort: tab.agyOrchestrator?.executorEffort,
     }));
     const activeIndex = this.tabs.findIndex((tab) => tab.id === this.activeTabId);
     this.plugin.settings.activeTabIndex = activeIndex >= 0 ? activeIndex : 0;
@@ -9288,6 +9584,14 @@ export class PiAgentView extends ItemView {
       if (saved.modelProvider) this.tabs[i].modelProvider = saved.modelProvider;
       if (saved.modelId) this.tabs[i].modelId = saved.modelId;
       if (typeof saved.thinkingLevel === "string") this.tabs[i].thinkingLevel = saved.thinkingLevel;
+      const restoredOrch = normalizeAgyOrchestratorConfig({
+        plannerEffort: saved.agyOrchestratorPlannerEffort,
+        executorModel: saved.agyOrchestratorExecutorModel,
+        executorEffort: saved.agyOrchestratorExecutorEffort,
+      });
+      if (restoredOrch.plannerEffort || restoredOrch.executorModel || restoredOrch.executorEffort) {
+        this.tabs[i].agyOrchestrator = restoredOrch;
+      }
     }
   }
 
@@ -9374,6 +9678,7 @@ export class PiAgentView extends ItemView {
       tab.modelProvider = "dsh";
       tab.modelId = "";
       tab.thinkingLevel = "";
+      tab.agyOrchestrator = undefined;
     } else if (newEngine === "antigravity") {
       const clamped = clampAgyEffortForModel(
         this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID,
@@ -9383,11 +9688,17 @@ export class PiAgentView extends ItemView {
       tab.modelProvider = "antigravity";
       tab.modelId = clamped.modelId;
       tab.thinkingLevel = clamped.effort;
+      tab.agyOrchestrator = normalizeAgyOrchestratorConfig({
+        plannerEffort: this.plugin.settings.agyOrchestratorPlannerEffort,
+        executorModel: this.plugin.settings.agyOrchestratorExecutorModel,
+        executorEffort: this.plugin.settings.agyOrchestratorExecutorEffort,
+      });
       tab.piModelMeta = buildAgyModelMeta(clamped.modelId, this.agyModelsCache);
     } else {
       tab.modelProvider = this.plugin.settings.provider;
       tab.modelId = this.plugin.settings.modelId;
       tab.thinkingLevel = this.plugin.settings.thinkingLevel;
+      tab.agyOrchestrator = undefined;
     }
 
     const name = AGENT_BRANDS[newEngine].fullName;
@@ -12227,11 +12538,6 @@ function fmtDateCompact(iso: string | null): string {
   const d = new Date(iso);
   return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
-function computeHitRate(input: number, cacheRead: number, cacheWrite = 0): number | null {
-  const denom = input + cacheRead + cacheWrite;
-  if (denom <= 0) return null;
-  return cacheRead / denom;
-}
 function hitRateColor(hr: number | null): string {
   if (hr === null) return "var(--text-muted)";
   if (hr >= 0.7) return "rgba(34, 197, 94, 0.95)";
@@ -12358,8 +12664,6 @@ function buildRange(
 }
 
 // 一条精简的用量记录（按文件持久化，供增量缓存与范围过滤复用）：
-// [ts, provider, model, input, output, cacheRead, cacheWrite, total, cost]
-type UsageRecord = [number, string, string, number, number, number, number, number, number];
 // [ts, provider, model]
 type RequestRecord = [number, string, string];
 
@@ -12368,7 +12672,8 @@ interface UsageCacheFile {
   mtimeMs: number;
   processedLines: number;
   processedBytes?: number;
-  records: UsageRecord[];
+  records: PiUsageRecord[];
+  hasEntryIds?: boolean;
   requestRecords: RequestRecord[];
   currentProvider: string;
   currentModel: string;
@@ -12447,7 +12752,7 @@ export function parseUsageFile(
       }
     }
 
-    const records: UsageRecord[] = canResume && cached ? cached.records.slice() : [];
+    const records: PiUsageRecord[] = canResume && cached ? cached.records.slice() : [];
     const requestRecords: RequestRecord[] = canResume && cached
       ? (cached.requestRecords || []).slice()
       : [];
@@ -12464,6 +12769,7 @@ export function parseUsageFile(
         processedLines,
         processedBytes,
         records,
+        hasEntryIds: cached?.hasEntryIds,
         requestRecords,
         currentProvider,
         currentModel,
@@ -12531,7 +12837,8 @@ export function parseUsageFile(
                   const total =
                     Number(usage.totalTokens) || input + output + cacheRead + cacheWrite;
                   const cost = Number(usage.cost?.total) || 0;
-                  records.push([ts, provider, model, input, output, cacheRead, cacheWrite, total, cost]);
+                  const entryId = typeof evt.id === "string" ? evt.id : undefined;
+                  records.push([ts, provider, model, input, output, cacheRead, cacheWrite, total, cost, entryId]);
                 }
               }
             }
@@ -12549,6 +12856,7 @@ export function parseUsageFile(
       processedLines,
       processedBytes,
       records,
+      hasEntryIds: !canResume || cached?.hasEntryIds === true,
       requestRecords,
       currentProvider,
       currentModel,
@@ -12570,7 +12878,7 @@ export function parseUsageFile(
 }
 
 // 增量扫描：mtime+size 未变的文件直接复用缓存记录，只读变化的文件；
-// 清理已删除文件；有变更时回写缓存。
+// 保留已删除文件的历史；有变更时回写缓存。
 export function scanUsageIncremental(
   sessionsBaseDir: string,
   cachePath: string
@@ -12600,10 +12908,13 @@ export function scanUsageIncremental(
         }
         const rel = relative(sessionsBaseDir, fullPath).replace(/\\/g, "/");
         const cached = cache.perFile[rel];
-        if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+        if (cached?.hasEntryIds && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
           continue; // 命中缓存，复用 cached.records
         }
-        cache.perFile[rel] = parseUsageFile(fullPath, cached, st);
+        const parsed = parseUsageFile(fullPath, cached?.hasEntryIds ? cached : undefined, st);
+        // Keep old records if the file disappeared or became unreadable during migration.
+        if (cached && !parsed.hasEntryIds) continue;
+        cache.perFile[rel] = parsed;
         dirty = true;
       }
     }
@@ -12638,6 +12949,7 @@ function aggregateUsage(
     unknownAgyUsageRequests: 0,
   };
   let sessionCount = 0;
+  const seenUsage = new Set<string>();
   for (const key of Object.keys(perFile)) {
     const cacheFile = perFile[key];
     const fileRecords = cacheFile.records;
@@ -12647,6 +12959,7 @@ function aggregateUsage(
       if (ts && ((from != null && ts < from) || (to != null && ts > to))) {
         continue;
       }
+      if (!isNewPiUsageRecord(r, seenUsage)) continue;
       const provider = r[1];
       const model = r[2];
       const row = getUsageModelRow(byModel, provider, model);
@@ -12743,6 +13056,9 @@ export function deriveAgyUsageDeltas(
   const seen = new Set<string>();
   for (const snapshot of snapshots) {
     const totals = snapshot.cumulative;
+    // A zero-only frame provides no usable baseline. The next valid snapshot
+    // may still include every token observed before it.
+    if (!agyUsageHasValues(totals)) continue;
     const key = [
       snapshot.conversationId,
       snapshot.numTurns ?? "",
@@ -12837,7 +13153,13 @@ async function scanAgyUsageRange(
     null
   );
 
-  for (const { snapshot, delta, baseline } of deriveAgyUsageDeltas(snapshots)) {
+  const { deltas: expandedDeltas, expandedConversationIds } =
+    await expandAgyUsageDeltasWithTranscripts(deriveAgyUsageDeltas(snapshots), {
+      dataDir: AgyAgentClient.getAgyDataDir(),
+      isOrchestratorModel: isAgyFixedEffortModel,
+    });
+
+  for (const { snapshot, delta, baseline, fromTranscript } of expandedDeltas) {
     // A first observation of an existing conversation contains AGY's entire
     // historical cumulative usage. Keep it available in "All time", but do
     // not attribute that old usage to the day on which Pimate first saw it.
@@ -12851,15 +13173,21 @@ async function scanAgyUsageRange(
     const cost = calculateAgyCost(model, delta, snapshot.observedAt);
     const row = getUsageModelRow(byModel, provider, model);
     row.costKnown = row.costKnown && cost !== null;
-    const isLegacySnapshot =
-      trackingStartedAt == null || snapshot.observedAt < trackingStartedAt;
-    if (isLegacySnapshot) {
-      // Preserve the old visible count without pretending it was recovered
-      // from AGY history. The UI marks this value as approximate.
+    if (fromTranscript) {
+      // Each PLANNER_RESPONSE record in transcript.jsonl is one actual model call.
       row.requestCount += 1;
-      row.requestCountExact = false;
       totals.requestCount += 1;
-      totals.requestCountExact = false;
+    } else {
+      const isLegacySnapshot =
+        trackingStartedAt == null || snapshot.observedAt < trackingStartedAt;
+      if (isLegacySnapshot) {
+        // Preserve the old visible count without pretending it was recovered
+        // from AGY history. The UI marks this value as approximate.
+        row.requestCount += 1;
+        row.requestCountExact = false;
+        totals.requestCount += 1;
+        totals.requestCountExact = false;
+      }
     }
     row.input += delta.input;
     row.output += delta.output;
@@ -12897,6 +13225,12 @@ async function scanAgyUsageRange(
     if (
       (from != null && request.observedAt < from) ||
       (to != null && request.observedAt > to)
+    ) {
+      continue;
+    }
+    if (
+      expandedConversationIds.has(request.conversationId) &&
+      isAgyFixedEffortModel(request.model)
     ) {
       continue;
     }
@@ -13328,10 +13662,17 @@ class UsageStatsModal extends Modal {
               AgyUsageStore.readAll(),
               AgyRequestStore.readAll(),
             ]);
+            const { deltas: agyDeltas } = await expandAgyUsageDeltasWithTranscripts(
+              deriveAgyUsageDeltas(snapshots),
+              {
+                dataDir: AgyAgentClient.getAgyDataDir(),
+                isOrchestratorModel: isAgyFixedEffortModel,
+              }
+            );
             if (reqId !== this.reqId) return;
             this.dashData = buildActivityDashboardDataset({
               piPerFile: piCache.perFile,
-              agyDeltas: deriveAgyUsageDeltas(snapshots),
+              agyDeltas,
               agyRequests: requestRecords,
               dshPerFile: dshCache.perFile,
               engineScope: this.engineScope,

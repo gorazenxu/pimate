@@ -51,6 +51,7 @@ export function normalizeAgyPricingFamily(modelId: string): string {
     return "gemini-3.5-flash-lite";
   }
   if (s.includes("hydrogen") || s.includes("worker-agy")) return "gemini-4-hydrogen";
+  if (s.includes("helium")) return "gemini-helium";
   if (s.includes("neon") || s === "gemini-pro-orchestrator-neon") return "gemini-4-neon";
   if (
     s.includes("4-carbon") ||
@@ -87,7 +88,8 @@ export function getAgyModelPricing(
 ): AgyModelPricing | null {
   const family = normalizeAgyPricingFamily(modelId);
   switch (family) {
-    case "gemini-4-hydrogen": {
+    case "gemini-4-hydrogen":
+    case "gemini-helium": {
       return {
         modelFamily: family,
         inputPerMillion: 1.5,

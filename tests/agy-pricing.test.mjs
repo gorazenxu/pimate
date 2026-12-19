@@ -15,7 +15,7 @@ const bundle = await build({
 });
 const compiled = new Module(`${root}agy-pricing-test.cjs`);
 compiled._compile(bundle.outputFiles[0].text, `${root}agy-pricing-test.cjs`);
-const { calculateAgyCost, calculateReferenceFallbackCost, getAgyAccountingTotal } = compiled.exports;
+const { calculateAgyCost, calculateReferenceFallbackCost, getAgyAccountingTotal, getAgyModelPricing, normalizeAgyPricingFamily } = compiled.exports;
 
 test("AGY accounting total adds cache reads to the raw total", () => {
   // Official headless docs show a per-step payload where total_tokens is
@@ -76,6 +76,14 @@ test("AGY pricing covers Gemini 4, Orchestrator, and Claude 4.6 models", () => {
 
   assert.ok(Math.abs(calculateAgyCost("gemini-4-hydrogen-medium", usage, nov2026) - 9.075) < 1e-9);
   assert.ok(Math.abs(calculateAgyCost("gemini-4-hydrogen-high", usage, dec2026) - 9.075) < 1e-9);
+  assert.equal(normalizeAgyPricingFamily("gemini-helium-high"), "gemini-helium");
+  assert.deepEqual(getAgyModelPricing("gemini-helium-high", dec2026), {
+    modelFamily: "gemini-helium",
+    inputPerMillion: 1.5,
+    outputPerMillion: 7.5,
+    cacheReadPerMillion: 0.075,
+  });
+  assert.ok(Math.abs(calculateAgyCost("gemini-helium-high", usage, dec2026) - 9.075) < 1e-9);
   assert.ok(Math.abs(calculateAgyCost("gemini-pro-orchestrator-neon", usage, nov2026) - 18.15) < 1e-9);
   assert.ok(Math.abs(calculateAgyCost("gemini-4-argon-high", usage, nov2026) - 12.1) < 1e-9);
   assert.ok(Math.abs(calculateAgyCost("gemini-4-argon-high", usage, dec2026) - 24.2) < 1e-9);

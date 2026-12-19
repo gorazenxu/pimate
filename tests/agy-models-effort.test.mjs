@@ -24,10 +24,13 @@ const {
   AGY_PRINT_TIMEOUT,
   AgyAgentClient,
   buildAgyModelMeta,
+  buildAgyOrchestratorSettingsPayload,
   buildAgyThinkingLevelMap,
   clampAgyEffortForModel,
   formatAgyModelDisplayName,
+  formatAgyOrchestratorSummary,
   getAgyModelEffortLevels,
+  getAgyOrchestratorExecutorFamilies,
   groupAgyModelsByFamily,
   isAgyFixedEffortModel,
   parseAgyModelEffortSuffix,
@@ -35,6 +38,7 @@ const {
   pickAgyTitleModel,
   resolveAgyFamilyVariant,
   resolveAgyOrchestratorAlias,
+  resolveAgyOrchestratorPlannerFamily,
   resolveAgySpawn,
 } = compiled.exports;
 
@@ -558,4 +562,228 @@ test("onAccountSwitched stops idle child without destroying client and defers wh
   assert.equal(killedSignals.length, 1);
   assert.equal(client.process, null);
   assert.equal(client.destroyed, false);
+});
+
+test("Orchestrator planner/executor helpers are catalog-driven for current and future models", () => {
+  const catalog = parseAgyModelsOutput([
+    "gemini-4-neon-low              Gemini 4 Neon (Low)",
+    "gemini-4-neon-medium           Gemini 4 Neon (Medium)",
+    "gemini-4-neon-high             Gemini 4 Neon (High)",
+    "gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)",
+    "gemini-helium-low              Gemini Helium (Low)",
+    "gemini-helium-medium           Gemini Helium (Medium)",
+    "gemini-helium-high             Gemini Helium (High)",
+    "gemini-helium-xhigh            Gemini Helium (XHigh)",
+    "gemini-4-hydrogen-medium       Gemini 4 Hydrogen (Medium)",
+    "gemini-4-hydrogen-high         Gemini 4 Hydrogen (High)",
+    "gemini-pro-orchestrator-neon   Orchestrator (Neon)",
+    "gemini-5-xenon-low             Gemini 5 Xenon (Low)",
+    "gemini-5-xenon-high            Gemini 5 Xenon (High)",
+    "gemini-pro-orchestrator-xenon  Orchestrator (Xenon)",
+    "claude-sonnet-5-5-high         Claude Sonnet 5.5 (High)",
+  ].join("\n"));
+
+  // Current Neon Orchestrator
+  const neonPlanner = resolveAgyOrchestratorPlannerFamily("gemini-pro-orchestrator-neon", catalog);
+  assert.equal(neonPlanner?.baseId, "gemini-4-neon");
+  assert.deepEqual(neonPlanner?.levels, ["low", "medium", "high", "xhigh"]);
+
+  // Unseen future model (Xenon) works with zero code changes
+  const xenonPlanner = resolveAgyOrchestratorPlannerFamily("gemini-pro-orchestrator-xenon", catalog);
+  assert.equal(xenonPlanner?.baseId, "gemini-5-xenon");
+  assert.deepEqual(xenonPlanner?.levels, ["low", "high"]);
+
+  // Executor families exclude Orchestrator models and include future models
+  const execIds = getAgyOrchestratorExecutorFamilies(catalog).map((f) => f.baseId);
+  assert.deepEqual(execIds, [
+    "gemini-4-neon",
+    "gemini-helium",
+    "gemini-4-hydrogen",
+    "gemini-5-xenon",
+    "claude-sonnet-5-5",
+  ]);
+
+  // Payload emits model IDs (not display names)
+  assert.deepEqual(
+    buildAgyOrchestratorSettingsPayload(
+      "gemini-pro-orchestrator-neon",
+      { plannerEffort: "medium", executorModel: "gemini-helium", executorEffort: "high" },
+      catalog
+    ),
+    {
+      orchestrator: {
+        planner: "gemini-4-neon-medium",
+        executor: "gemini-helium-high",
+      },
+    }
+  );
+
+  // Unknown executor in current account catalog is omitted cleanly
+  assert.deepEqual(
+    buildAgyOrchestratorSettingsPayload(
+      "gemini-pro-orchestrator-neon",
+      { plannerEffort: "high", executorModel: "gemini-nonexistent" },
+      catalog
+    ),
+    {
+      orchestrator: {
+        planner: "gemini-4-neon-high",
+      },
+    }
+  );
+
+  // Empty overrides return null (do not pass --settings)
+  assert.equal(
+    buildAgyOrchestratorSettingsPayload("gemini-pro-orchestrator-neon", {}, catalog),
+    null
+  );
+
+  // Non-orchestrator models never emit --settings payload
+  assert.equal(
+    buildAgyOrchestratorSettingsPayload(
+      "gemini-4-neon-high",
+      { plannerEffort: "medium", executorModel: "gemini-helium" },
+      catalog
+    ),
+    null
+  );
+
+  // Summary labels
+  assert.equal(formatAgyOrchestratorSummary({}, catalog, true), "默认");
+  assert.equal(formatAgyOrchestratorSummary({}, catalog, false), "Default");
+  assert.equal(
+    formatAgyOrchestratorSummary({ executorModel: "gemini-helium", executorEffort: "high" }, catalog, true),
+    "Helium · High"
+  );
+  assert.equal(
+    formatAgyOrchestratorSummary(
+      { plannerEffort: "medium", executorModel: "gemini-helium", executorEffort: "high" },
+      catalog,
+      false
+    ),
+    "P:Med · Helium · High"
+  );
+  assert.equal(
+    formatAgyOrchestratorSummary({ plannerEffort: "medium" }, catalog, true),
+    "规划 Med"
+  );
+});
+
+test("setOrchestratorConfig rejects while streaming and recycles idle running process when payload changes", async () => {
+  const catalog = parseAgyModelsOutput([
+    "gemini-4-neon-medium           Gemini 4 Neon (Medium)",
+    "gemini-4-neon-high             Gemini 4 Neon (High)",
+    "gemini-helium-high             Gemini Helium (High)",
+    "gemini-pro-orchestrator-neon   Orchestrator (Neon)",
+  ].join("\n"));
+
+  const client = new AgyAgentClient({
+    agyPath: "agy",
+    modelId: "gemini-pro-orchestrator-neon",
+    trackUsage: false,
+  });
+  const cacheKey = client.getModelsCacheKey();
+  AgyAgentClient.modelsCache.set(cacheKey, catalog);
+
+  let recycles = 0;
+  client.recycleIdleProcess = async () => {
+    recycles++;
+  };
+  client.isRunning = () => true;
+
+  try {
+    client.isTurnStreaming = true;
+    const blocked = await client.setOrchestratorConfig({ executorModel: "gemini-helium", executorEffort: "high" });
+    assert.equal(blocked.success, false);
+    assert.equal(recycles, 0);
+
+    client.isTurnStreaming = false;
+    const updated = await client.setOrchestratorConfig({
+      plannerEffort: "medium",
+      executorModel: "gemini-helium",
+      executorEffort: "high",
+    });
+    assert.equal(updated.success, true);
+    assert.equal(recycles, 1);
+
+    // Identical payload does not recycle again
+    const same = await client.setOrchestratorConfig({
+      plannerEffort: "medium",
+      executorModel: "gemini-helium",
+      executorEffort: "high",
+    });
+    assert.equal(same.success, true);
+    assert.equal(recycles, 1);
+  } finally {
+    AgyAgentClient.clearModelsCache();
+  }
+});
+
+test("setOrchestratorConfig fetches models when cache is empty before deciding recycle", async () => {
+  const catalog = parseAgyModelsOutput([
+    "gemini-4-neon-medium           Gemini 4 Neon (Medium)",
+    "gemini-helium-high             Gemini Helium (High)",
+    "gemini-pro-orchestrator-neon   Orchestrator (Neon)",
+  ].join("\n"));
+
+  const originalGetModels = AgyAgentClient.getAvailableModels;
+  let fetchCalls = 0;
+  AgyAgentClient.clearModelsCache();
+  AgyAgentClient.getAvailableModels = async () => {
+    fetchCalls++;
+    return catalog;
+  };
+
+  const client = new AgyAgentClient({
+    agyPath: "agy",
+    modelId: "gemini-pro-orchestrator-neon",
+    trackUsage: false,
+  });
+  let recycles = 0;
+  client.recycleIdleProcess = async () => {
+    recycles++;
+  };
+  client.isRunning = () => true;
+
+  try {
+    const res = await client.setOrchestratorConfig({
+      plannerEffort: "medium",
+      executorModel: "gemini-helium",
+      executorEffort: "high",
+    });
+    assert.equal(res.success, true);
+    assert.equal(fetchCalls, 1);
+    assert.equal(recycles, 1);
+  } finally {
+    AgyAgentClient.getAvailableModels = originalGetModels;
+    AgyAgentClient.clearModelsCache();
+  }
+});
+
+test("stale init event from previous AGY model cannot overwrite switch back to Orchestrator", async () => {
+  const client = new AgyAgentClient({
+    agyPath: "agy",
+    modelId: "gemini-4-neon-medium",
+    trackUsage: false,
+  });
+  client.activeProcessConfigGen = client.configGeneration;
+
+  let recycles = 0;
+  client.recycleIdleProcess = async () => {
+    recycles++;
+  };
+  client.isRunning = () => true;
+
+  const res = await client.setModel("antigravity", "gemini-pro-orchestrator-neon");
+  assert.equal(res.success, true);
+  assert.equal(client.currentModelId, "gemini-pro-orchestrator-neon");
+  assert.equal(recycles, 1);
+
+  // Simulate late init arriving from the superseded Neon process
+  client.handleAgyEvent({
+    event: "init",
+    conversation_id: "11111111-2222-3333-4444-555555555555",
+    init: { model: "gemini-4-neon-medium", tools: [] },
+  });
+  assert.equal(client.currentModelId, "gemini-pro-orchestrator-neon");
 });
