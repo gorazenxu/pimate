@@ -65,6 +65,7 @@ import {
   normalizeAgyOrchestratorConfig,
   parseAgyModelEffortSuffix,
   pickAgyTitleModel,
+  readAgyCliOrchestratorDefaults,
   resolveAgyFamilyVariant,
   resolveAgyOrchestratorPlannerFamily,
   type AgyOrchestratorConfig,
@@ -7423,6 +7424,7 @@ export class PiAgentView extends ItemView {
       const cachedModels = this.agyModelsCache;
       const plannerFamily = resolveAgyOrchestratorPlannerFamily(orchestratorModelId, cachedModels);
       const execFamilies = getAgyOrchestratorExecutorFamilies(cachedModels);
+      const cliDefaults = readAgyCliOrchestratorDefaults();
 
       const rerenderAfterUpdate = (nextConfig: AgyOrchestratorConfig) => {
         this.runAsync(async () => {
@@ -7433,10 +7435,19 @@ export class PiAgentView extends ItemView {
 
       // Section 1: Planner Effort
       const plannerSection = popupEl.createDiv({ cls: "pi-agent-orch-section" });
+      const plannerTitleRow = plannerSection.createDiv({ cls: "pi-agent-orch-title-row" });
       const plannerTitle = plannerFamily
         ? (isZh ? `规划器 · ${plannerFamily.name}` : `Planner · ${plannerFamily.name}`)
         : (isZh ? "规划器思考强度" : "Planner Effort");
-      plannerSection.createDiv({ text: plannerTitle, cls: "pi-agent-orch-title" });
+      plannerTitleRow.createDiv({ text: plannerTitle, cls: "pi-agent-orch-title" });
+      if (cliDefaults.planner) {
+        const parenMatch = cliDefaults.planner.match(/\(([^)]+)\)/);
+        const plannerHint = parenMatch ? parenMatch[1].trim() : cliDefaults.planner;
+        plannerTitleRow.createDiv({
+          text: `CLI: ${plannerHint}`,
+          cls: "pi-agent-orch-title-hint",
+        });
+      }
       const plannerChips = plannerSection.createDiv({ cls: "pi-agent-orch-chips" });
 
       const addPlannerChip = (label: string, effortVal: string) => {
@@ -7512,7 +7523,10 @@ export class PiAgentView extends ItemView {
         };
       };
 
-      addExecItem(isZh ? "CLI 默认" : "CLI default", "");
+      const defaultExecLabel = cliDefaults.executor
+        ? (isZh ? `CLI 默认 · ${cliDefaults.executor}` : `CLI default · ${cliDefaults.executor}`)
+        : (isZh ? "CLI 默认（跟随系统）" : "CLI default (auto)");
+      addExecItem(defaultExecLabel, "");
       for (const fam of execFamilies) {
         addExecItem(fam.name, fam.baseId, fam.defaultModelId);
       }

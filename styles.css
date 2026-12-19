@@ -2879,12 +2879,28 @@ button.pi-agent-mini-action {
   gap: 6px;
 }
 
+.pi-agent-orch-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
 .pi-agent-orch-title {
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.2px;
   color: var(--text-muted);
   padding: 0 2px;
+}
+
+.pi-agent-orch-title-hint {
+  font-size: 10.5px;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-right: 2px;
 }
 
 .pi-agent-orch-chips {

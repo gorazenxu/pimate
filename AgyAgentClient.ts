@@ -520,6 +520,25 @@ export function parseAgyModelsOutput(stdout: string): PiModel[] {
 
 const AGY_EFFORT_LABEL_SUFFIX_RE = /\s*\((?:low|medium|high|xhigh|extra|max)\)\s*$/i;
 
+export function readAgyCliOrchestratorDefaults(
+  dataDir = AgyAgentClient.getAgyDataDir()
+): { planner?: string; executor?: string } {
+  try {
+    const raw = fs.readFileSync(path.join(dataDir, "settings.json"), "utf8");
+    const parsed = JSON.parse(raw) as { orchestrator?: { planner?: unknown; executor?: unknown } };
+    const orch = parsed?.orchestrator;
+    if (!orch || typeof orch !== "object") return {};
+    const planner = typeof orch.planner === "string" ? orch.planner.trim() : "";
+    const executor = typeof orch.executor === "string" ? orch.executor.trim() : "";
+    return {
+      ...(planner ? { planner } : {}),
+      ...(executor ? { executor } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 export function normalizeAgyOrchestratorConfig(
   config?: AgyOrchestratorConfig | null
 ): AgyOrchestratorConfig {
