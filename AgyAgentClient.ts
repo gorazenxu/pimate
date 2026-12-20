@@ -2,6 +2,7 @@ import { ChildProcess, spawn, execFile, type SpawnOptions } from "child_process"
 import { StringDecoder } from "string_decoder";
 import { EventEmitter } from "events";
 import { createInterface } from "readline";
+import { fileURLToPath } from "url";
 import * as path from "path";
 import * as fs from "fs";
 import * as os from "os";
@@ -26,6 +27,7 @@ import {
   clearCachedAgyQuotaStatus,
   evaluateAgyAutoSwitch,
   fetchDirectAgyQuotaStatus,
+  readAgyAccountMarker,
   readCachedAgyQuotaStatus,
   resolveActiveAgyAccountEmail,
 } from "./AgyAccounts";
@@ -87,6 +89,7 @@ export interface AgyQuotaBucket {
   name: string;
   window: string;
   remainingFraction: number;
+  carried?: boolean;
   resetTime?: string;
 }
 
@@ -1046,8 +1049,12 @@ export class AgyAgentClient extends EventEmitter {
   } | null = null;
   private static quotaRequest: {
     path: string;
+    forced: boolean;
+    manual: boolean;
+    startedAt: number;
     promise: Promise<RpcResponse<AgyQuotaStatus>>;
   } | null = null;
+  private static quotaRevision = 0;
   private static modelsCache = new Map<string, PiModel[]>();
   private static modelsCacheExpiresAt = new Map<string, number>();
   private static modelsRequests = new Map<string, Promise<PiModel[]>>();
@@ -1069,11 +1076,29 @@ export class AgyAgentClient extends EventEmitter {
   private static quotaCalibratedListeners = new Set<(data: AgyQuotaStatus) => void>();
   private static cliCalibrationPromise: Promise<void> | null = null;
   private static lastCliCalibrationAttemptAt = 0;
+  private static accountMarker?: string;
+  private static cacheRevision = 0;
+  private processAccountMarker = "";
+
+  private static readAccountMarker(): string {
+    return isNodeTestEnvironment() ? "" : readAgyAccountMarker();
+  }
+
+  private static syncAccountMarker(): string {
+    const next = this.readAccountMarker();
+    if (this.accountMarker !== undefined && next !== this.accountMarker) this.invalidateMemoryCaches();
+    this.accountMarker = next;
+    return next;
+  }
 
   static setAutoSwitchHandler(
     handler: ((info: { fromEmail?: string; toEmail: string; message?: string }) => void) | null
   ): void {
     AgyAgentClient.autoSwitchHandler = handler;
+    if (!handler && this.postTurnQuotaTimer) {
+      clearTimeout(this.postTurnQuotaTimer);
+      this.postTurnQuotaTimer = null;
+    }
   }
 
   static onQuotaCalibrated(listener: (data: AgyQuotaStatus) => void): () => void {
@@ -1088,6 +1113,10 @@ export class AgyAgentClient extends EventEmitter {
   private buffer = "";
   private decoder = new StringDecoder("utf8");
   private destroyed = false;
+  private disposeRequested = false;
+  private preferenceRevision = 0;
+  private abortPromise: Promise<RpcResponse> | null = null;
+  private stopRevision = 0;
   private processGeneration = 0;
   private configGeneration = 0;
   private activeProcessConfigGen = 0;
@@ -1173,10 +1202,12 @@ export class AgyAgentClient extends EventEmitter {
   }
 
   isRunning(): boolean {
-    return this.process !== null && !this.process.killed;
+    return !this.disposeRequested && this.process !== null && !this.process.killed &&
+      this.process.exitCode == null && this.process.signalCode == null;
   }
 
   private static getTranscriptPath(dataDir: string, conversationId: string): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(conversationId)) throw new Error("Invalid AGY conversation ID");
     return path.join(
       dataDir,
       "brain",
@@ -1379,6 +1410,13 @@ export class AgyAgentClient extends EventEmitter {
     total: number;
   }> {
     if (!this.conversationId) return { messages: [], before: 0, total: shown };
+    // The merged baseline may contain unflushed local turns. Paging it by
+    // display position avoids counting those rows as native transcript lines.
+    if (this.historyLoadedConversationId === this.conversationId && this.historyLoadedLimit === 0) {
+      const end = before ?? Math.max(0, this.historyMessages.length - shown);
+      const start = limit > 0 ? Math.max(0, end - limit) : 0;
+      return { messages: this.historyMessages.slice(start, end), before: start, total: end + shown };
+    }
     const file = AgyAgentClient.getTranscriptPath(this.getAgyDataDir(), this.conversationId);
     const stat = await fs.promises.stat(file);
     const renderedSize = Number(this.historyFileSignature?.split(":").at(-1));
@@ -1403,19 +1441,7 @@ export class AgyAgentClient extends EventEmitter {
       }
     };
 
-    if (before === undefined) {
-      let nativeShown = shown;
-      // Locally retained turns can be present in the visible tail before they
-      // have been written by AGY. Find the first matching native message.
-      for (const message of this.historyMessages.slice(-shown)) {
-        const index = this.historyNativeMessages.indexOf(message);
-        if (index >= 0) {
-          nativeShown = this.historyNativeMessages.length - index;
-          break;
-        }
-      }
-      before = Math.max(0, await scan(() => true) - nativeShown);
-    }
+    if (before === undefined) before = Math.max(0, await scan(() => true) - shown);
 
     const end = before;
     const start = limit > 0 ? Math.max(0, end - limit) : 0;
@@ -1463,27 +1489,22 @@ export class AgyAgentClient extends EventEmitter {
     this.lastTranscriptSignature = null;
     // Turn ordinals require a complete native baseline. Limited UI callers
     // still receive a tail below, but cannot match a new "OK" to an old one.
-    const persistedMessages = this.loadTranscriptHistory(this.historyOverlayTurns.length ? 0 : requestedLimit);
+    const readLimit = this.historyOverlayTurns.length ? 0 : requestedLimit;
+    const persistedMessages = this.loadTranscriptHistory(readLimit);
     if (persistedMessages.length > 0) this.historyNativeMessages = persistedMessages;
     const merged = mergeAgyHistory(this.historyNativeMessages, this.historyOverlayTurns);
-    const mergedMessages = merged.messages;
     this.historyOverlayTurns = merged.pendingTurns;
-    this.historyMessages = requestedLimit > 0
-      ? mergedMessages.slice(-requestedLimit)
-      : mergedMessages;
+    this.historyMessages = merged.messages;
     const isComplete =
-      requestedLimit === 0 ||
+      readLimit === 0 ||
       (persistedMessages.length > 0 &&
         !this.lastTranscriptTruncated &&
         !this.lastTranscriptHasMore &&
-        persistedMessages.length < requestedLimit);
+        (this.lastTranscriptSignature !== null || persistedMessages.length < requestedLimit));
     this.historyLoadedConversationId = this.conversationId;
     this.historyLoadedLimit = isComplete ? 0 : requestedLimit;
-    this.historyIsPartial =
-      requestedLimit > 0 &&
-      (this.lastTranscriptTruncated ||
-        this.lastTranscriptHasMore ||
-        persistedMessages.length >= requestedLimit);
+    this.historyIsPartial = !isComplete && (this.lastTranscriptTruncated ||
+      this.lastTranscriptHasMore || persistedMessages.length >= requestedLimit);
     if (this.lastTranscriptSignature) {
       this.historyFileSignature = this.lastTranscriptSignature;
     }
@@ -1744,6 +1765,10 @@ export class AgyAgentClient extends EventEmitter {
   }
 
   private resetHistoryCache(): void {
+    this.lastAssistantText = "";
+    this.lastAssistantThinking = "";
+    this.activeTurnBlocks = [];
+    this.retryablePrompt = null;
     this.historyMessages = [];
     this.historyNativeMessages = [];
     this.historyOverlayTurns = [];
@@ -1831,14 +1856,9 @@ export class AgyAgentClient extends EventEmitter {
     this.lastTranscriptHasMore = snapshot.hasMore;
     this.lastTranscriptSignature = snapshot.signature;
     this.historyLoadedConversationId = conversationId;
-    const isComplete =
-      !snapshot.truncated &&
-      !snapshot.hasMore &&
-      (limit === 0 || (snapshot.messages.length > 0 && snapshot.messages.length < limit));
+    const isComplete = !snapshot.truncated && !snapshot.hasMore;
     this.historyLoadedLimit = isComplete ? 0 : limit;
-    this.historyIsPartial =
-      limit > 0 &&
-      (snapshot.truncated || snapshot.hasMore || snapshot.messages.length >= limit);
+    this.historyIsPartial = !isComplete;
     this.historyFileSignature = snapshot.signature;
     this.historyNeedsReload = false;
   }
@@ -1906,13 +1926,11 @@ export class AgyAgentClient extends EventEmitter {
   }
 
   private schedulePostTurnQuotaRefresh(): void {
-    if (
-      process.env.NODE_TEST_CONTEXT ||
-      process.execArgv.includes("--test") ||
-      process.argv.includes("--test")
-    ) {
-      return;
-    }
+    const handler = AgyAgentClient.autoSwitchHandler;
+    if (!handler || isNodeTestEnvironment()) return;
+    const marker = this.processAccountMarker;
+    const current = () => handler === AgyAgentClient.autoSwitchHandler &&
+      marker === AgyAgentClient.syncAccountMarker();
     const now = Date.now();
     if (now - AgyAgentClient.lastPostTurnQuotaRefreshAt < 20_000) return;
     if (AgyAgentClient.postTurnQuotaTimer) clearTimeout(AgyAgentClient.postTurnQuotaTimer);
@@ -1922,10 +1940,11 @@ export class AgyAgentClient extends EventEmitter {
       AgyAgentClient.lastPostTurnQuotaRefreshAt = Date.now();
       void (async () => {
         try {
+          if (!current()) return;
           const quota = await AgyAgentClient.getQuotaStatus(agyPath, { force: true });
-          if (!quota.success) return;
-          const sw = await evaluateAgyAutoSwitch();
-          if (sw.switched && sw.toEmail) {
+          if (!quota.success || !current()) return;
+          const sw = await evaluateAgyAutoSwitch({}, current);
+          if (sw.switched && sw.toEmail && handler === AgyAgentClient.autoSwitchHandler) {
             AgyAgentClient.clearModelsCache();
             AgyAgentClient.autoSwitchHandler?.({
               fromEmail: sw.fromEmail,
@@ -1964,12 +1983,13 @@ export class AgyAgentClient extends EventEmitter {
   }
 
   private async startInternal(): Promise<void> {
-    if (this.destroyed) throw new Error("Client destroyed");
-    if (this.isRunning()) return;
-
+    if (this.destroyed || this.disposeRequested) throw new Error("Client destroyed");
     if (this.startPromise) return this.startPromise;
+    const marker = AgyAgentClient.syncAccountMarker();
+    if (this.isRunning() && this.activeProcessConfigGen === this.configGeneration &&
+        this.processAccountMarker === marker) return;
 
-    const startPromise = this.startProcess();
+    const startPromise = this.startCurrentConfiguration();
     this.startPromise = startPromise;
     try {
       await startPromise;
@@ -1978,13 +1998,33 @@ export class AgyAgentClient extends EventEmitter {
     }
   }
 
-  private async startProcess(): Promise<void> {
-    if (this.destroyed) throw new Error("Client destroyed");
-    if (this.isRunning()) return;
+  private async startCurrentConfiguration(): Promise<void> {
+    // A preference click may supersede a catalog lookup or a child waiting
+    // for init. Never resolve start() until the final configuration is ready.
+    for (;;) {
+      if (this.destroyed || this.disposeRequested) throw new Error("Client destroyed");
+      if (this.isTurnStreaming || this.abortingProcess) throw new Error("Antigravity is busy");
+      if (this.process) await this.closeIdleChild();
+      const generation = this.configGeneration;
+      this.processAccountMarker = AgyAgentClient.syncAccountMarker();
+      try {
+        await this.startProcess();
+      } catch (err) {
+        if (generation === this.configGeneration || this.disposeRequested) throw err;
+        continue;
+      }
+      if (this.destroyed || this.disposeRequested) throw new Error("Client destroyed");
+      if (generation !== this.configGeneration || this.processAccountMarker !== AgyAgentClient.syncAccountMarker()) continue;
+      if (!this.isRunning()) throw new Error("Antigravity exited during initialization");
+      return;
+    }
+  }
 
+  private async startProcess(): Promise<void> {
+    if (this.destroyed || this.disposeRequested) throw new Error("Client destroyed");
     const launchConfigGen = this.configGeneration;
     const launchSelection = await this.resolveLaunchSelection();
-    if (this.destroyed) throw new Error("Client destroyed");
+    if (this.destroyed || this.disposeRequested) throw new Error("Client destroyed");
     if (this.configGeneration !== launchConfigGen) return;
     this.currentModelId = launchSelection.modelId;
     this.currentEffort = launchSelection.effectiveEffort;
@@ -2065,6 +2105,7 @@ export class AgyAgentClient extends EventEmitter {
     return new Promise((resolve, reject) => {
       let settled = false;
       let initTimeout: ReturnType<typeof setTimeout> | null = null;
+      let launching: ChildProcess | undefined;
       const settle = (err?: Error) => {
         if (settled) return;
         settled = true;
@@ -2072,12 +2113,20 @@ export class AgyAgentClient extends EventEmitter {
           clearTimeout(initTimeout);
           initTimeout = null;
         }
-        if (err) reject(err);
-        else resolve();
+        this.initResolve = null;
+        this.initReject = null;
+        if (err) {
+          if (launching && this.process === launching) {
+            this.invalidateProcess(launching);
+            void this.terminateChild(launching);
+          }
+          reject(err);
+        } else resolve();
       };
 
       try {
         const child = spawn(resolved.cmd, args, spawnOptions);
+        launching = child;
         this.process = child;
         const generation = ++this.processGeneration;
         this.buffer = "";
@@ -2087,8 +2136,6 @@ export class AgyAgentClient extends EventEmitter {
         initTimeout = setTimeout(() => {
           if (!settled) {
             settle(new Error("Timeout waiting for agy init event"));
-            this.invalidateProcess(child);
-            void this.terminateChild(child);
           }
         }, 20_000);
 
@@ -2111,33 +2158,31 @@ export class AgyAgentClient extends EventEmitter {
           console.warn("[agy stderr]", sanitizeAgyDiagnostic(stderr));
         });
 
-        child.stdin!.on("error", (err) => {
+        const onFailure = (err: Error) => {
           if (this.process !== child || this.processGeneration !== generation) return;
-          console.error("[agy] Input stream error:", err);
-          if (!settled) {
-            settle(err);
-            return;
-          }
-          // SIGINT/destroy can legitimately close stdin. Do not turn that
-          // expected shutdown into a second user-visible failure.
-          if (this.abortingProcess === child || this.destroyed) return;
-          if (this.isTurnStreaming) {
-            this.finishActiveTurnWithError(`AGY input stream error: ${err.message}`);
-          } else {
-            this.emit("error", err);
-          }
-        });
-
-        child.on("error", (err) => {
-          if (this.process !== child || this.processGeneration !== generation) return;
-          console.error("[agy] Process error:", err);
-          if (!settled) settle(err);
-          else this.emit("error", err);
-        });
+          if (!settled) return settle(err);
+          if (this.abortingProcess === child || this.destroyed || this.disposeRequested) return;
+          // Invalidate before a later prompt can reuse a broken pipe. Keep
+          // partial output and usage for exactly one terminal event.
+          if (this.isTurnStreaming) this.finishActiveTurnWithError("AGY process error: " + err.message);
+          this.invalidateProcess(child);
+          void this.terminateChild(child);
+          if (this.listenerCount("error")) this.emit("error", err);
+          this.emit("close");
+        };
+        child.stdin!.on("error", onFailure);
+        child.stdout!.on("error", onFailure);
+        child.stderr!.on("error", onFailure);
+        child.on("error", onFailure);
 
         child.on("close", (code, signal) => {
           if (this.process !== child || this.processGeneration !== generation) return;
           console.log(`[agy] Process closed with code ${code}`);
+          // AGY can close stdout immediately after a complete result object
+          // without the trailing newline. Consume it before deciding failure.
+          const tail = this.decoder.end();
+          if (this.buffer || tail) this.handleData(Buffer.from(tail + "\n"));
+          if (this.process !== child || this.processGeneration !== generation) return;
           const wasRunningTurn = this.isTurnStreaming;
           const wasExpectedAbort = this.abortingProcess === child;
           if (wasExpectedAbort) this.abortingProcess = null;
@@ -2198,8 +2243,8 @@ export class AgyAgentClient extends EventEmitter {
         const parsed = JSON.parse(line);
         this.handleAgyEvent(parsed);
       } catch {
-        // Non-JSON diagnostic line from agy, ignore or log
-        console.debug("[agy stdout raw]", sanitizeAgyDiagnostic(line));
+        // This can be a partial event containing prompt text or file contents.
+        console.debug("[agy] Invalid event (content omitted)");
       }
     }
   }
@@ -2214,7 +2259,12 @@ export class AgyAgentClient extends EventEmitter {
 
     // 1. Session Init
     if (eventName === "init") {
-      this.conversationId = data.conversation_id || this.conversationId;
+      const opened = typeof data.conversation_id === "string" ? data.conversation_id.trim() : "";
+      if (this.conversationId && opened && opened !== this.conversationId) {
+        this.initReject?.(new Error("Antigravity did not restore the requested conversation"));
+        return;
+      }
+      this.conversationId = opened || this.conversationId;
       if (
         this.activeProcessConfigGen === this.configGeneration &&
         typeof data.init?.model === "string" &&
@@ -2233,6 +2283,7 @@ export class AgyAgentClient extends EventEmitter {
 
     // 2. Step Update
     if (eventName === "step_update") {
+      if (!this.isTurnStreaming || !this.activePrompt) return;
       const step = data.step_update;
       if (!step) return;
 
@@ -2396,9 +2447,10 @@ export class AgyAgentClient extends EventEmitter {
         this.recordTerminalDiagnostic("result", "SUCCESS", typeof result.error === "string" ? result.error : "", undefined, result.response);
         this.activePrompt = null;
         this.retryablePrompt = null;
-        const responseText = result.response || this.lastAssistantText;
+        const responseText = typeof result.response === "string" && result.response ? result.response : this.lastAssistantText;
         const blocks = this.buildAssistantHistoryBlocks(responseText);
         this.rememberAssistantHistory(responseText);
+        this.lastAssistantText = blocks.map(block => block.type === "text" ? block.text : "").join("");
 
         this.emit("event", {
           type: "message_update",
@@ -2474,10 +2526,9 @@ export class AgyAgentClient extends EventEmitter {
       this.emitQueueUpdate();
       if (nextPrompt) {
         try {
-          this.beginPrompt(nextPrompt.message, nextPrompt.options);
-        } catch (err) {
-          this.discardUnsentHistoryTurn();
-          this.finishActiveTurnWithError(`Failed to send queued prompt: ${(err as Error).message}`);
+          this.sendNow(nextPrompt.message, nextPrompt.options);
+        } catch {
+          // sendNow already completed the failed turn.
         }
       } else {
         this.isTurnStreaming = false;
@@ -2695,34 +2746,30 @@ export class AgyAgentClient extends EventEmitter {
     cache_read_tokens?: number;
     total_tokens?: number;
   }): boolean {
-    let updated = false;
-    if (typeof usage.input_tokens === "number") {
-      this.inputTokens = usage.input_tokens;
-      updated = true;
-    }
-    if (typeof usage.output_tokens === "number") {
-      this.outputTokens = usage.output_tokens;
-      updated = true;
-    }
-    if (typeof usage.thinking_tokens === "number") {
-      this.thinkingTokens = usage.thinking_tokens;
-      updated = true;
-    }
-    if (typeof usage.cache_read_tokens === "number") {
-      this.cacheReadTokens = usage.cache_read_tokens;
-      updated = true;
-    }
-    if (typeof usage.total_tokens === "number") {
-      this.totalTokens = usage.total_tokens;
-      updated = true;
-    }
-    if (updated) {
-      this.usageStateRevision++;
-      this.usageKnown = true;
-      this.usageObservedAt = Date.now();
-      this.usageModelId = this.currentModelId;
-    }
-    return updated;
+    const count = (n?: number) => n != null && Number.isFinite(n) && n >= 0 ? n : undefined;
+    const input = count(usage.input_tokens);
+    const output = count(usage.output_tokens);
+    const thinking = count(usage.thinking_tokens);
+    const cacheRead = count(usage.cache_read_tokens);
+    const total = count(usage.total_tokens);
+    // Error and cancellation results sometimes contain an empty usage object
+    // or zero counters after a usable stream frame. Keep the last real frame.
+    if (!input && !output && !thinking && !cacheRead && !total) return false;
+    const reset = (input != null && input < this.inputTokens) ||
+      (output != null && output < this.outputTokens) ||
+      (!!total && total < this.totalTokens);
+    this.inputTokens = input ?? (reset ? 0 : this.inputTokens);
+    this.outputTokens = output ?? (reset ? 0 : this.outputTokens);
+    this.thinkingTokens = reset ? thinking ?? 0 : Math.max(this.thinkingTokens, thinking ?? 0);
+    this.cacheReadTokens = reset ? cacheRead ?? 0 : Math.max(this.cacheReadTokens, cacheRead ?? 0);
+    this.totalTokens = total || (input != null || output != null
+      ? this.inputTokens + this.outputTokens
+      : this.totalTokens);
+    this.usageStateRevision++;
+    this.usageKnown = true;
+    this.usageObservedAt = Date.now();
+    this.usageModelId = this.currentModelId;
+    return true;
   }
 
   /**
@@ -2732,20 +2779,13 @@ export class AgyAgentClient extends EventEmitter {
     message: string,
     options?: AgyPromptOptions
   ): Promise<RpcResponse> {
-    if (this.destroyed) throw new Error("Client destroyed");
     if (options?.images?.length) {
       return {
-        type: "response",
-        command: "prompt",
-        success: false,
+        type: "response", command: "prompt", success: false,
         error: "Antigravity CLI image attachments are not supported by this adapter yet",
       };
     }
-    if (!this.isRunning()) {
-      await this.start();
-    }
-
-    try {
+    return this.withReadyProcess(() => {
       if (this.isTurnStreaming) {
         this.pendingPrompts.push({
           message,
@@ -2753,22 +2793,41 @@ export class AgyAgentClient extends EventEmitter {
           kind: options?.streamingBehavior === "steer" ? "steering" : "followUp",
         });
         this.emitQueueUpdate();
-      } else {
-        try {
-          this.beginPrompt(message, options);
-        } catch (err) {
-          this.discardUnsentHistoryTurn();
-          this.finishActiveTurnWithError(`Failed to send prompt: ${(err as Error).message}`);
-          throw err;
-        }
+      } else this.sendNow(message, options);
+      return { type: "response", command: "prompt", success: true };
+    });
+  }
+
+  // Serialize only the dispatch, never the model response. A child exists
+  // before it emits init and an idle child may already be queued for recycle.
+  private withReadyProcess<T>(send: () => T): Promise<T> {
+    const requested = this.conversationId;
+    const stop = this.stopRevision;
+    return this.enqueueLifecycle(async () => {
+      if (this.destroyed || this.disposeRequested) throw new Error("Client destroyed");
+      if (this.abortPromise || stop !== this.stopRevision) throw new Error("Operation aborted");
+      if (requested && this.conversationId !== requested) throw new Error("Antigravity conversation changed");
+      if (!this.isTurnStreaming) await this.startInternal();
+      if (this.destroyed || this.disposeRequested) throw new Error("Client destroyed");
+      if (this.abortPromise || stop !== this.stopRevision) throw new Error("Operation aborted");
+      if (!this.isRunning() || this.activeProcessConfigGen !== this.configGeneration) {
+        throw new Error("Antigravity configuration changed before the prompt was sent");
       }
-      return {
-        type: "response",
-        command: "prompt",
-        success: true,
-      };
+      return send();
+    });
+  }
+
+  private sendNow(message: string, options?: AgyPromptOptions, attempt = 0): void {
+    try {
+      this.beginPrompt(message, options, attempt);
     } catch (err) {
-      this.isTurnStreaming = false;
+      this.discardUnsentHistoryTurn();
+      this.finishActiveTurnWithError("Failed to send prompt: " + (err as Error).message);
+      const child = this.process;
+      if (child) {
+        this.invalidateProcess(child);
+        void this.terminateChild(child);
+      }
       throw err;
     }
   }
@@ -2806,22 +2865,15 @@ export class AgyAgentClient extends EventEmitter {
       };
     }
 
-    this.retryablePrompt = null;
-    if (!this.isRunning()) {
-      await this.start();
-    }
-    try {
-      this.beginPrompt(retry.message, retry.options, retry.retryAttempt + 1);
-      return {
-        type: "response",
-        command: "retry_last_failed_prompt",
-        success: true,
-      };
-    } catch (err) {
-      this.discardUnsentHistoryTurn();
-      this.finishActiveTurnWithError(`Failed to retry prompt: ${(err as Error).message}`);
-      throw err;
-    }
+    return this.withReadyProcess(() => {
+      if (this.isTurnStreaming || this.retryablePrompt !== retry) {
+        return { type: "response", command: "retry_last_failed_prompt", success: false,
+          error: "The Antigravity turn is no longer available for retry" };
+      }
+      this.retryablePrompt = null;
+      this.sendNow(retry.message, retry.options, retry.retryAttempt + 1);
+      return { type: "response", command: "retry_last_failed_prompt", success: true };
+    });
   }
 
   /**
@@ -2848,6 +2900,14 @@ export class AgyAgentClient extends EventEmitter {
    * Abort the active turn.
    */
   async abort(): Promise<RpcResponse> {
+    if (this.abortPromise) return this.abortPromise;
+    this.stopRevision++;
+    this.abortPromise = this.abortTurn().finally(() => { this.abortPromise = null; });
+    return this.abortPromise;
+  }
+
+  private async abortTurn(): Promise<RpcResponse> {
+    this.initReject?.(new Error("Operation aborted during startup"));
     const hadActiveTurn = this.isTurnStreaming;
     if (hadActiveTurn) this.stopRequested = true;
     const partialText = this.lastAssistantText;
@@ -2882,7 +2942,8 @@ export class AgyAgentClient extends EventEmitter {
         // A headless AGY build may emit its cancellation result immediately
         // and close the process on the following event-loop turn. Keep the
         // expected-abort marker alive long enough to cover that race.
-        await this.waitForProcessClose(child, AGY_ABORT_CLOSE_GRACE_MS);
+        const closed = await this.waitForProcessClose(child, AGY_ABORT_CLOSE_GRACE_MS);
+        if (!closed && this.process === child) await this.closeIdleChild();
       }
       if (this.abortingProcess === child) {
         this.abortingProcess = null;
@@ -2936,6 +2997,8 @@ export class AgyAgentClient extends EventEmitter {
     provider: string,
     modelId: string
   ): Promise<RpcResponse<SetModelResult>> {
+    if (this.destroyed || this.disposeRequested) throw new Error("Client destroyed");
+    this.preferenceRevision++;
     const suffix = parseAgyModelEffortSuffix(modelId);
     const fixedEffort = isAgyFixedEffortModel(modelId);
     const cachedModels = AgyAgentClient.modelsCache.get(this.getModelsCacheKey()) || [];
@@ -2992,6 +3055,8 @@ export class AgyAgentClient extends EventEmitter {
    * `~/.gemini/antigravity-cli/settings.json`.
    */
   async setOrchestratorConfig(config: AgyOrchestratorConfig): Promise<RpcResponse> {
+    if (this.destroyed || this.disposeRequested) throw new Error("Client destroyed");
+    const revision = ++this.preferenceRevision;
     if (this.isTurnStreaming) {
       return {
         type: "response",
@@ -3005,6 +3070,10 @@ export class AgyAgentClient extends EventEmitter {
     let cachedModels = AgyAgentClient.modelsCache.get(cacheKey);
     if ((!cachedModels || cachedModels.length === 0) && isAgyFixedEffortModel(this.currentModelId)) {
       cachedModels = await AgyAgentClient.getAvailableModels(this.options.agyPath);
+    }
+    if (this.isTurnStreaming || revision !== this.preferenceRevision || this.destroyed || this.disposeRequested) {
+      return { type: "response", command: "set_orchestrator_config", success: false,
+        error: "Antigravity settings changed or a turn started during model discovery" };
     }
     const prevPayload = buildAgyOrchestratorSettingsPayload(
       this.currentModelId,
@@ -3039,6 +3108,8 @@ export class AgyAgentClient extends EventEmitter {
    * Set thinking effort level.
    */
   async setThinkingLevel(level: string): Promise<RpcResponse> {
+    if (this.destroyed || this.disposeRequested) throw new Error("Client destroyed");
+    const revision = ++this.preferenceRevision;
     const normalized = level.trim().toLowerCase();
     if (isAgyFixedEffortModel(this.currentModelId)) {
       return {
@@ -3093,6 +3164,10 @@ export class AgyAgentClient extends EventEmitter {
       }
     }
 
+    if (this.isTurnStreaming || revision !== this.preferenceRevision || this.destroyed || this.disposeRequested) {
+      return { type: "response", command: "set_thinking_level", success: false,
+        error: "Antigravity settings changed or a turn started during model discovery" };
+    }
     if (
       nextModelId === this.currentModelId &&
       this.currentEffort === nextEffort &&
@@ -3140,21 +3215,20 @@ export class AgyAgentClient extends EventEmitter {
   }
 
   async getMessages(options: { limit?: number } = {}): Promise<RpcResponse> {
-    const limit = options.limit;
-    this.ensureHistoryLoaded(
-      typeof limit === "number" && Number.isFinite(limit)
-        ? limit
-        : DEFAULT_AGY_HISTORY_MESSAGES
-    );
+    const limit = typeof options.limit === "number" && Number.isFinite(options.limit)
+      ? Math.max(0, Math.floor(options.limit)) : DEFAULT_AGY_HISTORY_MESSAGES;
+    this.ensureHistoryLoaded(limit);
+    const messages = this.historyMessages.slice(limit > 0 ? -limit : 0);
+    const partialHistory = this.historyIsPartial || messages.length < this.historyMessages.length;
     return {
       type: "response",
       command: "get_messages",
       success: true,
       data: {
-        messages: this.historyMessages,
+        messages,
         totalMessages: this.historyMessages.length,
-        partialHistory: this.historyIsPartial,
-        hasMoreHistory: this.historyIsPartial,
+        partialHistory,
+        hasMoreHistory: partialHistory,
       },
     };
   }
@@ -3265,10 +3339,20 @@ export class AgyAgentClient extends EventEmitter {
       };
     }
 
+    if (this.disposeRequested) throw new Error("Client destroyed");
+    this.preferenceRevision++;
     const previousConversationId = this.conversationId;
     const previousOrigin = this.conversationOrigin;
     const previousModelId = this.currentModelId;
     const previousEffort = this.currentEffort;
+    const previousRetry = this.retryablePrompt;
+    const previousNative = this.historyNativeMessages;
+    const previousLocal = this.historyOverlayTurns;
+    const previousMessages = this.historyMessages;
+    const previousText = this.lastAssistantText;
+    // Finish retiring the old process while it still owns its original ID.
+    await this.destroyInternal();
+    if (this.disposeRequested) throw new Error("Client destroyed");
     this.conversationId = conversationId;
     this.conversationOrigin = "resumed";
     if (options?.modelId?.trim()) {
@@ -3300,10 +3384,14 @@ export class AgyAgentClient extends EventEmitter {
     await this.usageLoadPromise;
 
     try {
-      await this.destroyInternal();
       this.destroyed = false;
       await this.startInternal();
+      if (this.conversationId !== conversationId) {
+        await this.destroyInternal();
+        throw new Error("Antigravity did not restore the requested conversation");
+      }
     } catch (err) {
+      if (this.disposeRequested) throw err;
       const reason = err instanceof Error ? err.message : String(err);
 
       // A failed restore must not leave the tab holding a destroyed client.
@@ -3314,6 +3402,11 @@ export class AgyAgentClient extends EventEmitter {
       this.currentModelId = previousModelId;
       this.currentEffort = previousEffort;
       this.resetHistoryCache();
+      this.historyNativeMessages = previousNative;
+      this.historyOverlayTurns = previousLocal;
+      this.historyMessages = previousMessages;
+      this.retryablePrompt = previousRetry;
+      this.lastAssistantText = previousText;
       this.usageLoadPromise = this.restorePersistedUsage(previousConversationId);
       await this.usageLoadPromise;
       this.destroyed = false;
@@ -3323,26 +3416,6 @@ export class AgyAgentClient extends EventEmitter {
         command: "switch_session",
         success: false,
         error: `Failed to restore Antigravity conversation: ${reason}`,
-      };
-    }
-
-    if (this.conversationId !== conversationId) {
-      const actualConversationId = this.conversationId;
-      await this.destroyInternal();
-      this.conversationId = previousConversationId;
-      this.conversationOrigin = previousOrigin;
-      this.currentModelId = previousModelId;
-      this.currentEffort = previousEffort;
-      this.resetHistoryCache();
-      this.usageLoadPromise = this.restorePersistedUsage(previousConversationId);
-      await this.usageLoadPromise;
-      this.destroyed = false;
-      await this.startInternal().catch(() => undefined);
-      return {
-        type: "response",
-        command: "switch_session",
-        success: false,
-        error: `Antigravity did not restore the requested conversation (opened ${actualConversationId || "a new conversation"})`,
       };
     }
 
@@ -3481,11 +3554,8 @@ export class AgyAgentClient extends EventEmitter {
       for (let i = this.historyMessages.length - 1; i >= 0; i--) {
         const m = this.historyMessages[i];
         if (m.role === "assistant") {
-          const textBlock = m.content.find((b) => b.type === "text");
-          if (textBlock?.text) {
-            text = textBlock.text;
-            break;
-          }
+          text = m.content.map(block => block.type === "text" ? block.text : "").join("");
+          if (text) break;
         }
       }
     }
@@ -3498,51 +3568,42 @@ export class AgyAgentClient extends EventEmitter {
   }
 
   async promptAndWait(message: string, timeoutMs = 0): Promise<RpcResponse> {
-    await this.prompt(message);
-    await this.waitForAgentSettled(timeoutMs);
-    return this.getLastAssistantText();
-  }
-
-  private waitForAgentSettled(timeoutMs = 0): Promise<void> {
-    if (this.destroyed) {
-      return Promise.reject(new Error("Client destroyed"));
-    }
-    return new Promise((resolve, reject) => {
-      let finished = false;
-      let timeout: ReturnType<typeof setTimeout> | null = null;
-      const cleanup = () => {
-        if (timeout !== null) {
-          clearTimeout(timeout);
-          timeout = null;
+    // Do not hold the lifecycle queue while waiting for the model. Register
+    // handlers before writing, and resolve at this turn's end, even if a
+    // follow-up is already waiting. Never fall back to an older answer.
+    const { response } = await this.withReadyProcess(() => {
+      if (this.isTurnStreaming) throw new Error("Antigravity is busy");
+      const response = new Promise<RpcResponse>((resolve, reject) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const cleanup = () => {
+          if (timer) clearTimeout(timer);
+          this.off("event", onEvent);
+          this.off("destroyed", onDestroyed);
+        };
+        const fail = (err: unknown) => { cleanup(); reject(err); };
+        const onDestroyed = () => fail(new Error("Client destroyed"));
+        const onEvent = (event: RpcEvent) => {
+          const update = event.assistantMessageEvent as { type?: string; reason?: string } | undefined;
+          if (event.type === "message_update" && update?.type === "error") {
+            fail(new Error(update.reason || "Antigravity request failed"));
+          } else if (event.type === "agent_end") {
+            cleanup();
+            resolve({ type: "response", command: "get_last_assistant_text", success: true,
+              data: { text: this.lastAssistantText } });
+          }
+        };
+        this.on("event", onEvent);
+        this.on("destroyed", onDestroyed);
+        if (timeoutMs > 0) timer = setTimeout(() => fail(new Error("Timed out waiting for agy response")), timeoutMs);
+        try {
+          this.sendNow(message);
+        } catch (err) {
+          fail(err);
         }
-        this.off("event", onEvent);
-        this.off("destroyed", onDestroyed);
-      };
-      const onEvent = (event: RpcEvent) => {
-        if (finished) return;
-        if (event.type === "agent_settled") {
-          finished = true;
-          cleanup();
-          resolve();
-        }
-      };
-      const onDestroyed = () => {
-        if (finished) return;
-        finished = true;
-        cleanup();
-        reject(new Error("Client destroyed"));
-      };
-      if (timeoutMs > 0) {
-        timeout = setTimeout(() => {
-          if (finished) return;
-          finished = true;
-          cleanup();
-          reject(new Error("Timed out waiting for agy response"));
-        }, timeoutMs);
-      }
-      this.on("event", onEvent);
-      this.on("destroyed", onDestroyed);
+      });
+      return { response };
     });
+    return response;
   }
 
   private waitForAbortOutcome(
@@ -3575,6 +3636,7 @@ export class AgyAgentClient extends EventEmitter {
     child: ChildProcess,
     timeoutMs: number
   ): Promise<boolean> {
+    if (child.exitCode != null || child.signalCode != null) return Promise.resolve(true);
     return new Promise((resolve) => {
       let finished = false;
       const finish = (closed: boolean) => {
@@ -3608,6 +3670,7 @@ export class AgyAgentClient extends EventEmitter {
   }
 
   private async restartInternal(): Promise<void> {
+    if (this.disposeRequested) throw new Error("Client destroyed");
     await this.destroyInternal();
     this.destroyed = false;
     await this.startInternal();
@@ -3670,6 +3733,9 @@ export class AgyAgentClient extends EventEmitter {
   }
 
   async destroy(): Promise<void> {
+    this.disposeRequested = true;
+    this.preferenceRevision++;
+    this.initReject?.(new Error("Client destroyed during startup"));
     return this.enqueueLifecycle(() => this.destroyInternal());
   }
 
@@ -3782,15 +3848,15 @@ export class AgyAgentClient extends EventEmitter {
 
   /** Normalize an AGY workspace URI/path into the same form as process.cwd(). */
   static normalizeWorkspacePath(workspace?: string): string {
-    const raw = workspace?.trim() || "";
+    const raw = typeof workspace === "string" ? workspace.trim() : "";
     if (!raw) return "";
     try {
-      const filePath = raw.startsWith("file://")
-        ? raw.slice("file://".length)
-        : raw;
-      return path.resolve(decodeURIComponent(filePath)).replace(/\\/g, "/");
+      // Only URI input is escaped. A literal "%20" in a vault name must
+      // survive repeated comparisons with the already-normalized path.
+      const filePath = /^file:\/\//i.test(raw) ? fileURLToPath(raw) : raw;
+      return path.isAbsolute(filePath) ? path.resolve(filePath).replace(/\\/g, "/") : "";
     } catch {
-      return raw.replace(/\\/g, "/");
+      return "";
     }
   }
 
@@ -4017,15 +4083,23 @@ export class AgyAgentClient extends EventEmitter {
     }
   }
 
-  static clearModelsCache(): void {
+  private static invalidateMemoryCaches(): void {
+    this.cacheRevision++;
+    this.quotaRevision++;
     AgyAgentClient.modelsCache.clear();
     AgyAgentClient.modelsCacheExpiresAt.clear();
     AgyAgentClient.modelsRequests.clear();
     AgyAgentClient.quotaCache = null;
     AgyAgentClient.quotaRequest = null;
     AgyAgentClient.authStatusCache = null;
-    clearCachedAgyQuotaStatus();
+    this.lastCliCalibrationAttemptAt = 0;
+    this.cliCalibrationPromise = null;
+  }
+
+  static clearModelsCache(): void {
+    this.invalidateMemoryCaches();
     if (!isNodeTestEnvironment()) {
+      clearCachedAgyQuotaStatus();
       try {
         fs.rmSync(AgyAgentClient.getModelsDiskCachePath(), { force: true });
       } catch {
@@ -4043,6 +4117,7 @@ export class AgyAgentClient extends EventEmitter {
     options: { force?: boolean } = {}
   ): Promise<PiModel[]> {
     const resolved = resolveAgySpawn(userAgyPath);
+    const marker = this.syncAccountMarker();
     const cacheKey = [resolved.cmd, ...resolved.scriptArgs].join("\u0000");
     const now = Date.now();
 
@@ -4069,13 +4144,15 @@ export class AgyAgentClient extends EventEmitter {
       }
     }
 
-    const promise = new Promise<PiModel[]>((resolve) => {
+    const revision = this.cacheRevision;
+    const promise: Promise<PiModel[]> = new Promise<PiModel[]>((resolve) => {
       execFile(
         resolved.cmd,
         [...resolved.scriptArgs, "models"],
         { timeout: 30_000, env: process.env },
         (err, stdout) => {
-          if (err || !stdout) {
+          if (err || !stdout || revision !== this.cacheRevision ||
+              marker !== this.syncAccountMarker() || this.modelsRequests.get(cacheKey) !== promise) {
             return resolve([]);
           }
 
@@ -4112,6 +4189,8 @@ export class AgyAgentClient extends EventEmitter {
     options: { force?: boolean; installation?: Promise<AgentCliInstallation> } = {}
   ): Promise<{ installed: boolean; authenticated: boolean | null; version?: string; error?: string }> {
     const resolved = resolveAgySpawn(userAgyPath);
+    const marker = this.syncAccountMarker();
+    const revision = this.cacheRevision;
     const cacheKey = [resolved.cmd, ...resolved.scriptArgs].join("\u0000");
 
     const suppliedInstallation = await options.installation;
@@ -4168,7 +4247,8 @@ export class AgyAgentClient extends EventEmitter {
             return res({ status: null, error: diagnostic || "Could not query available models" });
           }
           const parsedModels = parseAgyModelsOutput(stdout);
-          if (parsedModels.length > 0) {
+          if (parsedModels.length > 0 && revision === this.cacheRevision &&
+              marker === this.syncAccountMarker() && !this.modelsRequests.has(cacheKey)) {
             AgyAgentClient.modelsCache.set(cacheKey, parsedModels);
             AgyAgentClient.modelsCacheExpiresAt.set(
               cacheKey,
@@ -4191,7 +4271,7 @@ export class AgyAgentClient extends EventEmitter {
       version: install.version,
       error: authRes.error,
     };
-    if (result.authenticated === true) {
+    if (result.authenticated === true && revision === this.cacheRevision && marker === this.syncAccountMarker()) {
       this.authStatusCache = {
         path: cacheKey,
         expiresAt: Date.now() + 60_000,
@@ -4205,6 +4285,8 @@ export class AgyAgentClient extends EventEmitter {
     resolved: { cmd: string; scriptArgs: string[] },
     expectedEmail: string
   ): Promise<RpcResponse<AgyQuotaStatus>> {
+    const revision = this.quotaRevision;
+    const startedAt = performance.timeOrigin + performance.now();
     if (resolveActiveAgyAccountEmail({}, true) !== expectedEmail) {
       return Promise.resolve({
         type: "response",
@@ -4251,7 +4333,7 @@ export class AgyAgentClient extends EventEmitter {
                         bucket &&
                         typeof bucket.name === "string" &&
                         typeof bucket.remaining_fraction === "number" &&
-                        Number.isFinite(bucket.remaining_fraction)
+                        bucket.remaining_fraction >= 0 && bucket.remaining_fraction <= 1
                       )
                       .map((bucket: any) => {
                         const rawReset =
@@ -4274,7 +4356,7 @@ export class AgyAgentClient extends EventEmitter {
               .filter((group: AgyQuotaGroup) => group.buckets.length > 0);
             if (groups.length === 0) throw new Error("AGY returned no quota buckets");
 
-            if (resolveActiveAgyAccountEmail({}, true) !== expectedEmail) {
+            if (revision !== this.quotaRevision || resolveActiveAgyAccountEmail({}, true) !== expectedEmail) {
               resolve({
                 type: "response",
                 command: "usage",
@@ -4283,7 +4365,7 @@ export class AgyAgentClient extends EventEmitter {
               });
               return;
             }
-            const data = applyCliUsageGroupsToAccountStore(groups, {}, expectedEmail);
+            const data = applyCliUsageGroupsToAccountStore(groups, {}, expectedEmail, startedAt);
             resolve({ type: "response", command: "usage", success: true, data });
           } catch (parseError) {
             resolve({
@@ -4315,9 +4397,11 @@ export class AgyAgentClient extends EventEmitter {
       return;
     }
     this.lastCliCalibrationAttemptAt = Date.now();
+    const revision = this.quotaRevision;
     const run = this.queryCliUsageGroups(resolved, expectedEmail)
       .then((res) => {
         if (
+          this.quotaRevision === revision &&
           res.success &&
           res.data &&
           res.data.groups.length > 0 &&
@@ -4359,6 +4443,7 @@ export class AgyAgentClient extends EventEmitter {
     options: { force?: boolean; manual?: boolean } = {}
   ): Promise<RpcResponse<AgyQuotaStatus>> {
     const resolved = resolveAgySpawn(userAgyPath);
+    this.syncAccountMarker();
     const activeEmail = resolveActiveAgyAccountEmail({}, options.force === true);
     const quotaCacheKey = (email: string) =>
       [resolved.cmd, ...resolved.scriptArgs, email].join("\u0000");
@@ -4377,13 +4462,20 @@ export class AgyAgentClient extends EventEmitter {
         data: this.quotaCache.data,
       });
     }
-    if (!options.force && this.quotaRequest?.path === cacheKey) {
-      return this.quotaRequest.promise;
+    const pending = this.quotaRequest;
+    if (pending?.path === cacheKey && (!options.manual || pending.manual) &&
+      (!options.force || (pending.forced && now - pending.startedAt < 1000))) {
+      return pending.promise;
     }
 
+    const revision = ++this.quotaRevision;
+    const superseded: RpcResponse<AgyQuotaStatus> = {
+      type: "response", command: "usage", success: false, error: "AGY quota request superseded",
+    };
     const promise = (async (): Promise<RpcResponse<AgyQuotaStatus>> => {
       try {
         const direct = await fetchDirectAgyQuotaStatus();
+        if (revision !== this.quotaRevision) return superseded;
         if (direct.ok && direct.email && direct.data && direct.data.groups.length > 0
           && direct.email === activeEmail && resolveActiveAgyAccountEmail({}, true) === activeEmail) {
           const directEmail = direct.email;
@@ -4411,7 +4503,9 @@ export class AgyAgentClient extends EventEmitter {
         /* fallback to agy -p /usage */
       }
 
+      if (revision !== this.quotaRevision) return superseded;
       const cliRes = await this.queryCliUsageGroups(resolved, activeEmail);
+      if (revision !== this.quotaRevision) return superseded;
       if (cliRes.success && cliRes.data) {
         if (resolveActiveAgyAccountEmail({}, true) !== activeEmail) {
           return { type: "response", command: "usage", success: false, error: "AGY account changed while reading quota" };
@@ -4426,7 +4520,9 @@ export class AgyAgentClient extends EventEmitter {
       return cliRes;
     })();
 
-    this.quotaRequest = { path: cacheKey, promise };
+    this.quotaRequest = {
+      path: cacheKey, forced: !!options.force, manual: !!options.manual, startedAt: now, promise,
+    };
     void promise.then(
       () => {
         if (this.quotaRequest?.promise === promise) this.quotaRequest = null;

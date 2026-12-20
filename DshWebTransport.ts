@@ -8,7 +8,7 @@ const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 const TIMEOUT_MS = 20_000;
 
 type Launch = { cmd: string; args: string[]; env: NodeJS.ProcessEnv };
-type Subscription = { receive: (value: any) => void; fail: (error: Error) => void };
+type Subscription = { endpoint: string; receive: (value: any) => void; fail: (error: Error) => void };
 
 export class DshWebTransport {
   private readonly lifetime = new AbortController();
@@ -24,6 +24,7 @@ export class DshWebTransport {
   constructor(private readonly onDisconnect: () => void) {}
 
   async start(launch: Launch, cwd: string, patch: string, onEvent?: (value: any) => void): Promise<void> {
+    if (this.lifetime.signal.aborted || this.child) throw new Error("DSH Web startup cancelled.");
     const child = spawn(launch.cmd, [...launch.args, "--profile", "web", "--patch", patch,
       "--no-open", "--host", "127.0.0.1", "--port", "0"], {
       cwd, env: launch.env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
@@ -139,13 +140,19 @@ export class DshWebTransport {
 
   subscribe(endpoint: string, args: object, receive: Subscription["receive"], fail: Subscription["fail"]): () => void {
     const socket = this.socket;
-    if (socket?.readyState !== WebSocket.OPEN) throw new Error("DSH Web event stream is unavailable.");
+    if (this.lifetime.signal.aborted || socket?.readyState !== WebSocket.OPEN) throw new Error("DSH Web event stream is unavailable.");
     const streamId = randomUUID();
-    this.streams.set(streamId, { receive, fail });
-    socket.send(JSON.stringify({ type: "open", streamId, endpoint, payload: { args } }));
+    this.streams.set(streamId, { endpoint, receive, fail });
+    try {
+      socket.send(JSON.stringify({ type: "open", streamId, endpoint, payload: { args } }));
+    } catch (error) {
+      this.streams.delete(streamId);
+      throw error;
+    }
     return () => {
       if (this.streams.delete(streamId) && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: "cancel", streamId }));
+        try { socket.send(JSON.stringify({ type: "cancel", streamId })); }
+        catch { this.disconnected(); }
       }
     };
   }
@@ -157,10 +164,18 @@ export class DshWebTransport {
     this.streams.clear();
     this.socket?.terminate();
     const child = this.child;
-    this.closing = new Promise(resolve => {
+    this.closing = new Promise((resolve, reject) => {
       if (!child || child.exitCode !== null || child.signalCode !== null) return resolve();
-      const timer = setTimeout(() => child.kill("SIGKILL"), 6_000);
-      child.once("close", () => { clearTimeout(timer); resolve(); });
+      const timer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill("SIGKILL"); } catch { /* Report unconfirmed exit below. */ }
+        }
+      }, 6_000);
+      const timeout = setTimeout(() => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else reject(new Error("DSH Web did not confirm shutdown."));
+      }, 8_000);
+      child.once("close", () => { clearTimeout(timer); clearTimeout(timeout); resolve(); });
       child.stdin.end();
     });
     return this.closing;
@@ -182,22 +197,25 @@ export class DshWebTransport {
     }
     const stream = this.streams.get(frame?.streamId);
     if (!stream) return;
+    let error = "DSH Web event stream ended.";
     if (frame.type === "item") {
       try {
         stream.receive(frame.value);
-      } catch (error) {
-        console.error("[dsh] event stream handler threw:", error);
-      }
-    } else {
-      this.streams.delete(frame.streamId);
-      try {
-        stream.fail(new Error("DSH Web event stream ended."));
+        return;
       } catch {
-        /* ignore listener failure during teardown */
+        // Never log raw frames or exceptions containing private tool arguments.
+        error = "DSH Web could not process a stream item.";
+        if (this.socket?.readyState === WebSocket.OPEN) {
+          try { this.socket.send(JSON.stringify({ type: "cancel", streamId: frame.streamId })); }
+          catch { this.disconnected(); }
+        }
       }
-      // Both subscriptions are required to observe turns and handle approvals.
-      this.disconnected();
     }
+    this.streams.delete(frame.streamId);
+    try { stream.fail(new Error(error)); } catch { /* teardown must continue */ }
+    // Only the approval stream belongs to the shared host. A failed local
+    // session/follow subscription must not stop other tabs' turns.
+    if (stream.endpoint === "$events") this.disconnected();
   }
 
   private request(url: URL, method: "GET" | "POST", body?: string): Promise<{ status: number; cookies?: string[]; body: string }> {

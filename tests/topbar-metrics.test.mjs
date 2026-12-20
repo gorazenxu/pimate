@@ -20,6 +20,52 @@ async function loadTopbarModule(tempDir) {
   return (await import(outfile)).default;
 }
 
+test("Pi quotas stay bound to the credential file and newest request even across account changes", async t => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pimate-quota-order-"));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const mod = await loadTopbarModule(homeDir);
+  const authPath = path.join(homeDir, "auth.json");
+  const opts = { homeDir, authPath, force: true };
+  const writeKey = key => fs.writeFileSync(authPath, JSON.stringify({ "kimi-coding": { type: "api_key", key } }));
+  const response = remaining => ({ ok: true, status: 200, text: async () => JSON.stringify({ usage: { limit: 100, remaining } }) });
+  writeKey("account-one");
+  let release;
+  const first = mod.resolvePiProviderQuota("kimi-coding", { ...opts, fetchFn: () => new Promise(resolve => { release = resolve; }) });
+  await mod.resolvePiProviderQuota("kimi-coding", { ...opts, fetchFn: async () => response(83) });
+  release(response(7));
+  await first;
+  assert.equal(mod.getCachedPiProviderQuota("kimi-coding", opts)?.primaryPct, 83);
+  assert.equal(mod.getCachedPiProviderQuota("kimi-coding", { homeDir, authPath: authPath + ".other" }), null);
+  const old = mod.resolvePiProviderQuota("kimi-coding", { ...opts, fetchFn: () => new Promise(resolve => { release = resolve; }) });
+  writeKey("second");
+  assert.equal(mod.getCachedPiProviderQuota("kimi-coding", opts), null);
+  release(response(11));
+  assert.equal(await old, null);
+  assert.equal(mod.getCachedPiProviderQuota("kimi-coding", opts), null);
+  assert.equal(await mod.resolvePiProviderQuota("kimi-coding", { ...opts, fetchFn: async () => response(undefined) }), null);
+  let sent = 0;
+  for (const ref of ["!provider-key-command", "$PROVIDER_KEY"]) {
+    writeKey(ref);
+    await mod.resolvePiProviderQuota("kimi-coding", { ...opts, fetchFn: async () => { sent++; return response(10); } });
+  }
+  assert.equal(sent, 0);
+});
+
+test("AGY quota badges never borrow another pool or show a weekly bucket as five hours", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pimate-quota-pool-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mod = await loadTopbarModule(dir);
+  const status = { groups: [{ name: "Claude", buckets: [
+    { id: "168h", name: "168 Hours", remainingFraction: 0.35, carried: true },
+  ] }] };
+  assert.equal(mod.extractAgyTopbarQuotaBadge(status, "gemini-4-neon"), null);
+  const weekly = mod.extractAgyTopbarQuotaBadge(status, "claude");
+  assert.equal(weekly.line1, "7d ≈35%");
+  assert.equal(weekly.line2, undefined);
+  status.groups[0].buckets[0].remainingFraction = -0.1;
+  assert.equal(mod.extractAgyTopbarQuotaBadge(status, "claude"), null);
+});
+
 test("PimateTopbarMetrics: formatting, speed grades, AGY quota, and Pi provider quotas", async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pimate-topbar-"));
   try {

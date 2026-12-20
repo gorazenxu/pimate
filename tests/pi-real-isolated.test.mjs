@@ -10,17 +10,22 @@ import { build } from "esbuild";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const binary = process.env.PIMATE_REAL_PI_TEST_PATH;
-const bundle = await build({ entryPoints: [path.join(root, "PiAgentClient.ts")], bundle: true, write: false, platform: "node", format: "cjs", external: ["child_process"] });
+const bundle = await build({
+  stdin: { contents: 'export { PiAgentClient } from "./PiAgentClient"; export { PiAgentView } from "./PiAgentView";', resolveDir: root },
+  bundle: true, write: false, platform: "node", format: "cjs", external: ["child_process", "obsidian"],
+});
 let sandbox;
 const compiled = new Module(path.join(root, "real-pi-test.cjs"));
 compiled.filename = path.join(root, "real-pi-test.cjs");
 const originalRequire = compiled.require.bind(compiled);
-compiled.require = name => name === "child_process" ? { ...childProcess,
+compiled.require = name => name === "obsidian" ? {
+  ItemView: class {}, Modal: class {}, SuggestModal: class {}, Notice: class {},
+} : name === "child_process" ? { ...childProcess,
   spawn: (executable, args, options) => childProcess.spawn(executable, [...args, "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-mcp", "--offline"], {
     ...options, cwd: path.join(sandbox, "work"), env: { PATH: process.env.PATH, PI_CODING_AGENT_DIR: path.join(sandbox, "agent"), PI_TELEMETRY: "0", PI_OFFLINE: "1" },
   }) } : originalRequire(name);
 compiled._compile(bundle.outputFiles[0].text, compiled.filename);
-const { PiAgentClient } = compiled.exports;
+const { PiAgentClient, PiAgentView } = compiled.exports;
 globalThis.window = globalThis;
 
 test("real Pi: missing provider fails safely and synthetic session can be restored", { skip: !binary, timeout: 30000 }, async t => {
@@ -32,7 +37,10 @@ test("real Pi: missing provider fails safely and synthetic session can be restor
     await assert.rejects(invalid.start(), /configured provider or model/);
   } finally { await invalid.destroy(); }
 
-  const session = path.join(sandbox, "work", "synthetic.jsonl");
+  const cwd = path.join(sandbox, "work");
+  const dir = path.join(sandbox, "agent", "sessions", PiAgentView.prototype.encodeWorkspacePath(cwd));
+  fs.mkdirSync(dir, { recursive: true });
+  const session = path.join(dir, "synthetic.jsonl");
   const original = [
     { type: "session", version: 3, id: "c6f6985d-ce8c-43fb-b5f0-1ba8bfb7c03b", timestamp: "2026-01-01T00:00:00.000Z", cwd: path.join(sandbox, "work") },
     { type: "message", id: "12345678", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "isolated synthetic history" }], timestamp: 1767225601000 } },
@@ -49,5 +57,30 @@ test("real Pi: missing provider fails safely and synthetic session can be restor
     const entries = await client.getEntries();
     assert.ok(JSON.stringify(history.data).includes("isolated synthetic history"), JSON.stringify({ switchResult: result, history: history.data, entries: entries.data, synthetic: fs.readFileSync(session, "utf8") }));
     assert.ok(fs.readFileSync(session, "utf8").includes("isolated synthetic history"));
+    // Exercise the actual view's credential-refresh path, using the isolated
+    // launcher above for the replacement process as well.
+    const view = Object.create(PiAgentView.prototype);
+    const tab = { id: "one", label: "", engine: "pi", client, isStreaming: false };
+    Object.assign(view, {
+      tabs: [tab], client, activeTabId: tab.id, tabStarts: new Map(),
+      plugin: { settings: { language: "en" }, saveSettings: async () => {} },
+      createClient: () => new PiAgentClient({ piPath: binary, cwd: sandbox }),
+      app: { vault: { adapter: { getBasePath: () => cwd } } },
+      setStatus() {}, updateButtons() {}, renderActiveTabRuntimeStatus() {},
+      refreshStateDisplay: async () => {}, loadAvailableCommands: async () => {},
+    });
+    try {
+      await view.restartPiClients();
+      assert.notEqual(tab.client, client);
+      assert.equal(view.client, tab.client);
+      assert.equal(client.isRunning(), false);
+      assert.equal(tab.sessionFile, session);
+      assert.equal(tab.sessionId, "c6f6985d-ce8c-43fb-b5f0-1ba8bfb7c03b");
+      assert.equal(view.plugin.settings.sessionTabs[0].piHasMessages, true);
+      const restored = await tab.client.getMessages();
+      assert.ok(JSON.stringify(restored.data).includes("isolated synthetic history"));
+    } finally {
+      await tab.client?.destroy();
+    }
   } finally { await client.destroy(); }
 });

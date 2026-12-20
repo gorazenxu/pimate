@@ -43,9 +43,11 @@ async function historyContent(web: DshWebTransport, sessionId: string, content: 
       const response = await web.call("session/attachment", {
         request: { sessionId, attachmentId: attachment.attachmentId, attachment },
       });
-      if (response?.attachment?.attachmentId === attachment.attachmentId) {
-        blocks.push(...normalizeDshContent([{ type: "image", data: response.data, mediaType: response.attachment.mediaType }]));
+      if (response?.attachment?.attachmentId !== attachment.attachmentId || !response.data ||
+          typeof response.data !== "string" || !supportedImage(response.attachment.mediaType)) {
+        throw new Error("Invalid DSH attachment.");
       }
+      blocks.push({ type: "image", data: response.data, mimeType: response.attachment.mediaType });
     } catch {
       blocks.push({ type: "text", text: "[DSH image unavailable]" });
     }
@@ -65,7 +67,8 @@ async function readPage(
   if (!Array.isArray(page?.records) || typeof page.hasMore !== "boolean") throw new Error("Invalid DSH history page.");
   const records = page.records.map((record: any) => record?.event).filter(nativeRecord)
     .sort((a: NativeRecord, b: NativeRecord) => a.seq - b.seq) as NativeRecord[];
-  if (records.length !== page.records.length || records.some(record => record.seq > throughSeq
+  if (records.length !== page.records.length || records.some((record, index) => record.seq > throughSeq
+    || (index > 0 && records[index - 1].seq === record.seq)
     || (beforeSeq !== undefined && record.seq >= beforeSeq))) throw new Error("Invalid DSH history sequence.");
   if (page.hasMore && !records.length) throw new Error("DSH history pagination did not advance.");
   return { records, next: page.hasMore ? { throughSeq, beforeSeq: records[0].seq } : undefined };
@@ -105,6 +108,20 @@ export async function readDshHistory(web: DshWebTransport, sessionId: string): P
   const pages: NativeRecord[][] = [];
   for await (const page of readPages(web, sessionId, projection?.asOfSeq)) pages.push(page);
   return hydrateDshHistory(web, sessionId, pages.reverse());
+}
+
+/** Find the latest committed text without downloading any image attachments. */
+export async function readDshLastAssistantText(web: DshWebTransport, sessionId: string): Promise<string> {
+  const projection = await web.call("session/projections", { request: { sessionId } });
+  for await (const page of readPages(web, sessionId, projection?.asOfSeq)) {
+    for (const event of page.reverse()) {
+      if (event.type !== "assistant/message" || (event.surfaceOp !== undefined && event.surfaceOp !== "append")) continue;
+      const text = normalizeDshContent(event.data.message?.content)
+        .map(block => block.type === "text" ? block.text : "").join("");
+      if (text) return text;
+    }
+  }
+  return "";
 }
 
 export async function readDshHistoryPage(

@@ -22,13 +22,47 @@ compiled.require = name => name === "fs" ? { ...fs,
     invocations.push({ cmd, args, options }); callback(null, "ok", "");
   } } : originalRequire(name);
 compiled._compile(bundle.outputFiles[0].text, compiled.filename = `${root}pi-security-test.cjs`);
-const { updatePiAuthFile, skillsArgs, resolveSkillsRunner, runSkillsCommand } = compiled.exports;
+const { updatePiAuthFile, readPiAuth, hasPiCredential, piKeyForProvider,
+  skillsArgs, resolveSkillsRunner, runSkillsCommand } = compiled.exports;
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(tmpdir(), "pimate-auth-test-"));
   t.after(() => { failRename = false; onSync = null; fs.rmSync(dir, { recursive: true, force: true }); });
   return { dir, file: path.join(dir, "auth.json") };
 }
+
+test("Pi launch uses literal credentials for this provider only and leaves references to Pi", t => {
+  const { file } = fixture(t);
+  const settings = { apiKey: "legacy", legacyApiKeyProvider: "google" };
+  assert.equal(piKeyForProvider(readPiAuth(file), "google", settings), "legacy");
+  assert.equal(piKeyForProvider({}, "anthropic", settings), "");
+  assert.equal(piKeyForProvider({}, "google", { apiKey: "unbound" }), "");
+  for (const key of ["!command", "$VARIABLE", "prefix-${VARIABLE}", {}, 17, ""]) {
+    assert.equal(piKeyForProvider({ google: { type: "api_key", key } }, "google", settings), "");
+  }
+  assert.equal(piKeyForProvider({ google: { type: "oauth", access: "unused" } }, "google", settings), "");
+  assert.equal(piKeyForProvider({ google: { type: "api_key", key: " new " } }, "google", settings), "new");
+  assert.equal(hasPiCredential({ type: "api_key", key: {} }), false);
+  assert.equal(hasPiCredential({ type: "oauth", access: "token" }), true);
+  const warnings = [];
+  const warn = console.warn;
+  console.warn = (...args) => warnings.push(String(args));
+  try {
+    fs.writeFileSync(file, "credential-fixture-must-not-be-logged");
+    assert.equal(piKeyForProvider(readPiAuth(file), "google", settings), "");
+  } finally {
+    console.warn = warn;
+  }
+  assert.doesNotMatch(warnings.join(" "), /credential-fixture/);
+});
+
+test("provider names are data even when their names also exist on objects", t => {
+  const { file } = fixture(t);
+  updatePiAuthFile(file, data => { data["__proto__"] = { type: "api_key", key: "demo" }; });
+  const saved = readPiAuth(file);
+  assert.equal(Object.hasOwn(saved, "__proto__"), true);
+  assert.equal(piKeyForProvider(saved, "__proto__", { apiKey: "" }), "demo");
+});
 
 test("credential updates retain unrelated and refreshed fields with private permissions", t => {
   const { file, dir } = fixture(t);

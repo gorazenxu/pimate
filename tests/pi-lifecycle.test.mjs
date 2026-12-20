@@ -239,6 +239,59 @@ test("promptAndWait checks prompt failure, handled disposition, and early agent_
   await c.destroy();
 });
 
+test("promptAndWait rejects failed and aborted turns, but accepts a successful automatic retry", async () => {
+  const c = makeClient();
+  let fallbackCalls = 0;
+  c.getLastAssistantText = async () => { fallbackCalls++; return { success: true, data: { text: "previous" } }; };
+  const reply = (...events) => {
+    c.prompt = async () => {
+      for (const event of events) c.emit("event", event);
+      return { success: true };
+    };
+    return c.promptAndWait("synthetic", 250);
+  };
+  const failure = { type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "failed" } };
+  const settled = { type: "agent_settled" };
+  await assert.rejects(reply(failure, settled), /failed/i);
+  await assert.rejects(reply({ ...settled, aborted: true }), /abort/i);
+  await assert.rejects(reply({ type: "message_update", assistantMessageEvent: { type: "error", reason: "blocked" } },
+    { type: "message_end", message: { role: "assistant", content: [] } }, settled), /blocked/i);
+  const ok = await reply(failure, { type: "auto_retry_start" }, { type: "auto_retry_end", success: true },
+    { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [
+      { type: "text", text: "correct" }, { type: "thinking", thinking: "internal" }, { type: "text", text: " reply" },
+    ] } }, settled);
+  assert.equal(ok.data.text, "correct reply");
+  assert.equal(fallbackCalls, 0);
+  assert.equal(c.listenerCount("event"), 0);
+  assert.equal(c.listenerCount("close"), 0);
+});
+
+test("promptAndWait shuts down promptly when the client is destroyed or the prompt acknowledgement stalls", async () => {
+  const c = makeClient();
+  c.prompt = async () => ({ success: true });
+  const pending = assert.rejects(c.promptAndWait("request", 500), /destroy|closed|exited/i);
+  await tick();
+  await c.destroy();
+  await pending;
+  const other = makeClient();
+  other.prompt = () => new Promise(() => {});
+  await assert.rejects(other.promptAndWait("stalled", 20), /timed out/i);
+  assert.equal(other.listenerCount("event"), 0);
+  assert.equal(other.listenerCount("close"), 0);
+  assert.equal(other.listenerCount("destroyed"), 0);
+});
+
+test("Pi command serialization failure leaves no timer or pending RPC", async () => {
+  const c = makeClient();
+  await c.start();
+  try {
+    const loop = { type: "test" };
+    loop.nested = loop;
+    await assert.rejects(c.sendCommand(loop), /circular/i);
+    assert.equal(c.pendingRequests.size, 0);
+  } finally { await c.destroy(); }
+});
+
 test("multi-chunk stdout without intermediate newlines buffers via pendingChunks and clears on close", async () => {
   const c = makeClient();
   await c.start();

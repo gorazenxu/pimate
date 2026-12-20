@@ -33,12 +33,8 @@ function decodeJwtPayload(accessToken: string): Record<string, unknown> {
       throw new Error("JWT payload is not an object");
     }
     return payload as Record<string, unknown>;
-  } catch (error) {
-    throw new Error(
-      `OpenAI Codex access token payload could not be decoded: ${
-        error instanceof Error ? error.message : String(error)
-      }`
-    );
+  } catch {
+    throw new Error("OpenAI Codex access token payload could not be decoded");
   }
 }
 
@@ -66,7 +62,8 @@ export function extractOpenAICodexAccountId(accessToken: string): string {
 export function createOpenAICodexOAuthCredentials(
   tokens: OpenAICodexOAuthTokens
 ): OpenAICodexOAuthCredentials {
-  if (!tokens.access.trim() || !tokens.refresh.trim()) {
+  if (typeof tokens.access !== "string" || !tokens.access.trim() ||
+      typeof tokens.refresh !== "string" || !tokens.refresh.trim()) {
     throw new Error("OpenAI Codex OAuth token response is incomplete");
   }
   if (!Number.isFinite(tokens.expires) || tokens.expires <= 0) {

@@ -475,6 +475,20 @@ test("listConversations caches results by metadata and directory mtimes", async 
   assert.equal(third[0].title, "Updated Title");
 });
 
+test("AGY compares file URLs without decoding percent escapes in native paths a second time", () => {
+  const literal = AgyAgentClient.normalizeWorkspacePath("/example/one%20two");
+  assert.notEqual(literal, AgyAgentClient.normalizeWorkspacePath("/example/one two"));
+  assert.equal(AgyAgentClient.normalizeWorkspacePath(literal), literal);
+  assert.equal(AgyAgentClient.normalizeWorkspacePath(12), "");
+  if (process.platform === "win32") {
+    assert.equal(AgyAgentClient.normalizeWorkspacePath("file:///C:/one%20two"), "C:/one two");
+  } else {
+    assert.equal(AgyAgentClient.belongsToWorkspace({ workspaceUris: ["file:///example/one%2520two"] }, literal), true);
+    assert.equal(AgyAgentClient.belongsToWorkspace({ workspaceUris: ["file:///example/one%20two"] }, literal), false);
+    assert.equal(AgyAgentClient.normalizeWorkspacePath("file:///example/one%2Ftwo"), "");
+  }
+});
+
 test("multi-step turn overlay preserves text + toolCall + trailing text before transcript flush", async () => {
   const { client } = session();
   client.handleAgyEvent({
@@ -538,4 +552,35 @@ test("createTranscriptLineParser surfaces ERROR_MESSAGE entries and primeHistory
   const older = await client.getOlderHistoryPage(2, 50);
   assert.equal(older.messages.length, 0);
   assert.equal(older.before, 0);
+});
+
+test("limited AGY history and its pager include local-only turns without skipping native rows", async t => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "pimate-history-local-tail-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const conversationId = "11111111-1111-4111-8111-111111111111";
+  const client = new AgyAgentClient({ conversationId, trackUsage: false });
+  client.getAgyDataDir = () => dir;
+  const logDir = join(dir, "brain", conversationId, ".system_generated", "logs");
+  await fs.mkdir(logDir, { recursive: true });
+  await fs.writeFile(join(logDir, "transcript.jsonl"),
+    JSON.stringify({ type: "USER_INPUT", content: "persisted" }) + "\n");
+  const message = (role, text) => ({ role, content: [{ type: "text", text }] });
+  client.historyOverlayTurns = [{ ordinal: 2, user: message("user", "question"),
+    assistant: message("assistant", "answer"), completed: true }];
+  const tail = (await client.getMessages({ limit: 2 })).data;
+  assert.deepEqual(tail.messages.map(m => m.content[0].text), ["question", "answer"]);
+  assert.equal(tail.partialHistory, true);
+  const older = await client.getOlderHistoryPage(2, 50);
+  assert.deepEqual(older.messages.map(m => m.content[0].text), ["persisted"]);
+  assert.equal(older.total, 3);
+  const full = (await client.getMessages({ limit: 0 })).data;
+  assert.deepEqual(full.messages.map(m => m.content[0].text), ["persisted", "question", "answer"]);
+  const smaller = (await client.getMessages({ limit: 1 })).data;
+  assert.deepEqual(smaller.messages.map(m => m.content[0].text), ["answer"]);
+  assert.equal(smaller.partialHistory, true);
+  const earlier = await client.getOlderHistoryPage(1, 1);
+  assert.equal(earlier.messages[0].content[0].text, "question");
+  const first = await client.getOlderHistoryPage(2, 1, earlier.before);
+  assert.equal(first.messages[0].content[0].text, "persisted");
+  assert.equal(first.before, 0);
 });

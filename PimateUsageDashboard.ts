@@ -48,7 +48,7 @@ export type PiPerFileMap = Record<
   string,
   {
     records: PiUsageRecord[];
-    requestRecords?: Array<[number, string, string]>;
+    requestRecords?: Array<[number, string, string, string?]>;
   }
 >;
 

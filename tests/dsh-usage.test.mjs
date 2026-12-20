@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Module } from "node:module";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { zstdCompressSync } from "node:zlib";
 import { build } from "esbuild";
@@ -22,6 +25,7 @@ const {
   calculateDshCost,
   decompressDshZstdJsonl,
   parseDshSessionJsonl,
+  scanDshUsageIncremental,
 } = compiledStore.exports;
 
 const bundleDash = await build({
@@ -54,6 +58,37 @@ test("DSH frame-wise decoding preserves UTF-8 split across frames", () => {
   const split = input.indexOf(Buffer.from("会")) + 1;
   const frames = [input.subarray(0, split), input.subarray(split)].map(part => zstdCompressSync(part));
   assert.equal(decompressDshZstdJsonl(Buffer.concat(frames)), input.toString());
+});
+
+test("DSH request records use the context that follows each prompt, even across a model switch", () => {
+  const user = { type: "user/message", time: 12, data: { source: { kind: "user" } } };
+  const context = model => ({ type: "request/context", data: { provider: "local", model } });
+  const answer = { type: "assistant/message", time: 13, data: { usage: { inputTokens: 1 } } };
+  const events = [user, context("a"), answer, user, answer, user, context("b"), answer,
+    user, { type: "turn/end" }, user, context("c"), answer];
+  const file = parseDshSessionJsonl(events.map(e => JSON.stringify(e)).join("\n"), { size: 0, mtimeMs: 0 });
+  assert.deepEqual(file.requestRecords.map(r => r[2]), ["a", "a", "b", "b", "c"]);
+  assert.deepEqual(file.records.map(r => r[2]), ["a", "a", "b", "c"]);
+});
+
+test("an unreadable or half-written DSH log does not erase good usage or prevent recovery", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pimate-dsh-cache-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sessions = join(dir, "sessions");
+  const session = join(sessions, "workspace", "session");
+  await mkdir(session, { recursive: true });
+  const file = join(session, "session.v4.jsonl.zstd");
+  const scan = () => Object.values(scanDshUsageIncremental(sessions, join(dir, "usage.json")).perFile)[0];
+  const frame = zstdCompressSync(Buffer.from('{"type":"assistant/message","time":5,"data":{"usage":{"inputTokens":24}}}\n'));
+  await writeFile(file, frame);
+  const first = scan();
+  assert.equal(first.records[0][8], 24);
+  for (const bad of [frame.subarray(0, 7), Buffer.from("not zstd"), Buffer.alloc(0)]) {
+    await writeFile(file, bad);
+    assert.deepEqual(scan(), first);
+  }
+  await writeFile(file, Buffer.concat([frame, frame]));
+  assert.equal(scan().records.length, 2);
 });
 
 test("parseDshSessionJsonl tracks user prompts, step replacements, retries, and DeepSeek pricing", () => {

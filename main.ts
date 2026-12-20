@@ -1,5 +1,7 @@
 import {
   App,
+  type Editor,
+  type MarkdownFileInfo,
   requestUrl,
   Plugin,
   PluginManifest,
@@ -30,11 +32,15 @@ import { configureTopbarMetricsNetwork } from "./PimateTopbarMetrics";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import { hasPiCredential, readPiAuth } from "./PiAuthFile";
 import { ensurePiReloadBridge } from "./PiReloadBridge";
 
 export default class PiAgentPlugin extends Plugin {
   declare settings: PiAgentSettings;
   piReloadBridgePath: string | undefined;
+  private activating?: Promise<PiAgentView | null>;
+  private pendingSave?: Promise<void>;
+  private unloaded = false;
 
   constructor(app: App, manifest: PluginManifest) {
     super(app, manifest);
@@ -112,6 +118,7 @@ export default class PiAgentPlugin extends Plugin {
   }
 
   async onload(): Promise<void> {
+    this.unloaded = false;
     configureAgyAccountNetwork(requestUrl);
     configureTopbarMetricsNetwork(requestUrl);
     registerAgentBrandIcons();
@@ -189,7 +196,7 @@ export default class PiAgentPlugin extends Plugin {
     this.addRibbonIcon("pimate-logo", "Open Pimate", () => {
       const lang = this.settings?.language === "zh" ? "zh" : "en";
       new Notice(lang === "zh" ? "正在启动 Pimate..." : "Starting Pimate...");
-      void this.activateView();
+      this.runAsync(async () => { await this.activateView(); });
     });
 
     // Add command to open pi agent
@@ -197,7 +204,7 @@ export default class PiAgentPlugin extends Plugin {
       id: "open-chat",
       name: "Open chat",
       callback: () => {
-        void this.activateView();
+        this.runAsync(async () => { await this.activateView(); });
       },
     });
 
@@ -318,19 +325,7 @@ export default class PiAgentPlugin extends Plugin {
     this.addCommand({
       id: "inline-edit-selection",
       name: "Inline edit selection",
-      editorCallback: (editor) => this.runAsync(async () => {
-        const selection = editor.getSelection();
-        if (!selection) {
-          new Notice("No text selected");
-          return;
-        }
-        const from = editor.getCursor("from");
-        const to = editor.getCursor("to");
-        const view = await this.activateView();
-        await view?.inlineEditSelection(selection, (replacement) => {
-          editor.replaceRange(replacement, from, to);
-        });
-      }),
+      editorCallback: (editor, ctx) => this.runAsync(() => this.editSelection(editor, ctx)),
     });
 
     // Add command to send current file as context
@@ -379,7 +374,7 @@ export default class PiAgentPlugin extends Plugin {
             return activeEmail === email ? `${email} (Current)` : email;
           }
           onChooseItem(email: string): void {
-            void (async () => {
+            plugin.runAsync(async () => {
               const res = await switchAgyAccount(email);
               if (res.ok) {
                 plugin.notifyAgyAccountSwitched(email);
@@ -387,7 +382,7 @@ export default class PiAgentPlugin extends Plugin {
               } else {
                 new Notice(res.error || "Failed to switch AGY account");
               }
-            })();
+            });
           }
         }
         new AgyAccountModal(this.app).open();
@@ -476,6 +471,29 @@ export default class PiAgentPlugin extends Plugin {
     console.log("Pimate plugin loaded");
   }
 
+  private async editSelection(editor: Editor, ctx: MarkdownFileInfo): Promise<void> {
+    const selection = editor.getSelection();
+    if (!selection) {
+      new Notice("No text selected");
+      return;
+    }
+    const file = ctx.file;
+    const sourceEditor = ctx.editor;
+    const from = editor.getCursor("from");
+    const to = editor.getCursor("to");
+    const verify = () => {
+      if (ctx.file !== file || ctx.editor !== sourceEditor || editor.getRange(from, to) !== selection) {
+        throw new Error("The note or original text changed. Select the passage again before applying the edit.");
+      }
+    };
+    const view = await this.activateView();
+    verify();
+    await view?.inlineEditSelection(selection, replacement => {
+      verify();
+      editor.replaceRange(replacement, from, to);
+    });
+  }
+
   private runAsync(task: () => Promise<void>): void {
     void task().catch((err: unknown) => {
       console.error("[pimate] command failed", err);
@@ -484,13 +502,20 @@ export default class PiAgentPlugin extends Plugin {
   }
 
   onunload(): void {
+    this.unloaded = true;
+    AgyAgentClient.setAutoSwitchHandler(null);
     console.log("Pimate plugin unloaded");
   }
 
   /**
    * Activate the pi agent view (open or focus)
    */
-  async activateView(): Promise<PiAgentView | null> {
+  activateView(): Promise<PiAgentView | null> {
+    if (this.unloaded) return Promise.resolve(null);
+    return this.activating ??= this.openChatView().finally(() => { this.activating = undefined; });
+  }
+
+  private async openChatView(): Promise<PiAgentView | null> {
     const { workspace } = this.app;
 
     // Check if view is already open
@@ -509,20 +534,63 @@ export default class PiAgentPlugin extends Plugin {
     }
 
     // Reveal the leaf
-    if (leaf) {
-      await workspace.revealLeaf(leaf);
-      workspace.setActiveLeaf(leaf);
-    }
-
-    return leaf?.view as PiAgentView | null;
+    if (!leaf || this.unloaded) return null;
+    await workspace.revealLeaf(leaf);
+    if (this.unloaded || !leaf.view ||
+      (leaf.view.getViewType && leaf.view.getViewType() !== PI_AGENT_VIEW_TYPE)) return null;
+    workspace.setActiveLeaf(leaf);
+    return leaf.view as PiAgentView;
   }
 
   async loadSettings(): Promise<void> {
-    this.settings = Object.assign(
-      {},
-      DEFAULT_SETTINGS,
-      await this.loadData()
-    );
+    const data = await this.loadData();
+    const defaults = structuredClone(DEFAULT_SETTINGS);
+    const settings = { ...defaults, ...data } as PiAgentSettings;
+    // Reject malformed collections and primitive types before mounting the view.
+    for (const key of Object.keys(defaults) as (keyof PiAgentSettings)[]) {
+      const value = settings[key], fallback = defaults[key];
+      if (value == null || typeof value !== typeof fallback ||
+        Array.isArray(value) !== Array.isArray(fallback)) {
+        Object.assign(settings, { [key]: fallback });
+      }
+    }
+    if (!Number.isInteger(settings.maxTabs) || settings.maxTabs < 1 || settings.maxTabs > 20) {
+      settings.maxTabs = defaults.maxTabs;
+    }
+    if (!Number.isInteger(settings.maxHistoryDisplay) || settings.maxHistoryDisplay < 0) {
+      settings.maxHistoryDisplay = defaults.maxHistoryDisplay;
+    }
+    for (const field of ["sessionTitles", "agySessionTitles"] as const) {
+      settings[field] = Object.fromEntries(Object.entries(settings[field])
+        .filter(([, value]) => typeof value === "string"));
+    }
+    for (const [key, entry] of Object.entries(settings.agyConversationIndex)) {
+      if (!entry || typeof entry.conversationId !== "string" || !entry.conversationId.trim() ||
+          typeof entry.workspacePath !== "string") {
+        delete settings.agyConversationIndex[key];
+        continue;
+      }
+      if (typeof entry.title !== "string") delete entry.title;
+      if (typeof entry.preview !== "string") delete entry.preview;
+      if (!Number.isFinite(entry.createdAt)) entry.createdAt = 0;
+      if (!Number.isFinite(entry.updatedAt)) entry.updatedAt = 0;
+    }
+    if (settings.activeSessionFile && !Number.isInteger(data?.activeTabIndex)) {
+      settings.activeTabIndex = -1; // Legacy settings only saved the session file.
+    }
+    settings.snippets = settings.snippets.filter(item => typeof item === "string");
+    settings.sessionTabs = settings.sessionTabs.map(tab => {
+      if (!tab || typeof tab !== "object" || Array.isArray(tab)) return { label: "" };
+      const valid = Object.entries(tab).filter(([key, value]) =>
+        typeof value === (key === "showNumberOnly" || key === "piHasMessages" ? "boolean" : "string"));
+      return { label: "", ...Object.fromEntries(valid) };
+    });
+    // Older installations stored one key in the vault. Never rebind it when
+    // the active tab changes the global provider preference.
+    if (settings.apiKey && typeof settings.legacyApiKeyProvider !== "string") {
+      settings.legacyApiKeyProvider = settings.provider;
+    }
+    this.settings = settings;
     // Migration/default guard: "Show thinking" should be ON unless the user
     // explicitly saved false. Older builds or malformed data may leave this
     // undefined/null while the settings UI still appears enabled.
@@ -532,59 +600,51 @@ export default class PiAgentPlugin extends Plugin {
   }
 
   autoDetectDefaultModel(): void {
-    if (this.settings.provider && this.settings.modelId) {
-      return; // 已经配好默认模型，则不覆盖
-    }
+    if (this.settings.provider || this.settings.modelId) return;
+    const data = readPiAuth(path.join(os.homedir(), ".pi", "agent", "auth.json"));
+    if (!data) return;
+    const apiProviders = [
+      { id: "deepseek", defaultModel: "deepseek-v4-pro" },
+      { id: "openai-codex", defaultModel: "gpt-5.5" },
+      { id: "openai", defaultModel: "gpt-4o" },
+      { id: "minimax", defaultModel: "MiniMax-M2.7" },
+      { id: "minimax-cn", defaultModel: "MiniMax-M2.7" },
+      { id: "siliconflow", defaultModel: "deepseek-ai/DeepSeek-V3" },
+      { id: "google", defaultModel: "gemini-2.5-flash" },
+      { id: "anthropic", defaultModel: "claude-sonnet-4-6" },
+      { id: "zai", defaultModel: "glm-5.2" },
+      { id: "zai-coding-cn", defaultModel: "glm-5.2" }
+    ];
 
-    const homeDir = os.homedir();
-    const filePath = path.join(homeDir, ".pi", "agent", "auth.json");
-    if (!fs.existsSync(filePath)) {
-      return;
-    }
-    try {
-      const content = fs.readFileSync(filePath, "utf-8");
-      const data = JSON.parse(content) || {};
-      
-      const apiProviders = [
-        { id: "deepseek", defaultModel: "deepseek-v4-pro" },
-        { id: "openai-codex", defaultModel: "gpt-5.5" },
-        { id: "openai", defaultModel: "gpt-4o" },
-        { id: "minimax", defaultModel: "MiniMax-M2.7" },
-        { id: "minimax-cn", defaultModel: "MiniMax-M2.7" },
-        { id: "siliconflow", defaultModel: "deepseek-ai/DeepSeek-V3" },
-        { id: "google", defaultModel: "gemini-2.5-flash" },
-        { id: "anthropic", defaultModel: "claude-sonnet-4-6" },
-        { id: "zai", defaultModel: "glm-5.2" },
-        { id: "zai-coding-cn", defaultModel: "glm-5.2" }
-      ];
-      
-      for (const provider of apiProviders) {
-        if (data[provider.id] && (data[provider.id].key || data[provider.id].type === "oauth")) {
-          this.settings.provider = provider.id;
-          this.settings.modelId = provider.defaultModel;
-          void this.saveSettings();
-          console.log(`[Pimate] 自动检测到已配置凭据的厂商，默认模型设为 ${provider.id}/${provider.defaultModel}`);
-          break;
-        }
+    for (const provider of apiProviders) {
+      if (hasPiCredential(data[provider.id])) {
+        this.settings.provider = provider.id;
+        this.settings.modelId = provider.defaultModel;
+        this.runAsync(() => this.saveSettings());
+        console.log(`[Pimate] 自动检测到已配置凭据的厂商，默认模型设为 ${provider.id}/${provider.defaultModel}`);
+        break;
       }
-    } catch (e) {
-      console.error("[Pimate] 自动检测已配置模型失败:", e);
     }
   }
 
   public notifyAgyAccountSwitched(_toEmail?: string): void {
+    if (this.unloaded) return;
     AgyAgentClient.clearModelsCache();
     for (const leaf of this.app.workspace.getLeavesOfType(PI_AGENT_VIEW_TYPE)) {
       const view = leaf.view as unknown as Partial<PiAgentView> | undefined;
       if (typeof view?.handleAgyAccountSwitched === "function") {
-        void view.handleAgyAccountSwitched();
+        this.runAsync(() => view.handleAgyAccountSwitched!());
       } else {
-        void (view as any)?.refreshTopbarQuota?.();
+        this.runAsync(async () => { await view?.refreshTopbarQuota?.(); });
       }
     }
   }
 
-  async saveSettings(): Promise<void> {
-    await this.saveData(this.settings);
+  saveSettings(): Promise<void> {
+    const snapshot = structuredClone(this.settings);
+    const write = (this.pendingSave ?? Promise.resolve()).then(() => this.saveData(snapshot));
+    // Keep the caller's error visible while allowing later saves to recover.
+    this.pendingSave = write.catch(() => {});
+    return write;
   }
 }

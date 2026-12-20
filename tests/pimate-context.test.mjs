@@ -27,6 +27,7 @@ const {
   getVaultFileExtension,
   getVaultFileIcon,
   getVaultFileTypeLabel,
+  isVaultContextFolderPath,
   isVaultContextFilePath,
 } = compiled.exports;
 
@@ -53,8 +54,22 @@ test("rejects internal paths and unsupported files", () => {
     "exports/archive.zip",
     "scratch/no-extension",
     "scratch/.DS_Store",
+    "/another/vault/readme.md",
+    "C:\\another\\note.md",
+    "../other.md",
+    "a/../other.md",
+    "https://example.com/page.md",
   ]) {
     assert.equal(isVaultContextFilePath(filePath), false, filePath);
+  }
+});
+
+test("folder suggestions use the same internal path policy as file suggestions", () => {
+  for (const dir of ["test/.git", "node_modules/pkg", "Tmp/.TRASH", ".obsidian", "../other"]) {
+    assert.equal(isVaultContextFolderPath(dir), false);
+  }
+  for (const dir of ["/", "one/two", "中文 资料", "x/.style"]) {
+    assert.equal(isVaultContextFolderPath(dir), true);
   }
 });
 

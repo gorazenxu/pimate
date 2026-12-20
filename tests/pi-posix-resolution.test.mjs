@@ -51,7 +51,7 @@ test("Intel Homebrew Node is supported and child PATH is deduplicated", () => {
   assert.equal(piChildPath("/usr/bin:/usr/local/bin:/bin", intelNode), "/usr/local/bin:/usr/bin:/bin");
 });
 test("real shell launcher finds env node with repaired restricted PATH", {
-  skip: process.platform === "win32", timeout: 5000,
+  skip: process.platform === "win32", timeout: 15000,
 }, t => {
   const dir = mkdtempSync(join(tmpdir(), "pimate-managed-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -64,8 +64,11 @@ test("real shell launcher finds env node with repaired restricted PATH", {
   assert.equal(resolved.cmd, launcher);
   const result = spawnSync(resolved.cmd, resolved.scriptArgs, {
     env: { PATH: piChildPath("/nonexistent-pimate-path", resolved.nodePath) },
-    encoding: "utf8", timeout: 3000,
+    // The suite also starts esbuild and many Node processes in parallel.
+    // This test checks PATH resolution, not host process startup speed.
+    encoding: "utf8", timeout: 10000,
   });
+  assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), "managed-fixture-ok");
 });

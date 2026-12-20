@@ -6,7 +6,7 @@ export interface MessageImage {
   label?: string;
 }
 
-const AGY_VAULT_IMAGE_REF_RE = /@((?:999agy对话图片)\/[^\s"'<>`()\[\]]+\.(?:png|jpe?g|gif|webp|bmp|avif))/gi;
+const AGY_VAULT_IMAGE_REF_RE = /@((?:999agy对话图片)\/[^\s"'<>`()\[\]]+\.(?:png|jpe?g|gif|webp|bmp|avif|tiff|svg))(?=$|[\s"'<>\x60()\[\]，。！？；、])/gi;
 
 /**
  * Extract safe relative Vault image paths written by AGY attachment persistence,
@@ -29,7 +29,7 @@ export function extractAgyVaultImagePaths(text: string): string[] {
     let match: RegExpExecArray | null;
     while ((match = AGY_VAULT_IMAGE_REF_RE.exec(line)) !== null) {
       const candidate = match[1];
-      if (!candidate || candidate.includes("..") || candidate.includes("\\") || candidate.includes("://")) {
+      if (!candidate || candidate.split("/").some(segment => !segment || segment === "." || segment === "..") || candidate.includes("\\") || candidate.includes("://")) {
         continue;
       }
       if (!seen.has(candidate)) {

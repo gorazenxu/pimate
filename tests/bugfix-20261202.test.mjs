@@ -149,6 +149,7 @@ for (const [name, logName] of [["AgyUsageStore", "agy-usage.jsonl"], ["AgyReques
         const file = path.join(dir, logName);
         return { ...real, promises: {
           ...real.promises,
+          stat: (_path, ...args) => real.promises.stat(file, ...args),
           readFile: (_path, ...args) => real.promises.readFile(file, ...args),
           mkdir: async () => {},
           appendFile: async (_path, ...args) => {
@@ -261,6 +262,42 @@ test("Codex login discards an exchange result that arrives after the modal is cl
   assert.equal(signal.aborted, true);
   finishExchange({ access: "fixture", refresh: "fixture", expires: 3600 });
   await login;
+});
+
+test("AGY history respects native workspace ownership over stale overrides and coalesces parallel scans", async () => {
+  class Base {}
+  const { PiAgentView, AgyUsageStore, AgyAgentClient } = await loadModule(
+    'export { PiAgentView, AgyAgentClient } from "./PiAgentView"; export { AgyUsageStore } from "./AgyUsageStore";',
+    "agy-history-scope-test.cjs",
+    (name, orig) => name === "obsidian"
+      ? { Modal: Base, PluginSettingTab: Base, ItemView: Base, SuggestModal: Base }
+      : orig(name)
+  );
+  const v = Object.create(PiAgentView.prototype);
+  v.plugin = { settings: {
+    agyConversationScopeOverrides: { moved: "current", archived: "unassigned", manual: "current" },
+    agyConversationIndex: { moved: { conversationId: "moved", workspacePath: "/example", title: "Stale" } }
+  }, saveSettings: async () => {} };
+  v.getCurrentAgyWorkspacePath = () => AgyAgentClient.normalizeWorkspacePath("/example");
+  let scans = 0;
+  AgyUsageStore.readAll = async () => [];
+  AgyAgentClient.listConversations = () => {
+    ++scans;
+    return ["moved", "archived", "manual"].map(conversationId => ({
+      conversationId, title: conversationId, mtime: 100, preview: "",
+      workspaceUris: conversationId === "manual" ? [] : ["/another"]
+    }));
+  };
+  const [buckets] = await Promise.all([v.listAgyHistoryBuckets(), v.listAgyHistoryBuckets()]);
+  assert.deepEqual(buckets.current.map(s => s.conversationId), ["manual"]);
+  assert.equal(buckets.unassigned.length, 0);
+  assert.equal(buckets.all.find(s => s.conversationId === "moved").label, "moved");
+  assert.equal(scans, 1);
+  v.invalidateAgyHistoryCache();
+  const task = v.listAgyHistoryBuckets();
+  v.viewClosed = true;
+  assert.deepEqual((await task).all, []);
+  assert.equal(scans, 1);
 });
 
 test("file menu uses the current gesture selection and discards deleted or unrelated items", async () => {

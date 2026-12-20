@@ -30,6 +30,77 @@ async function loadClient(webMock) {
   return compiled.exports.DshAgentClient;
 }
 
+async function loadTransport() {
+  const bundle = await build({
+    entryPoints: [join(root, "DshWebTransport.ts")], bundle: true, write: false,
+    platform: "node", format: "cjs", external: ["ws"],
+  });
+  const filename = join(root, "dsh-transport-test.cjs");
+  const compiled = new Module(filename);
+  compiled.paths = Module._nodeModulePaths(root);
+  compiled._compile(bundle.outputFiles[0].text, filename);
+  return compiled.exports.DshWebTransport;
+}
+
+test("a DSH session stream ending cannot disconnect other tabs, but losing approvals disconnects the host", async () => {
+  const Transport = await loadTransport();
+  let disconnected = 0;
+  const web = new Transport(() => { disconnected++; });
+  const requests = [], errors = [], events = [];
+  web.socket = { readyState: 1, send: data => requests.push(JSON.parse(data)), terminate() {} };
+  const receive = frame => web.receive(Buffer.from(JSON.stringify(frame)));
+  web.subscribe("$events", {}, () => {}, e => errors.push(e));
+  web.subscribe("session/follow", {}, () => {}, e => errors.push(e));
+  web.subscribe("session/follow", {}, v => events.push(v), e => errors.push(e));
+  const [host, first, second] = requests;
+  receive({ type: "end", streamId: first.streamId });
+  assert.equal(disconnected, 0);
+  assert.equal(errors.length, 1);
+  receive({ type: "item", streamId: second.streamId, value: "still connected" });
+  assert.deepEqual(events, ["still connected"]);
+  receive({ type: "end", streamId: host.streamId });
+  assert.equal(disconnected, 1);
+  await web.close();
+});
+
+test("DSH transport removes a subscription when its open frame cannot be sent", async () => {
+  const Transport = await loadTransport();
+  const web = new Transport(() => {});
+  web.socket = { readyState: 1, send() { throw new Error("socket lost"); }, terminate() {} };
+  assert.throws(() => web.subscribe("session/follow", {}, () => {}, () => {}), /socket lost/);
+  assert.equal(web.streams.size, 0);
+  await web.close();
+});
+
+test("DSH keeps just the committed answer across retries, duplicate chunks and corrected final text", async () => {
+  const Dsh = await loadClient();
+  const client = new Dsh({ cwd: root });
+  const events = [];
+  client.on("event", event => events.push(event));
+  const turn = { seen: 0, claimed: true, step: "", blocks: new Map(), content: [], tools: new Map() };
+  const start = attemptId => client.acceptStream(turn, { type: "start", attemptId, turn: 1, step: 0 });
+  const chunk = (attemptId, index, text, reasoning = false) => client.acceptStream(turn, {
+    type: "chunk", attemptId, index,
+    chunk: { index: reasoning ? 0 : 1, type: reasoning ? "reasoning-delta" : "text-delta", text },
+  });
+  start("one");
+  chunk("one", 0, "discarded");
+  client.acceptStream(turn, { type: "end", attemptId: "one", outcome: { kind: "abandoned" } });
+  start("two");
+  chunk("one", 1, "stale");
+  chunk("two", 0, "working", true);
+  chunk("two", 1, "draft");
+  chunk("two", 1, "draft");
+  assert.deepEqual(turn.content.map(b => b.thinking ?? b.text), ["working", "draft"]);
+  const final = { type: "assistant/message", seq: 1, data: { turn: 1, step: 0,
+    message: { content: [{ type: "reasoning", text: "working" }, { type: "text", text: "final" }] } } };
+  client.acceptRecord(turn, final);
+  chunk("two", 2, "late");
+  assert.deepEqual(turn.content.map(b => b.thinking ?? b.text), ["working", "final"]);
+  assert.ok(events.some(e => e.assistantMessageEvent?.type === "thinking_end"));
+  assert.ok(!events.some(e => e.assistantMessageEvent?.delta === "stale"));
+});
+
 test("DSH Web hydrates fixed-cut history across pages and keeps new output separate", async t => {
   const cwd = await realpath(root);
   const route = { provider: "native", model: "flash", reasoningEffort: "high" };
@@ -131,6 +202,7 @@ test("DSH Web hydrates fixed-cut history across pages and keeps new output separ
   assert.deepEqual(history.data.messages.map(message => message.role), ["user", "assistant", "toolResult"]);
   assert.equal(history.data.messages[1].content[0].thinking, "thinking");
   assert.equal(history.data.messages[2].content[0].text, "tool text");
+  assert.equal((await client.getLastAssistantText()).data.text, "first answer");
 
   pages.length = 0;
   const firstPage = await client.getHistoryPage(50);
@@ -274,6 +346,7 @@ test("installed DSH migrates an ACP conversation and continues it over Web", {
   assert.equal(history.success, true, history.error);
   assert.equal(history.data.messages[0].content[0].text, "Legacy ACP prompt");
   assert.equal(history.data.messages[1].content[0].text, "Local DSH response");
+  assert.equal((await client.getLastAssistantText()).data.text, "Local DSH response");
   const sessionsBeforeSettings = (await client.listNativeSessions()).map(row => row.sessionId);
   const catalog = await DshClient.inspectDshModels(cli, isolated);
   assert.ok(catalog.models.length > 0);
@@ -308,6 +381,19 @@ test("installed DSH migrates an ACP conversation and continues it over Web", {
   assert.deepEqual(continued.data.messages.map(message => message.role), ["user", "assistant", "user", "assistant"]);
   assert.equal(reported.filter(event => event.assistantMessageEvent?.type === "text_delta")
     .map(event => event.assistantMessageEvent.delta).join(""), "Local DSH response");
+
+  // Compare persisted DSH usage with the two deterministic mock completions.
+  const usageBundle = await build({ entryPoints: [join(root, "DshUsageStore.ts")],
+    bundle: true, write: false, platform: "node", format: "cjs" });
+  const usage = new Module(join(root, "dsh-usage-integration.cjs"));
+  usage._compile(usageBundle.outputFiles[0].text, join(root, "dsh-usage-integration.cjs"));
+  const usageCache = usage.exports.scanDshUsageIncremental(join(isolated, "sessions"), join(isolated, "usage.json"));
+  const files = Object.values(usageCache.perFile).filter(file => file.records.length > 0);
+  const rows = files.flatMap(file => file.records);
+  const requests = files.flatMap(file => file.requestRecords);
+  assert.deepEqual(rows.map(row => row[8]), [30, 30]);
+  assert.deepEqual(requests.map(row => row.slice(1)), rows.map(row => row.slice(1, 3)));
+  assert.ok(rows.every(row => row[2] !== "unknown"));
 
   const second = new DshClient({ cliPath: cli, cwd: isolated });
   t.after(() => second.destroy());

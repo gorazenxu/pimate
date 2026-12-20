@@ -554,7 +554,9 @@ test("AGY quota batch uses two account workers and retains successful results", 
         active--;
         if (init.headers.Authorization === "Bearer bad") return { status: 401, text: async () => "{}" };
       }
-      return { status: 200, text: async () => "{}" };
+      return { status: 200, text: async () => JSON.stringify({ groups: [
+        { name: "Gemini", buckets: [{ window: "5h", remainingFraction: 0.75 }] },
+      ] }) };
     } };
     const accounts = {};
     for (const name of ["one", "bad", "three", "four"]) {
@@ -568,5 +570,182 @@ test("AGY quota batch uses two account workers and retains successful results", 
     assert.equal(Object.values(result.store.accounts).filter(a => a.quota).length, 3);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function accountFixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pimate-account-order-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mod = await loadAgyAccountsModule(dir);
+  const [a, b, c] = ["a@example.com", "b@example.com", "c@example.com"];
+  const expiresAt = new Date(Date.now() + 3600000).toISOString();
+  const account = (email, pct) => ({ email, accessToken: email, refreshToken: email, expiresAt,
+    quota: { gemini5h: pct, gemini7d: pct, claude5h: null, claude7d: null, updatedAtMs: Date.now() } });
+  const store = { version: 1, activeEmail: a, accounts: { [a]: account(a, 5), [b]: account(b, 98), [c]: account(c, 75) },
+    autoSwitch: { enabled: true, target: "gemini5h", thresholdPct: 10, cooldownSec: 60 } };
+  const writes = [];
+  const live = { id_token_email: a, token: { access_token: a, refresh_token: a, expiry: expiresAt } };
+  const opts = { baseDir: dir, homeDir: dir, oauthClientId: "demo", oauthClientSecret: "demo",
+    readSystemCred: () => live,
+    writeSystemCred: payload => { writes.push(payload.id_token_email); Object.assign(live, payload); return { ok: true }; },
+    fetchFn: async () => { throw new Error("offline"); } };
+  const reply = body => ({ status: 200, text: async () => JSON.stringify(body) });
+  const summary = pct => reply({ groups: [{ displayName: "Gemini", buckets: [{ window: "5h", remainingFraction: pct / 100 }] }] });
+  mod.saveAgyAccountsStore(store, opts);
+  return { mod, dir, opts, live, store, writes, a, b, c, reply, summary };
+}
+
+test("import never fills a partial system credential with another login or restores a stale current account", async t => {
+  const { mod, dir, opts, live, a, b, summary } = await accountFixture(t);
+  const local = path.join(dir, ".gemini");
+  fs.mkdirSync(local, { recursive: true });
+  fs.writeFileSync(path.join(local, "oauth_creds.json"), JSON.stringify({ email: b, access_token: b,
+    refresh_token: b, expiry_date: Date.now() + 3600000 }));
+  let calls = 0;
+  opts.fetchFn = async () => { calls++; return summary(50); };
+  const partial = await mod.importCurrentAgyAccount({ ...opts, readSystemCred: () => ({ id_token_email: a }) });
+  assert.equal(partial.ok, false);
+  assert.equal(calls, 0);
+  assert.equal(mod.loadAgyAccountsStore(opts).accounts[a].refreshToken, a);
+  opts.fetchFn = async () => {
+    live.id_token_email = b;
+    live.token.refresh_token = b;
+    mod.syncAgyAccountsStoreWithSystem(opts);
+    return summary(90);
+  };
+  assert.equal((await mod.importCurrentAgyAccount(opts)).ok, false);
+  assert.equal(mod.loadAgyAccountsStore(opts).activeEmail, b);
+});
+
+test("a slow switch cannot undo a later selection or a change in a second vault", async t => {
+  const { mod, opts, live, store, writes, a, b, c, reply } = await accountFixture(t);
+  store.accounts[b].expiresAt = new Date(0).toISOString();
+  mod.saveAgyAccountsStore(store, opts);
+  let release;
+  opts.fetchFn = () => new Promise(resolve => { release = () => resolve(reply({ access_token: "fresh", expires_in: 3600 })); });
+  const first = mod.switchAgyAccount(b, opts);
+  assert.equal((await mod.switchAgyAccount(c, opts)).ok, true);
+  release();
+  assert.equal((await first).ok, false);
+  assert.equal(mod.loadAgyAccountsStore(opts).activeEmail, c);
+  const next = mod.switchAgyAccount(b, opts);
+  live.id_token_email = a;
+  release();
+  assert.equal((await next).ok, false);
+  assert.deepEqual(writes, [c]);
+});
+
+test("stored and refreshed credentials must belong to the requested account", async t => {
+  const { mod, opts, store, a, b, writes, reply } = await accountFixture(t);
+  store.accounts[b].expiresAt = new Date(0).toISOString();
+  mod.saveAgyAccountsStore(store, opts);
+  const wrongId = "header." + Buffer.from(JSON.stringify({ email: a })).toString("base64url") + ".test";
+  opts.fetchFn = async () => reply({ access_token: "different", id_token: wrongId, expires_in: 3600 });
+  assert.equal((await mod.switchAgyAccount(b, opts)).ok, false);
+  store.accounts[b].email = a;
+  store.accounts[b].expiresAt = new Date(Date.now() + 3600000).toISOString();
+  mod.saveAgyAccountsStore(store, opts);
+  assert.equal((await mod.switchAgyAccount(b, opts)).ok, false);
+  assert.deepEqual(writes, []);
+});
+
+test("weekly estimates and cached measurements are display-only for automatic switching", async t => {
+  const { mod, opts, store, a, b, c, writes, summary } = await accountFixture(t);
+  store.autoSwitch.target = "gemini7d";
+  delete store.accounts[c];
+  opts.fetchFn = async () => summary(50);
+  const fresh = { ...store.accounts[a].quota };
+  const partial = { ...fresh, gemini7d: null };
+  store.accounts[a].quota = mod.mergeAgyQuotaSnapshot(partial, fresh);
+  mod.saveAgyAccountsStore(store, opts);
+  assert.equal((await mod.evaluateAgyAutoSwitch(opts)).switched, false);
+  store.accounts[a].quota = fresh;
+  store.accounts[b].quota = mod.mergeAgyQuotaSnapshot(partial, { ...fresh,
+    gemini7dResetTime: new Date(Date.now() - 10000).toISOString() });
+  assert.equal(store.accounts[b].quota.gemini7d, 100);
+  mod.saveAgyAccountsStore(store, opts);
+  assert.equal((await mod.evaluateAgyAutoSwitch(opts)).switched, false);
+  assert.deepEqual(writes, []);
+  store.accounts[b].quota = { ...fresh, gemini7d: 93 };
+  mod.saveAgyAccountsStore(store, opts);
+  assert.equal((await mod.evaluateAgyAutoSwitch(opts)).switched, true);
+  assert.deepEqual(writes, [b]);
+});
+
+test("a partial AGY summary keeps the other weekly window marked as cached", async t => {
+  const { mod, opts, summary } = await accountFixture(t);
+  const refreshed = await mod.fetchDirectAgyQuotaStatus({ ...opts, fetchFn: async () => summary(30) });
+  assert.equal(refreshed.ok, true);
+  const group = refreshed.data.groups.find(g => g.name === "Gemini");
+  assert.equal(group.buckets.length, 2);
+  const weekly = group.buckets.find(b => b.window === "weekly");
+  assert.equal(weekly.remainingFraction, 0.05);
+  assert.equal(weekly.carried, true);
+});
+
+test("AGY quota refresh ignores empty successes and uses a valid summary if the model endpoint fails", async t => {
+  const { mod, opts, a, reply, summary, store } = await accountFixture(t);
+  opts.fetchFn = async () => reply({});
+  assert.equal((await mod.refreshAgyAccountQuota(a, opts)).ok, false);
+  assert.equal((await mod.fetchDirectAgyQuotaStatus(opts)).ok, false);
+  assert.deepEqual(mod.loadAgyAccountsStore(opts).accounts[a].quota, store.accounts[a].quota);
+  opts.fetchFn = async url => {
+    if (url.includes("fetchAvailableModels")) throw new Error("model list unavailable");
+    return summary(65);
+  };
+  assert.equal((await mod.refreshAgyAccountQuota(a, opts)).ok, true);
+  assert.equal(mod.loadAgyAccountsStore(opts).accounts[a].quota.gemini5h, 65);
+});
+
+test("fractional headroom and reset-time estimates do not trigger AGY switching", async t => {
+  const { mod, opts, a, reply, summary, writes } = await accountFixture(t);
+  opts.fetchFn = async () => summary(10.25);
+  await mod.refreshAgyAccountQuota(a, opts);
+  assert.equal(mod.loadAgyAccountsStore(opts).accounts[a].quota.gemini5h, 10.25);
+  assert.equal((await mod.evaluateAgyAutoSwitch(opts)).switched, false);
+  opts.fetchFn = async () => reply({ models: { "gemini-4-neon": {
+    quotaInfo: { remainingFraction: 0.01, resetTime: new Date(Date.now() + 3600000).toISOString() },
+  } } });
+  await mod.refreshAgyAccountQuota(a, opts);
+  const q = mod.loadAgyAccountsStore(opts).accounts[a].quota;
+  assert.equal(q.gemini5h, 1);
+  assert.ok(q.carriedWindows.includes("gemini5h"));
+  assert.equal((await mod.evaluateAgyAutoSwitch(opts)).switched, false);
+  assert.deepEqual(writes, []);
+  opts.fetchFn = async () => summary(10);
+  await mod.refreshAgyAccountQuota(a, opts);
+  assert.equal((await mod.evaluateAgyAutoSwitch(opts)).switched, true);
+});
+
+test("a malformed switch flag or invalid quota values cannot initiate a change", async t => {
+  const { mod, opts, store, writes, a } = await accountFixture(t);
+  store.autoSwitch.enabled = "false";
+  mod.saveAgyAccountsStore(store, opts);
+  assert.equal((await mod.evaluateAgyAutoSwitch(opts)).switched, false);
+  assert.deepEqual(writes, []);
+  for (const fraction of [-1, 1.1]) {
+    mod.applyCliUsageGroupsToAccountStore([{ name: "Gemini", buckets: [
+      { window: "5h", remainingFraction: fraction },
+    ] }], opts, a);
+    assert.equal(mod.loadAgyAccountsStore(opts).accounts[a].quota.gemini5h, null);
+  }
+});
+
+test("a delayed per-account or direct refresh cannot overwrite more recent quota", async t => {
+  const { mod, opts, a, summary } = await accountFixture(t);
+  for (const direct of [false, true]) {
+    let release;
+    const slow = { ...opts, fetchFn: async url => {
+      if (url.includes("loadCodeAssist")) await new Promise(resolve => { release = resolve; });
+      return summary(2);
+    } };
+    const old = direct ? mod.fetchDirectAgyQuotaStatus(slow) : mod.refreshAgyAccountQuota(a, slow);
+    await new Promise(resolve => setImmediate(resolve));
+    const current = await mod.fetchDirectAgyQuotaStatus({ ...opts, fetchFn: async () => summary(95) });
+    release();
+    assert.equal(current.ok, true);
+    await old;
+    assert.equal(mod.loadAgyAccountsStore(opts).accounts[a].quota.gemini5h, 95);
+    assert.deepEqual(mod.readCachedAgyQuotaStatus(opts), current.data);
   }
 });

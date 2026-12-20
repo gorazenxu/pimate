@@ -6,7 +6,7 @@ import * as path from "path";
 import * as os from "os";
 import { runSkillsCommand } from "./SkillsCommand";
 import { applyPiSystemProxy } from "./PiSystemProxy";
-import { updatePiAuthFile } from "./PiAuthFile";
+import { checkPiCredential, editablePiAuth, hasPiCredential, readPiAuth, updatePiAuthFile } from "./PiAuthFile";
 import { updatePiModelsFile } from "./PiModelsFile";
 import {
   AgyAgentClient,
@@ -106,6 +106,7 @@ export type AgentEngine = "pi" | "antigravity" | "dsh";
 export interface PersistedSessionTab {
   label: string;
   showNumberOnly?: boolean;
+  piHasMessages?: boolean;
   pendingManualTitle?: string;
   sessionFile?: string;
   sessionId?: string;
@@ -160,6 +161,7 @@ export interface PiAgentSettings {
   modelId: string;
   thinkingLevel: string;
   apiKey: string;
+  legacyApiKeyProvider?: string;
   autoScroll: boolean;
   showThinking: boolean;
   smartReviewEnabled: boolean;
@@ -240,6 +242,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
   private renderedSettingsTab?: PiAgentSettingTab["activeSettingsTab"];
   private readonly settingsScrollPositions = new Map<PiAgentSettingTab["activeSettingsTab"], number>();
   private skillsExpanded = false;
+  private deviceLogin?: AbortController;
   private renderSeq = 0;
   private quotaCalibratedUnsubscribers = new Set<() => void>();
   private dshManagement?: { path: string; lease: ReturnType<typeof DshAgentClient.acquireSettingsLease> };
@@ -247,7 +250,12 @@ export class PiAgentSettingTab extends PluginSettingTab {
   constructor(app: App, plugin: PiAgentPlugin) {
     super(app, plugin);
     this.plugin = plugin;
-    plugin.register(() => this.closeDshManagement());
+    plugin.register(() => {
+      this.renderSeq++;
+      this.deviceLogin?.abort();
+      this.clearQuotaCalibratedSubscriptions();
+      this.closeDshManagement();
+    });
   }
 
   private clearQuotaCalibratedSubscriptions(): void {
@@ -267,6 +275,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
   }
 
   hide(): void {
+    this.renderSeq++;
     this.clearQuotaCalibratedSubscriptions();
     super.hide();
   }
@@ -278,38 +287,46 @@ export class PiAgentSettingTab extends PluginSettingTab {
   }
 
   private readAuthData(filePath = this.getAuthJsonPath()): Record<string, any> {
-    if (!fs.existsSync(filePath)) return {};
-    try {
-      const content = fs.readFileSync(filePath, "utf-8");
-      const data = JSON.parse(content) as unknown;
-      return data && typeof data === "object" && !Array.isArray(data)
-        ? (data as Record<string, any>)
-        : {};
-    } catch (e) {
-      console.warn("[pimate] Could not read auth configuration; contents omitted");
-      return {};
-    }
+    return readPiAuth(filePath) ?? {};
   }
 
-  private removeAuthProvider(provider: string): void {
-    updatePiAuthFile(this.getAuthJsonPath(), data => { delete data[provider]; });
+  private async removeAuthProvider(provider: string, expected: unknown): Promise<void> {
+    this.deletePiCredential(provider, expected);
+    await this.clearLegacyKey(provider);
+  }
+
+  private deletePiCredential(provider: string, expected: unknown): void {
+    updatePiAuthFile(this.getAuthJsonPath(), data => {
+      checkPiCredential(data, provider, expected);
+      delete data[provider];
+    });
+  }
+
+  private async clearLegacyKey(provider: string): Promise<void> {
+    if (this.plugin.settings.legacyApiKeyProvider === provider) {
+      this.plugin.settings.apiKey = "";
+      delete this.plugin.settings.legacyApiKeyProvider;
+      await this.plugin.saveSettings();
+    }
   }
 
   private async restartPiTabsInViews(): Promise<void> {
     const leaves = this.app.workspace.getLeavesOfType(PI_AGENT_VIEW_TYPE);
-    for (const leaf of leaves) {
+    const results = await Promise.allSettled(leaves.map(async leaf => {
       const view = leaf.view as {
         restartPiClients?: () => Promise<void>;
         activeTab?: { engine?: string };
         client?: { engine?: string; restart?: () => Promise<void> };
       } | undefined;
-      if (!view) continue;
+      if (!view) return;
       if (typeof view.restartPiClients === "function") {
         await view.restartPiClients();
       } else if (view.client && view.client.engine === "pi" && typeof view.client.restart === "function") {
         await view.client.restart();
       }
-    }
+    }));
+    const failure = results.find(result => result.status === "rejected");
+    if (failure?.status === "rejected") throw failure.reason;
   }
 
   // 辅助方法：获取 models.json 的绝对路径（自定义 provider 定义）
@@ -320,16 +337,30 @@ export class PiAgentSettingTab extends PluginSettingTab {
 
   // 辅助方法：读取 models.json 的 providers 部分
   // 返回 { providers: Record<string, any> }；文件不存在或格式错返回空对象
-  private readModelsJson(): Record<string, any> {
+  private readModelsJson(strict = false): Record<string, any> {
     const filePath = this.getModelsJsonPath();
     if (!fs.existsSync(filePath)) return {};
     try {
       const content = fs.readFileSync(filePath, "utf-8");
-      const data = JSON.parse(content) || {};
-      return (data.providers && typeof data.providers === "object") ? data.providers : {};
-    } catch (e) {
-      console.error("读取 models.json 失败:", e);
+      const data = JSON.parse(content);
+      if (!data || typeof data !== "object" || Array.isArray(data) ||
+          (data.providers !== undefined &&
+            (!data.providers || typeof data.providers !== "object" || Array.isArray(data.providers)))) {
+        throw new Error("Invalid models.json");
+      }
+      return data.providers ?? {};
+    } catch {
+      if (strict) throw new Error("Cannot verify Pi model configuration. Check models.json and retry.");
+      console.warn("[pimate] Cannot read Pi models. File contents omitted.");
       return {};
+    }
+  }
+
+  private checkProviderDestination(id: string, expected: unknown): void {
+    const providers = this.readModelsJson(true);
+    const current = Object.hasOwn(providers, id) ? providers[id] : undefined;
+    if (JSON.stringify(current) !== JSON.stringify(expected)) {
+      throw new Error("Pi provider changed. Reopen settings and retry.");
     }
   }
 
@@ -346,28 +377,13 @@ export class PiAgentSettingTab extends PluginSettingTab {
   private lastAccountsManualRefreshAt = 0;
   private lastQuotaManualRefreshAt = 0;
 
-  // 辅助方法：以 UTF-8 编码读取对应厂商的 API Key
-  private readApiKey(provider: string): string {
-    const item = this.readAuthData()[provider];
-    if (item) {
-      if (item.type === "oauth") {
-        return "[OAuth 已授权 / OAuth Authorized]";
-      }
-      return item.key || "";
-    }
-    return "";
-  }
-
   // 辅助方法：以 UTF-8 编码将对应厂商的 API Key 写入 auth.json
-  private writeApiKey(provider: string, apiKey: string): void {
-    // 保护已授权 of OAuth 状态不被冲刷
-    if (apiKey === "[OAuth 已授权 / OAuth Authorized]") {
-      return;
-    }
-
+  private writeApiKey(provider: string, apiKey: string, expected: unknown, destination: unknown): void {
     const filePath = this.getAuthJsonPath();
     const trimmedKey = apiKey.trim();
     updatePiAuthFile(filePath, data => {
+      checkPiCredential(data, provider, expected);
+      this.checkProviderDestination(provider, destination);
       if (!trimmedKey) delete data[provider];
       else data[provider] = { type: "api_key", key: trimmedKey };
     });
@@ -375,10 +391,16 @@ export class PiAgentSettingTab extends PluginSettingTab {
 
   private writeOAuthCredentials(
     provider: string,
-    credentials: OpenAICodexOAuthCredentials
+    credentials: OpenAICodexOAuthCredentials,
+    expected: unknown,
+    destination: unknown
   ): void {
     const filePath = this.getAuthJsonPath();
-    updatePiAuthFile(filePath, data => { data[provider] = credentials; });
+    updatePiAuthFile(filePath, data => {
+      checkPiCredential(data, provider, expected);
+      this.checkProviderDestination(provider, destination);
+      data[provider] = credentials;
+    });
   }
 
   // 获取全局 skills 物理路径
@@ -1123,10 +1145,11 @@ export class PiAgentSettingTab extends PluginSettingTab {
     const refreshQuotaCard = this.renderAgyQuotaCard(accountGroup, isZh);
     this.renderAgyAccountsCard(accountGroup, isZh, (force, manual = false) => {
       refreshTopAccountDesc?.();
+      const refresh = refreshQuotaCard(force, manual);
       for (const leaf of this.app.workspace.getLeavesOfType(PI_AGENT_VIEW_TYPE)) {
         void (leaf.view as any)?.refreshTopbarQuota?.({ postTurn: true });
       }
-      return refreshQuotaCard(force, manual);
+      return refresh;
     }, initialAccountSync);
 
     // agy default model setting
@@ -1467,10 +1490,15 @@ export class PiAgentSettingTab extends PluginSettingTab {
         );
 
         const q = acc.quota;
-        const fmtPct = (v: number | null | undefined) => (typeof v === "number" ? `${v}%` : "--");
+        const fmtPct = (target: AgyAutoSwitchTarget) => {
+          const value = q?.[target];
+          if (typeof value !== "number") return "--";
+          const cached = q?.carriedWindows?.includes(target) ? (isZh ? "（缓存或估算）" : " (cached/estimated)") : "";
+          return `${value}%${cached}`;
+        };
         const updatedClock = q?.updatedAtMs ? ` · ${new Date(q.updatedAtMs).toLocaleTimeString()}` : "";
         const quotaText = q
-          ? `Gemini: 5h ${fmtPct(q.gemini5h)} / 7d ${fmtPct(q.gemini7d)} | Claude/3P: 5h ${fmtPct(q.claude5h)} / 7d ${fmtPct(q.claude7d)}${updatedClock}`
+          ? `Gemini: 5h ${fmtPct("gemini5h")} / 7d ${fmtPct("gemini7d")} | Claude/3P: 5h ${fmtPct("claude5h")} / 7d ${fmtPct("claude7d")}${updatedClock}`
           : (isZh ? "暂无额度快照（点击“刷新额度”获取）" : "No quota snapshot (click Refresh)");
         infoCol.createDiv({ cls: "agy-account-quota", text: quotaText });
 
@@ -1501,7 +1529,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
         removeBtn.disabled = busy;
         removeBtn.onclick = () => void runAction(async () => {
           const res = await removeAgyAccount(email);
-          if (res.ok) {
+          if (res.ok && isActive) {
             this.plugin.notifyAgyAccountSwitched();
             void onQuotaChanged?.(true);
           }
@@ -1518,7 +1546,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
       try {
         const res = await fn();
         const synced = this.syncAgyAccountsWithCurrentCredentials();
-        store = res.store || synced.store;
+        store = synced.store;
         liveActiveEmail = synced.liveEmail;
         isExternalActive = synced.isExternalActive;
         if (res.ok) {
@@ -1636,8 +1664,8 @@ export class PiAgentSettingTab extends PluginSettingTab {
               ? `已开启 · 监控中 · ${targetLabels[cfg.target]} · 剩余 ≤ ${cfg.thresholdPct}%${lastMsg}`
               : `Watching · ${targetLabels[cfg.target]} · Remaining ≤ ${cfg.thresholdPct}%${lastMsg}`)
           : (isZh
-              ? "每轮 AGY 对话结束后自动检查，低于阈值时切换至余量最高备用号"
-              : "Checks after each AGY turn and switches to the highest-quota backup below threshold")
+              ? "AGY 对话后检查实测余量，低于或等于阈值时切换至余量最高的可用备用号"
+              : "After AGY turns, switch to the best available backup when measured quota is at or below the threshold")
       );
     };
 
@@ -1698,6 +1726,8 @@ export class PiAgentSettingTab extends PluginSettingTab {
     const content = card.createDiv("agy-quota-card-content");
     const footer = card.createDiv("agy-quota-card-footer");
     let hasRenderedQuota = false;
+    let refreshSeq = 0;
+    const renderSeq = this.renderSeq;
 
     const formatResetTime = (resetTime: string | undefined): string => {
       const timestamp = Date.parse(resetTime || "");
@@ -1752,7 +1782,8 @@ export class PiAgentSettingTab extends PluginSettingTab {
           );
           const row = groupEl.createDiv("agy-quota-row");
           row.createSpan({ text: bucket.name, cls: "agy-quota-bucket-name" });
-          row.createSpan({ text: `${percentage}%`, cls: "agy-quota-bucket-value" });
+          const source = bucket.carried ? (isZh ? "（缓存或估算）" : " (cached/estimated)") : "";
+          row.createSpan({ text: `${percentage}%${source}`, cls: "agy-quota-bucket-value" });
           const track = groupEl.createDiv("agy-quota-bar");
           const fill = track.createDiv("agy-quota-bar-fill");
           fill.setCssProps({ width: `${percentage}%` });
@@ -1788,6 +1819,13 @@ export class PiAgentSettingTab extends PluginSettingTab {
           return;
         }
       }
+      const seq = ++refreshSeq;
+      const current = () => this.renderSeq === renderSeq && seq === refreshSeq;
+      if (force && !AgyAgentClient.getCachedQuotaStatus()) {
+        hasRenderedQuota = false;
+        content.setText(isZh ? "正在读取 AGY 配额..." : "Reading AGY quota...");
+        footer.empty();
+      }
       refreshButton.disabled = true;
       refreshButton.setText(isZh ? "查询中..." : "Loading...");
       try {
@@ -1795,15 +1833,18 @@ export class PiAgentSettingTab extends PluginSettingTab {
           this.plugin.settings.agyPath,
           { force, manual: manualClick }
         );
+        if (!current()) return;
         if (result.success && manualClick) {
           this.lastQuotaManualRefreshAt = Date.now();
         }
         renderQuota(result.success ? result.data || null : null, result.error, force);
       } catch (err) {
-        renderQuota(null, err instanceof Error ? err.message : String(err), force);
+        if (current()) renderQuota(null, err instanceof Error ? err.message : String(err), force);
       } finally {
-        refreshButton.disabled = false;
-        refreshButton.setText(isZh ? "刷新" : "Refresh");
+        if (current()) {
+          refreshButton.disabled = false;
+          refreshButton.setText(isZh ? "刷新" : "Refresh");
+        }
       }
     };
 
@@ -1822,6 +1863,77 @@ export class PiAgentSettingTab extends PluginSettingTab {
     return (force: boolean, manual = false) => refresh(force, manual);
   }
 
+  /** A partial model ID or the first digit of a tab limit is not a user choice. */
+  private commitText(input: HTMLInputElement, apply: (value: string) => Promise<void>): void {
+    let committed = input.value;
+    const save = () => {
+      if (input.value === committed) return;
+      const previous = committed;
+      committed = input.value;
+      const pending = apply(input.value.trim());
+      // A validator may have restored the old value or cleared a password.
+      committed = input.value;
+      void pending.catch(() => {
+        committed = previous;
+        new Notice(this.plugin.settings.language === "zh"
+          ? "保存或应用设置失败，请检查配置后重试。"
+          : "Could not save or apply settings. Check the configuration and retry.");
+      });
+    };
+    input.addEventListener("blur", save);
+    input.addEventListener("keydown", event => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault();
+      save();
+    });
+  }
+
+  private addApiKeyInput(
+    setting: Setting, id: string, configured: boolean, isZh: boolean, expected: unknown, destination: unknown
+  ): void {
+    setting.addText(text => {
+      text.setPlaceholder(configured ? (isZh ? "输入新密钥以替换..." : "Enter new key to replace...") : "sk-...");
+      text.inputEl.type = "password";
+      text.inputEl.addClass("pi-agent-input-api-key");
+      this.commitText(text.inputEl, async value => {
+        if (!value) return;
+        this.writeApiKey(id, value, expected, destination);
+        text.inputEl.value = "";
+        this.temporaryProviders = this.temporaryProviders.filter(pId => pId !== id);
+        this.display();
+        await this.restartPiTabsInViews();
+      });
+    });
+  }
+
+  private async savePiPreference(kind: "provider" | "model" | "effort"): Promise<void> {
+    const { provider, modelId, thinkingLevel } = this.plugin.settings;
+    const views = this.app.workspace.getLeavesOfType(PI_AGENT_VIEW_TYPE).map(leaf => {
+      const view = leaf.view as unknown as {
+        activeTab?: { engine: string };
+        tabSwitchSeq?: number;
+        updateActiveTabModel(provider: string, modelId: string): Promise<void>;
+        updateActiveTabThinkingLevel(level: string): Promise<void>;
+      };
+      return { leaf, original: leaf.view, view, tab: view?.activeTab, seq: view?.tabSwitchSeq };
+    });
+    await this.plugin.saveSettings();
+    const settings = this.plugin.settings;
+    if (kind === "effort") {
+      if (thinkingLevel !== settings.thinkingLevel) return;
+    } else {
+      if (provider !== settings.provider || modelId !== settings.modelId) return;
+      if (kind === "provider") this.display();
+      if (!provider || !modelId) return;
+    }
+    await Promise.all(views.map(async ({ leaf, original, view, tab, seq }) => {
+      if (tab?.engine !== "pi" || leaf.view !== original ||
+          tab !== view.activeTab || seq !== view.tabSwitchSeq) return;
+      if (kind === "effort") await view.updateActiveTabThinkingLevel(thinkingLevel);
+      else await view.updateActiveTabModel(provider, modelId);
+    }));
+  }
+
   private renderPiSettings(page: HTMLElement, isZh: boolean): void {
     this.renderCliInstallation(page, isZh, {
       command: "pi",
@@ -1831,6 +1943,25 @@ export class PiAgentSettingTab extends PluginSettingTab {
     });
     const modelGroup = this.createSettingsGroup(page, isZh ? "默认模型" : "Default model");
     const credentialsGroup = this.createSettingsGroup(page, isZh ? "账号与凭据" : "Accounts and credentials");
+
+    const authPath = this.getAuthJsonPath();
+    const authData = this.readAuthData(authPath);
+    const migratedOpenAICodex = migrateLegacyOpenAICodexCredential(
+      authData["openai-codex"]
+    );
+    if (migratedOpenAICodex) {
+      authData["openai-codex"] = migratedOpenAICodex;
+      try {
+        updatePiAuthFile(authPath, current => {
+          const migrated = migrateLegacyOpenAICodexCredential(current["openai-codex"]);
+          if (migrated) current["openai-codex"] = migrated;
+        });
+      } catch {
+        new Notice(isZh ? "凭证迁移保存失败，原文件已保留。" : "Credential migration could not be saved; the original file was kept.");
+      }
+    }
+
+    const customProviders = this.readModelsJson();
 
     // 预设模型映射表，当选择 provider 时可以关联更新 modelId 的 placeholder 和推荐的默认值
     const providerDefaults: Record<string, { model: string; desc: string; placeholder: string }> = {
@@ -1899,7 +2030,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
       .setDesc(isZh ? "选择聊天时默认启用的模型服务商。" : "Choose the default model provider for chat sessions.")
       .addDropdown((dropdown) => {
         // 动态构建：内置 provider 清单 + models.json 自定义 provider
-        const customProv = this.readModelsJson();
+        const customProv = customProviders;
         const providers: { id: string; name: string }[] = [];
         // 内置（按清单顺序）
         for (const p of BUILTIN_PROVIDERS) {
@@ -1915,8 +2046,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
         }
 
         for (const p of providers) {
-          const key = this.readApiKey(p.id);
-          const nameWithStatus = key ? `${p.name} [已配置 / Active]` : p.name;
+          const nameWithStatus = hasPiCredential(authData[p.id]) ? `${p.name} [已配置 / Active]` : p.name;
           dropdown.addOption(p.id, nameWithStatus);
         }
 
@@ -1924,35 +2054,10 @@ export class PiAgentSettingTab extends PluginSettingTab {
           .onChange(async (value) => {
             this.plugin.settings.provider = value;
             // 联动更新模型ID默认值；若目标厂商无预设推荐模型则清空旧厂商残留 ID，避免跨厂商启动失败
-            const def = providerDefaults[value];
-            this.plugin.settings.modelId = def ? def.model : "";
-            await this.plugin.saveSettings();
-            
-            // 实时刷新设置页，以展示新 provider 的 Placeholder 和模型 ID 值
-            this.display();
-
-            // 联动更新聊天视图 — 仅作用于当前处于 Pi 引擎且 provider/modelId 均非空的激活 Tab。
-            const targetModelId = this.plugin.settings.modelId;
-            if (!targetModelId) return;
-            const leaves = this.app.workspace.getLeavesOfType("pimate-chat-view");
-            for (const leaf of leaves) {
-              const view = leaf.view as any;
-              if (!view) continue;
-              const activeEngine = view.activeTab?.engine || this.plugin.settings.defaultEngine;
-              if (activeEngine !== "pi") continue;
-              if (typeof view.updateActiveTabModel === "function") {
-                try {
-                  await view.updateActiveTabModel(value, targetModelId);
-                } catch (err) {
-                  console.warn("[pimate] updateActiveTabModel failed in settings:", err);
-                }
-              } else if (view.client && view.client.engine === "pi" && typeof view.client.setModel === "function") {
-                await view.client.setModel(value, targetModelId);
-                if (typeof view.updateModelDisplay === "function") {
-                  view.updateModelDisplay(value, targetModelId);
-                }
-              }
-            }
+            const def = Object.hasOwn(providerDefaults, value) ? providerDefaults[value] : undefined;
+            this.plugin.settings.modelId = def?.model ?? "";
+            try { await this.savePiPreference("provider"); }
+            catch { new Notice(isZh ? "无法应用默认服务商。" : "Could not apply the default provider."); }
           });
       });
 
@@ -1962,38 +2067,14 @@ export class PiAgentSettingTab extends PluginSettingTab {
     new Setting(modelGroup)
       .setName(isZh ? "默认模型 ID (Default Model ID)" : "Default Model ID")
       .setDesc(defaultInfo.desc || (isZh ? "当前服务商的模型 ID" : "Model ID for current provider"))
-      .addText((text) =>
-        text
-          .setPlaceholder(defaultInfo.placeholder)
-          .setValue(this.plugin.settings.modelId || "")
-          .onChange(async (value) => {
-            const trimmed = value.trim();
-            this.plugin.settings.modelId = trimmed;
-            await this.plugin.saveSettings();
-
-            if (!this.plugin.settings.provider || !trimmed) return;
-            // 联动更新聊天视图 — 仅作用于当前处于 Pi 引擎的激活 Tab。
-            const leaves = this.app.workspace.getLeavesOfType("pimate-chat-view");
-            for (const leaf of leaves) {
-              const view = leaf.view as any;
-              if (!view) continue;
-              const activeEngine = view.activeTab?.engine || this.plugin.settings.defaultEngine;
-              if (activeEngine !== "pi") continue;
-              if (typeof view.updateActiveTabModel === "function") {
-                try {
-                  await view.updateActiveTabModel(this.plugin.settings.provider, trimmed);
-                } catch (err) {
-                  console.warn("[pimate] updateActiveTabModel failed in settings:", err);
-                }
-              } else if (view.client && view.client.engine === "pi" && typeof view.client.setModel === "function") {
-                await view.client.setModel(this.plugin.settings.provider, trimmed);
-                if (typeof view.updateModelDisplay === "function") {
-                  view.updateModelDisplay(this.plugin.settings.provider, trimmed);
-                }
-              }
-            }
-          })
-      );
+      .addText(text => {
+        text.setPlaceholder(defaultInfo.placeholder).setValue(this.plugin.settings.modelId || "");
+        this.commitText(text.inputEl, async value => {
+          if ((this.plugin.settings.provider || "anthropic") !== currentProvider) return;
+          this.plugin.settings.modelId = value;
+          await this.savePiPreference("model");
+        });
+      });
 
     new Setting(modelGroup)
       .setName(isZh ? "默认思考强度 (Default Effort Level)" : "Default Effort Level")
@@ -2011,60 +2092,14 @@ export class PiAgentSettingTab extends PluginSettingTab {
           .setValue(this.plugin.settings.thinkingLevel || "")
           .onChange(async (value) => {
             this.plugin.settings.thinkingLevel = value;
-            await this.plugin.saveSettings();
-
-            // 联动更新聊天视图 — 仅作用于当前处于 Pi 引擎的激活 Tab。
-            const leaves = this.app.workspace.getLeavesOfType("pimate-chat-view");
-            for (const leaf of leaves) {
-              const view = leaf.view as any;
-              if (!view) continue;
-              const activeEngine = view.activeTab?.engine || this.plugin.settings.defaultEngine;
-              if (activeEngine !== "pi") continue;
-              if (typeof view.updateActiveTabThinkingLevel === "function") {
-                try {
-                  await view.updateActiveTabThinkingLevel(value);
-                } catch (err) {
-                  console.warn("[pimate] updateActiveTabThinkingLevel failed in settings:", err);
-                }
-              } else if (view.client && view.client.engine === "pi" && typeof view.client.setThinkingLevel === "function") {
-                await view.client.setThinkingLevel(value);
-                if (view.footerEffortCurrent) {
-                  view.footerEffortCurrent.setText(view.getThinkingLevelLabel(value));
-                }
-              }
-            }
+            try { await this.savePiPreference("effort"); }
+            catch { new Notice(isZh ? "无法应用默认思考强度。" : "Could not apply the default effort."); }
           })
       );
 
-
-
     const containerEl = credentialsGroup;
 
-    const authPath = this.getAuthJsonPath();
-    const authData = this.readAuthData(authPath);
-    const migratedOpenAICodex = migrateLegacyOpenAICodexCredential(
-      authData["openai-codex"]
-    );
-    if (migratedOpenAICodex) {
-      authData["openai-codex"] = migratedOpenAICodex;
-      try {
-        updatePiAuthFile(authPath, current => {
-          const migrated = migrateLegacyOpenAICodexCredential(current["openai-codex"]);
-          if (migrated) current["openai-codex"] = migrated;
-        });
-      } catch {
-        new Notice(isZh ? "凭证迁移保存失败，原文件已保留。" : "Credential migration could not be saved; the original file was kept.");
-      }
-    }
-
-    // 读取 models.json 的自定义 provider
-    const customProviders = this.readModelsJson();
-
-    // 已配好凭证的 provider id（auth.json 里有 key 或 oauth）
-    const configuredIds = Object.keys(authData).filter(id => {
-      const item = authData[id];
-      return item && (item.type === "oauth" || (item.key && item.key.trim()));
-    });
+    const configuredIds = Object.keys(authData).filter(id => hasPiCredential(authData[id]));
 
     // ─── 栏 1：内置 Provider（配 key 即用）───────────────────────────────
     new Setting(containerEl)
@@ -2089,7 +2124,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
       // 按内置清单顺序渲染
       for (const p of BUILTIN_PROVIDERS) {
         if (!builtinIdsToShow.includes(p.id)) continue;
-        this.renderBuiltinCredentialRow(containerEl, p, authData, authPath, isZh);
+        this.renderBuiltinCredentialRow(containerEl, p, authData, customProviders[p.id], isZh);
       }
       // 临时添加但不在内置清单里的（理论上不该有，容错）
       for (const id of builtinIdsToShow) {
@@ -2171,9 +2206,8 @@ export class PiAgentSettingTab extends PluginSettingTab {
         : "Open a wizard to generate models.json config for SiliconFlow/Volcengine/OpenAI-compatible endpoints.")
       .addButton(btn => {
         btn.setButtonText(isZh ? "打开向导" : "Open Wizard").setCta().onClick(() => {
-          new CustomProviderWizardModal(this.app, isZh, (config) => {
-            this.applyCustomProviderConfig(config, isZh);
-          }).open();
+          new CustomProviderWizardModal(this.app, isZh, config =>
+            this.applyCustomProviderConfig(config, isZh)).open();
         });
       });
 
@@ -2428,28 +2462,33 @@ export class PiAgentSettingTab extends PluginSettingTab {
       .setName(isZh ? "最大会话卡数量" : "Max session tabs")
       .setDesc(
         isZh
-          ? "输入框上方显示的会话标签数量，修改后立即生效。"
-          : "Number of session tabs above the message box. Changes take effect immediately."
+          ? "可设置 1 至 20 个会话标签，按回车或离开输入框后生效。"
+          : "Choose 1 to 20 tabs. Press Enter or leave the field to apply."
       )
-      .addText((text) =>
-        text
-          .setPlaceholder("3")
-          .setValue(String(this.plugin.settings.maxTabs ?? 3))
-          .onChange(async (value) => {
-            const num = parseInt(value, 10);
-            if (!isNaN(num) && num > 0 && num <= 20) {
-              this.plugin.settings.maxTabs = num;
-              await this.plugin.saveSettings();
-              const leaves = this.app.workspace.getLeavesOfType("pimate-chat-view");
-              if (leaves.length > 0) {
-                const view = leaves[0].view as any;
-                if (view && typeof view.setupStaticTabs === "function") {
-                  await view.setupStaticTabs();
-                }
-              }
+      .addText(text => {
+        text.setPlaceholder("3").setValue(String(this.plugin.settings.maxTabs));
+        this.commitText(text.inputEl, async value => {
+          const previous = this.plugin.settings.maxTabs;
+          const limit = Number(value);
+          if (!/^\d+$/.test(value) || limit < 1 || limit > 20 || previous === limit) {
+            text.inputEl.value = String(previous);
+            return;
+          }
+          this.plugin.settings.maxTabs = limit;
+          try {
+            await this.plugin.saveSettings();
+          } catch (error) {
+            if (this.plugin.settings.maxTabs === limit) {
+              this.plugin.settings.maxTabs = previous;
+              text.inputEl.value = String(previous);
             }
-          })
-      );
+            throw error;
+          }
+          if (this.plugin.settings.maxTabs !== limit) return;
+          await Promise.all(this.app.workspace.getLeavesOfType(PI_AGENT_VIEW_TYPE).map(leaf =>
+            (leaf.view as PiAgentView)?.setupStaticTabs?.()));
+        });
+      });
   }
 
   private renderSkillsManagement(containerEl: HTMLElement, isZh: boolean): void {
@@ -2537,13 +2576,13 @@ export class PiAgentSettingTab extends PluginSettingTab {
     containerEl: HTMLElement,
     p: BuiltinProvider,
     authData: Record<string, any>,
-    authPath: string,
+    destination: unknown,
     isZh: boolean
   ): void {
     const id = p.id;
     const item = authData[id];
-    const isOauth = item && item.type === "oauth";
-    const isConfigured = !!(item && (item.type === "oauth" || (item.key && item.key.trim())));
+    const isConfigured = hasPiCredential(item);
+    const isOauth = isConfigured && item?.type === "oauth";
 
     const setting = new Setting(containerEl)
       .setName(p.name)
@@ -2566,7 +2605,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
         btn.buttonEl.addClass("mod-warning");
         btn.onClick(() => {
           void (async () => {
-            this.removeAuthProvider(id);
+            await this.removeAuthProvider(id, item);
             this.temporaryProviders = this.temporaryProviders.filter(pId => pId !== id);
             this.display();
             await this.restartPiTabsInViews();
@@ -2584,7 +2623,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
       if (id !== "openai-codex") return;
       setting.addButton(btn => {
         btn.setButtonText(isZh ? "Device Code 登录" : "Device Code Login").setCta().onClick(() => {
-          void this.startOpenAICodexDeviceCodeLogin().catch((err: unknown) => {
+          void this.startOpenAICodexDeviceCodeLogin(item, destination).catch((err: unknown) => {
             console.error("[pimate] device-code login failed", err);
             new Notice(err instanceof Error ? err.message : String(err));
           });
@@ -2593,37 +2632,14 @@ export class PiAgentSettingTab extends PluginSettingTab {
       return;
     }
 
-    // 普通 API Key 输入框
-    setting.addText(text => {
-      let tempValue = "";
-      text.setPlaceholder(isConfigured ? (isZh ? "输入新密钥以替换..." : "Enter new key to replace...") : "sk-...")
-          .onChange((val) => { tempValue = val.trim(); });
-      text.inputEl.type = "password";
-      text.inputEl.addClass("pi-agent-input-api-key");
-
-      const saveValue = async () => {
-        if (tempValue) {
-          this.writeApiKey(id, tempValue);
-          this.temporaryProviders = this.temporaryProviders.filter(pId => pId !== id);
-          this.display();
-          await this.restartPiTabsInViews();
-        }
-      };
-      const save = () => void saveValue().catch(() => new Notice(isZh
-        ? "凭证保存或客户端更新失败，请检查配置后重试。"
-        : "Credential save or client update failed; check configuration and retry."));
-      text.inputEl.addEventListener("blur", save);
-      text.inputEl.addEventListener("keydown", (e: KeyboardEvent) => {
-        if (e.key === "Enter") { e.preventDefault(); save(); }
-      });
-    });
+    this.addApiKeyInput(setting, id, isConfigured, isZh, item, destination);
 
     setting.addButton(btn => {
       btn.setButtonText(isZh ? "断开连接" : "Disconnect");
       btn.buttonEl.addClass("mod-warning");
       btn.onClick(() => {
         void (async () => {
-          this.removeAuthProvider(id);
+          await this.removeAuthProvider(id, item);
           this.temporaryProviders = this.temporaryProviders.filter(pId => pId !== id);
           this.display();
           await this.restartPiTabsInViews();
@@ -2643,13 +2659,18 @@ export class PiAgentSettingTab extends PluginSettingTab {
     authData: Record<string, any>,
     isZh: boolean
   ): void {
-    const prov = customProviders[id] || {};
-    const models: any[] = Array.isArray(prov.models) ? prov.models : [];
+    const provider = Object.hasOwn(customProviders, id) ? customProviders[id] : undefined;
+    const credential = Object.hasOwn(authData, id) ? authData[id] : undefined;
+    const prov = provider || {};
+    const models: any[] = Array.isArray(prov.models)
+      ? prov.models.filter((model: unknown) => typeof model === "string" ||
+          (model && typeof model === "object" && "id" in model && typeof model.id === "string"))
+      : [];
     const modelCount = models.length;
-    const baseUrl = prov.baseUrl || "";
-    const apiType = prov.api || "";
+    const baseUrl = typeof prov.baseUrl === "string" ? prov.baseUrl : "";
+    const apiType = typeof prov.api === "string" ? prov.api : "";
     const hasKey = !!(
-      (authData[id] && authData[id].key) ||
+      hasPiCredential(credential) ||
       (typeof prov.apiKey === "string" && prov.apiKey.trim())
     );
 
@@ -2668,7 +2689,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
       const modelListEl = setting.descEl.createEl("div", { cls: "pi-agent-custom-model-list" });
       for (const m of models) {
         const mid = typeof m === "string" ? m : (m.id || "");
-        const mname = typeof m === "object" && m.name ? m.name : "";
+        const mname = typeof m?.name === "string" ? m.name : "";
         const item = modelListEl.createEl("div", { cls: "pi-agent-custom-model-item" });
         item.createEl("span", { cls: "pi-agent-custom-model-id", text: mid });
         if (mname && mname !== mid) {
@@ -2680,28 +2701,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
       }
     }
 
-    // API Key 输入（写入 auth.json）
-    setting.addText(text => {
-      let tempValue = "";
-      text.setPlaceholder(hasKey ? (isZh ? "输入新密钥以替换..." : "Enter new key to replace...") : "sk-...")
-          .onChange((val) => { tempValue = val.trim(); });
-      text.inputEl.type = "password";
-      text.inputEl.addClass("pi-agent-input-api-key");
-      const saveValue = async () => {
-        if (tempValue) {
-          this.writeApiKey(id, tempValue);
-          this.display();
-          await this.restartPiTabsInViews();
-        }
-      };
-      const save = () => void saveValue().catch(() => new Notice(isZh
-        ? "凭证保存或客户端更新失败，请检查配置后重试。"
-        : "Credential save or client update failed; check configuration and retry."));
-      text.inputEl.addEventListener("blur", save);
-      text.inputEl.addEventListener("keydown", (e: KeyboardEvent) => {
-        if (e.key === "Enter") { e.preventDefault(); save(); }
-      });
-    });
+    this.addApiKeyInput(setting, id, hasKey, isZh, credential, provider);
 
     // 删除按钮（从 models.json 和 auth.json 同时删除）
     setting.addButton(btn => {
@@ -2713,10 +2713,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
           : `Delete custom provider "${id}"?\nIt will be removed from both models.json and auth.json.`);
         if (!confirmed) return;
         void (async () => {
-          updatePiModelsFile(this.getModelsJsonPath(), id, null);
-          // 同步删 auth.json
-          const aPath = this.getAuthJsonPath();
-          if (fs.existsSync(aPath)) this.removeAuthProvider(id);
+          await this.removeCustomProvider(id, provider, credential);
           this.temporaryProviders = this.temporaryProviders.filter(pId => pId !== id);
           this.display();
           await this.restartPiTabsInViews();
@@ -2728,8 +2725,53 @@ export class PiAgentSettingTab extends PluginSettingTab {
     });
   }
 
+  private updateCustomProvider(
+    id: string, next: Record<string, unknown> | null, previous: Record<string, unknown> | undefined, credential: unknown,
+    saveCredential?: () => void
+  ): void {
+    const models = this.getModelsJsonPath();
+    const checkCredentials = () => checkPiCredential(editablePiAuth(this.getAuthJsonPath()).data, id, credential);
+    updatePiModelsFile(models, id, next, { expected: previous, checkCredentials });
+    if (!saveCredential) return;
+    try {
+      saveCredential();
+    } catch (error) {
+      // Never leave the old key pointing to a newly saved endpoint on a write
+      // failure. Revert just this provider, only while we still own both values.
+      try {
+        updatePiModelsFile(models, id, previous ?? null, { expected: next ?? undefined, checkCredentials });
+      } catch {
+        throw new Error(this.plugin.settings.language === "zh"
+          ? "凭据保存失败，无法安全恢复原服务商。请在使用前检查 models.json 和 auth.json。"
+          : "Could not save credentials or safely restore the provider. Check models.json and auth.json before use.");
+      }
+      throw error;
+    }
+  }
+
+  private async removeCustomProvider(id: string, previous: Record<string, unknown> | undefined, credential: unknown): Promise<void> {
+    this.updateCustomProvider(id, null, previous, credential,
+      credential === undefined ? undefined : () => this.deletePiCredential(id, credential));
+    await this.clearLegacyKey(id);
+  }
+
   // 应用向导生成的自定义 provider 配置（写入 models.json + auth.json）
-  private applyCustomProviderConfig(config: CustomProviderConfig, isZh: boolean): void {
+  private applyCustomProviderConfig(config: CustomProviderConfig, isZh: boolean): boolean {
+    const id = config.providerId;
+    const providers = this.readModelsJson(true);
+    const previous = Object.hasOwn(providers, id) ? providers[id] : undefined;
+    const credential = editablePiAuth(this.getAuthJsonPath()).data[id];
+    if (this.isBuiltinProvider(id) || credential?.type === "oauth" ||
+        (previous === undefined && (credential !== undefined || this.plugin.settings.legacyApiKeyProvider === id))) {
+      new Notice(isZh ? "此 ID 已关联已有服务商或凭据，请使用其他 ID。"
+        : "This ID already belongs to a provider or login. Choose a different ID.");
+      return false;
+    }
+    if (previous !== undefined && !window.confirm(isZh
+        ? `服务商“${id}”已存在。要替换其服务地址和模型列表吗？留空密钥时，新地址会使用原凭据。`
+        : `Replace the endpoint and models for "${id}"? A blank key will reuse existing credentials at the new endpoint.`)) {
+      return false;
+    }
     // 构造 provider 对象
     const prov: Record<string, any> = {
       baseUrl: config.baseUrl.trim(),
@@ -2738,8 +2780,10 @@ export class PiAgentSettingTab extends PluginSettingTab {
     // API Key：明文密钥仅写入 0o600 权限的 auth.json（Pi 会优先从 auth.json 解析），
     // 不在 models.json 中重复明文落盘；仅保留 $ENV / !command 形式引用。
     const apiKey = config.apiKey.trim();
-    if (apiKey && (apiKey.startsWith("$") || apiKey.startsWith("!"))) {
+    if (credential === undefined && (apiKey.startsWith("$") || apiKey.startsWith("!"))) {
       prov.apiKey = apiKey;
+    } else if (!apiKey && previous?.apiKey != null) {
+      prov.apiKey = previous.apiKey;
     }
     // compat 选项
     if (config.supportsDeveloperRole === false) {
@@ -2748,8 +2792,8 @@ export class PiAgentSettingTab extends PluginSettingTab {
     // 模型列表
     prov.models = config.models.filter(m => m.id.trim());
 
-    updatePiModelsFile(this.getModelsJsonPath(), config.providerId, prov);
-    if (apiKey && !apiKey.startsWith("$")) this.writeApiKey(config.providerId, apiKey);
+    this.updateCustomProvider(id, prov, previous, credential,
+      apiKey && !prov.apiKey ? () => this.writeApiKey(id, apiKey, credential, prov) : undefined);
 
     new Notice(isZh
       ? `已添加自定义 provider “${config.providerId}”到 models.json。重启 Pimate 生效。`
@@ -2759,6 +2803,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
 
     // 联动重启 Pi 聊天视图客户端
     void this.restartPiTabsInViews().catch((e: unknown) => console.error("[pimate] restart failed", e));
+    return true;
   }
 
   // 辅助渲染单个技能项目
@@ -2792,27 +2837,17 @@ export class PiAgentSettingTab extends PluginSettingTab {
 
   // ─── Device Code Login (OpenAI Codex) ────────────────────────────────
   //
-  // We invoke AuthStorage.login() directly from the @earendil-works/pi-coding-agent
-  // package. We never go through the Pi RPC (no `oauth_login` RPC exists).
-  //
-  // The flow:
-  //  1. Open the device-code modal (with Cancel button).
-  //  2. Start AuthStorage.login("openai-codex", { onDeviceCode, onProgress, ... })
-  //     which resolves once the user finishes in the browser.
-  //  3. When the modal receives the device code info, it shows the code +
-  //     "Open browser" + "Copy code" actions.
-  //  4. On success, persist the credentials are written to ~/.pi/agent/auth.json
-  //     and Pimate auto-restarts the chat client's child process so the new
-  //     token is picked up immediately.
-
-  private async startOpenAICodexDeviceCodeLogin(): Promise<void> {
+  // Obsidian handles network transport. Only a completed, still-current login
+  // writes the Pi-compatible credential, never an intermediate code.
+  private async startOpenAICodexDeviceCodeLogin(expected: unknown, destination: unknown): Promise<void> {
     const isZh = this.plugin.settings.language === "zh";
+    if (this.deviceLogin && !this.deviceLogin.signal.aborted) return;
     const modal = new OpenAICodexDeviceCodeModal(this.app);
-    modal.open();
-    const controller = new AbortController();
+    const controller = this.deviceLogin = new AbortController();
     modal.onCancelSignal = () => controller.abort();
 
     try {
+      modal.open();
       // 1) Request user code
       modal.setProgress(
         isZh ? "正在请求 device code..." : "Requesting device code..."
@@ -2836,6 +2871,8 @@ export class PiAgentSettingTab extends PluginSettingTab {
         (message) => modal.setProgress(message)
       );
 
+      if (controller.signal.aborted) return;
+
       // 3) Exchange authorization code for tokens
       modal.setProgress(
         isZh ? "交换 access token..." : "Exchanging authorization code for tokens..."
@@ -2851,7 +2888,9 @@ export class PiAgentSettingTab extends PluginSettingTab {
       // 4) Persist the exact OAuth shape expected by Pi/AuthStorage.
       this.writeOAuthCredentials(
         "openai-codex",
-        createOpenAICodexOAuthCredentials(tokens)
+        createOpenAICodexOAuthCredentials(tokens),
+        expected,
+        destination
       );
 
       modal.closeWithSuccess();
@@ -2879,6 +2918,40 @@ export class PiAgentSettingTab extends PluginSettingTab {
         8000
       );
       modal.closeWithError(message);
+    } finally {
+      if (this.deviceLogin === controller) this.deviceLogin = undefined;
+    }
+  }
+
+  // requestUrl has no AbortSignal option. Stop waiting on cancel/unload and
+  // discard late results. Do not propagate raw request or response details.
+  private async requestCodexLogin(
+    signal: AbortSignal,
+    request: Parameters<typeof requestUrl>[0],
+    timeoutMs = 30_000
+  ): Promise<{ status: number; json: Record<string, unknown> }> {
+    if (signal.aborted) throw new Error("Login cancelled");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancel: () => void;
+    const interrupted = new Promise<never>((_, reject) => {
+      cancel = () => reject(new Error("Login cancelled"));
+      signal.addEventListener("abort", cancel, { once: true });
+      timer = setTimeout(() => reject(new Error("Login request timed out")), timeoutMs);
+    });
+    try {
+      const response = await Promise.race([requestUrl(request), interrupted]);
+      if (signal.aborted) throw new Error("Login cancelled");
+      let json: Record<string, unknown> = {};
+      try {
+        const body: unknown = response.json;
+        if (body && typeof body === "object" && !Array.isArray(body)) json = body as Record<string, unknown>;
+      } catch { /* Some pending responses have no JSON body. */ }
+      return { status: response.status, json };
+    } catch {
+      throw new Error(signal.aborted ? "Login cancelled" : "OpenAI Codex login request failed or timed out");
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel!);
     }
   }
 
@@ -2890,7 +2963,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
     intervalSeconds: number;
   }> {
     if (signal.aborted) throw new Error("Login cancelled");
-    const response = await requestUrl({
+    const response = await this.requestCodexLogin(signal, {
       url: OPENAI_CODEX_DEVICE_USER_CODE_URL,
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2904,7 +2977,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
         );
       }
       throw new Error(
-        `OpenAI Codex device code request failed: ${response.status} ${response.text}`
+        `OpenAI Codex device code request failed (HTTP ${response.status})`
       );
     }
     const json = response.json as Record<string, unknown>;
@@ -2916,14 +2989,14 @@ export class PiAgentSettingTab extends PluginSettingTab {
         ? Number(rawInterval.trim())
         : (rawInterval as number);
     if (
-      !deviceAuthId ||
-      !userCode ||
+      typeof deviceAuthId !== "string" || !deviceAuthId.trim() ||
+      typeof userCode !== "string" || !userCode.trim() ||
       typeof intervalSeconds !== "number" ||
       !Number.isFinite(intervalSeconds) ||
       intervalSeconds < 0
     ) {
       throw new Error(
-        `Invalid OpenAI Codex device code response: ${JSON.stringify(json)}`
+        "Invalid OpenAI Codex device code response"
       );
     }
     return { deviceAuthId, userCode, intervalSeconds };
@@ -2960,7 +3033,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
       };
 
       try {
-        const response = await requestUrl({
+        const response = await this.requestCodexLogin(signal, {
           url: OPENAI_CODEX_DEVICE_TOKEN_URL,
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -2969,18 +3042,19 @@ export class PiAgentSettingTab extends PluginSettingTab {
             user_code: device.userCode,
           }),
           throw: false,
-        });
+        }, Math.max(1, Math.min(30_000, deadline - Date.now())));
 
         if (response.status >= 200 && response.status < 300) {
-          const json = response.json as Record<string, unknown>;
+          const json = response.json;
           const authorizationCode = json.authorization_code as
             | string
             | undefined;
           const codeVerifier = json.code_verifier as string | undefined;
-          if (!authorizationCode || !codeVerifier) {
+          if (typeof authorizationCode !== "string" || !authorizationCode.trim() ||
+              typeof codeVerifier !== "string" || !codeVerifier.trim()) {
             pollResult = {
               status: "failed",
-              message: `Invalid OpenAI Codex device auth response: ${JSON.stringify(json)}`,
+              message: "Invalid OpenAI Codex device auth response",
             };
           } else {
             pollResult = {
@@ -2992,18 +3066,8 @@ export class PiAgentSettingTab extends PluginSettingTab {
           // Auth server says: still pending (no body needed)
           pollResult = { status: "pending" };
         } else {
-          const responseBody = response.text || "";
-          let errorCode: string | undefined;
-          try {
-            const parsed = JSON.parse(responseBody);
-            const errField = parsed?.error;
-            errorCode =
-              typeof errField === "object"
-                ? (errField as any)?.code
-                : (errField as string | undefined);
-          } catch {
-            // body not JSON
-          }
+          const error = response.json.error;
+          const errorCode = error && typeof error === "object" && "code" in error ? error.code : error;
           if (errorCode === "deviceauth_authorization_pending") {
             pollResult = { status: "pending" };
           } else if (errorCode === "slow_down") {
@@ -3011,7 +3075,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
           } else {
             pollResult = {
               status: "failed",
-              message: `OpenAI Codex device auth failed (${response.status}): ${responseBody}`,
+              message: `OpenAI Codex device auth failed (HTTP ${response.status})`,
             };
           }
         }
@@ -3019,7 +3083,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
         if (signal.aborted) throw new Error("Login cancelled");
         // Network blip — treat as pending and back off slightly
         pollResult = { status: "pending" };
-        console.warn("[pimate] device code poll network error", err);
+        console.warn("[pimate] Device login poll unavailable. Retrying.");
       }
 
       if (pollResult.status === "complete") {
@@ -3052,7 +3116,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
     signal: AbortSignal
   ): Promise<OpenAICodexOAuthTokens> {
     if (signal.aborted) throw new Error("Login cancelled");
-    const response = await requestUrl({
+    const response = await this.requestCodexLogin(signal, {
       url: OPENAI_CODEX_TOKEN_URL,
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -3067,19 +3131,16 @@ export class PiAgentSettingTab extends PluginSettingTab {
     });
     if (response.status < 200 || response.status >= 300) {
       throw new Error(
-        `OpenAI Codex token exchange failed: ${response.status} ${response.text}`
+        `OpenAI Codex token exchange failed (HTTP ${response.status})`
       );
     }
     const json = response.json as Record<string, unknown>;
     const access = json.access_token as string | undefined;
     const refresh = json.refresh_token as string | undefined;
     const expiresIn = json.expires_in as number | undefined;
-    if (!access || !refresh || typeof expiresIn !== "number") {
-      throw new Error(
-        `OpenAI Codex token exchange response missing fields: ${JSON.stringify(
-          json
-        )}`
-      );
+    if (typeof access !== "string" || !access.trim() || typeof refresh !== "string" || !refresh.trim() ||
+        typeof expiresIn !== "number" || !Number.isFinite(expiresIn) || expiresIn <= 0) {
+      throw new Error("OpenAI Codex token exchange response has invalid or missing fields");
     }
     return {
       access,
@@ -3121,7 +3182,7 @@ interface CustomProviderConfig {
 
 class CustomProviderWizardModal extends Modal {
   private isZh: boolean;
-  private onSubmit: (config: CustomProviderConfig) => void;
+  private onSubmit: (config: CustomProviderConfig) => boolean;
 
   // 表单字段
   private idInput!: HTMLInputElement;
@@ -3132,7 +3193,7 @@ class CustomProviderWizardModal extends Modal {
   private devRoleCheckbox!: HTMLInputElement;
   private modelsTextarea!: HTMLTextAreaElement;
 
-  constructor(app: App, isZh: boolean, onSubmit: (config: CustomProviderConfig) => void) {
+  constructor(app: App, isZh: boolean, onSubmit: (config: CustomProviderConfig) => boolean) {
     super(app);
     this.isZh = isZh;
     this.onSubmit = onSubmit;
@@ -3283,16 +3344,15 @@ class CustomProviderWizardModal extends Modal {
     }
 
     try {
-    this.onSubmit({
-      providerId: id,
-      displayName: displayName || undefined,
-      baseUrl,
-      apiType,
-      apiKey,
-      supportsDeveloperRole,
-      models
-    });
-    this.close();
+      if (this.onSubmit({
+        providerId: id,
+        displayName: displayName || undefined,
+        baseUrl,
+        apiType,
+        apiKey,
+        supportsDeveloperRole,
+        models
+      })) this.close();
     } catch (error) {
       new Notice(this.isZh ? "保存失败，请检查 models.json 后重试。" : "Save failed; check models.json and retry.");
       console.error("[pimate] custom provider save failed", error);

@@ -33,6 +33,13 @@ function jwtWithPayload(payload) {
   return `header.${encoded}.signature`;
 }
 
+test("malformed OAuth responses do not disclose decoded content", () => {
+  const payload = Buffer.from("sensitive-fixture").toString("base64url");
+  assert.throws(() => extractOpenAICodexAccountId(`header.${payload}.signature`), error =>
+    /could not be decoded/.test(error.message) && !error.message.includes("sensitive-fixture"));
+  assert.throws(() => createOpenAICodexOAuthCredentials({ access: 1, refresh: null }), /incomplete/);
+});
+
 test("extracts the official nested ChatGPT account id claim", () => {
   const access = jwtWithPayload({
     "https://api.openai.com/auth": { chatgpt_account_id: "acct_test_123" },

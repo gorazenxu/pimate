@@ -3,7 +3,12 @@ import * as path from "path";
 import { randomUUID } from "crypto";
 
 /** Update one provider without replacing unrelated settings or malformed files. */
-export function updatePiModelsFile(filePath: string, id: string, value: Record<string, unknown> | null): void {
+export function updatePiModelsFile(
+  filePath: string,
+  id: string,
+  value: Record<string, unknown> | null,
+  guard?: { expected: unknown; checkCredentials: () => void }
+): void {
   const read = (): string | null => {
     try {
       if (fs.lstatSync(filePath).isSymbolicLink()) throw new Error("Linked models.json is not supported");
@@ -25,6 +30,14 @@ export function updatePiModelsFile(filePath: string, id: string, value: Record<s
     }
   }
   const providers = { ...data.providers };
+  const previous = Object.hasOwn(providers, id) ? providers[id] : undefined;
+  if (guard && JSON.stringify(previous) !== JSON.stringify(guard.expected)) {
+    throw new Error("Pi provider changed. Reopen settings and retry.");
+  }
+  if (value === null && previous === undefined) {
+    guard?.checkCredentials();
+    return;
+  }
   if (value === null) delete providers[id];
   else Object.defineProperty(providers, id, { value, enumerable: true, configurable: true, writable: true });
   data.providers = providers;
@@ -37,6 +50,7 @@ export function updatePiModelsFile(filePath: string, id: string, value: Record<s
     fs.writeFileSync(fd, JSON.stringify(data, null, 2), "utf8");
     fs.fsyncSync(fd);
     fs.closeSync(fd); fd = undefined;
+    guard?.checkCredentials();
     if (read() !== before) throw new Error("models.json changed while saving; retry");
     fs.renameSync(temp, filePath);
   } finally {

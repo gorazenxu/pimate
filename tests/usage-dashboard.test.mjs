@@ -309,6 +309,33 @@ test("expandAgyUsageDeltasWithTranscripts splits Orchestrator usage per model an
     const normalRow = deltas.find((d) => d.snapshot.conversationId === normalId);
     assert.equal(normalRow?.snapshot.model, "gemini-4-hydrogen-high");
     assert.equal(normalRow?.fromTranscript, undefined);
+
+    // A previously resumed conversation can include older, non-Orchestrator,
+    // incomplete, and newer steps in the same transcript. Never replace all
+    // snapshots just because one of the models is Orchestrator.
+    const make = (at, model, input, output, cacheRead, baseline = false) => {
+      const delta = { input, output, cacheRead, thinking: 0, total: input + output };
+      return {
+        snapshot: { ...inputDeltas[0].snapshot, model, observedAt: Date.parse("2026-12-19T10:00:00.000Z") + at },
+        delta, baseline,
+      };
+    };
+    const orch = inputDeltas[0].snapshot.model;
+    const baseline = make(1000, orch, 1000, 200, 5000, true);
+    const switched = make(6000, "gemini-4-neon", 2000, 300, 8000);
+    const right = make(11000, orch, 3000, 400, 9000);
+    const absent = make(15000, orch, 10, 5, 0);
+    const mixed = await expandAgyUsageDeltasWithTranscripts([baseline, switched, right, absent], { dataDir: tmpDir });
+    assert.equal(mixed.deltas.length, 4);
+    assert.equal(mixed.deltas[0], baseline);
+    assert.equal(mixed.deltas[1], switched);
+    assert.equal(mixed.deltas[2].fromTranscript, true);
+    assert.equal(mixed.deltas[2].snapshot.model, "gemini-4-hydrogen-high");
+    assert.equal(mixed.deltas[3], absent);
+    const partial = make(6000, orch, 8000, 999, 18000);
+    const incomplete = await expandAgyUsageDeltasWithTranscripts([partial], { dataDir: tmpDir });
+    assert.deepEqual(incomplete.deltas, [partial]);
+    assert.equal(incomplete.expandedConversationIds.size, 0);
   } finally {
     clearAgyTranscriptUsageCache();
     fs.rmSync(tmpDir, { recursive: true, force: true });

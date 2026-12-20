@@ -5,12 +5,14 @@ import * as http from "http";
 import type { requestUrl } from "obsidian";
 import * as crypto from "crypto";
 import { execFileSync, spawn, spawnSync } from "child_process";
+import { agyQuotaPool, agyQuotaWindow } from "./AgyQuota";
 
 export interface AgyDirectQuotaBucket {
   id: string;
   name: string;
   window: string;
   remainingFraction: number;
+  carried?: boolean;
   resetTime?: string;
 }
 
@@ -39,6 +41,9 @@ export interface AgyQuotaSnapshot {
   claude5hResetTime?: string;
   claude7dResetTime?: string;
   fullCalibratedAtMs?: number;
+  /** Display-only values with a cached measurement or an inferred time window. */
+  carriedWindows?: AgyAutoSwitchTarget[];
+  requestStartedAtMs?: number;
   tierName?: string;
   nextResetAtMs?: number | null;
   updatedAtMs: number;
@@ -211,7 +216,7 @@ function normalizeAutoSwitchConfig(raw: Partial<AgyAutoSwitchConfig> | undefined
     ? Math.max(10, Math.min(3600, Math.round(cooldownRaw)))
     : DEFAULT_AUTO_SWITCH_CONFIG.cooldownSec;
   return {
-    enabled: Boolean(raw?.enabled),
+    enabled: raw?.enabled === true && (raw.target === undefined || validTargets.includes(raw.target)),
     target,
     thresholdPct,
     cooldownSec,
@@ -236,8 +241,19 @@ function invalidateLiveActiveEmailCache(): void {
   cachedLiveEmail = null;
 }
 
+/** Cheap change hint shared by vaults. Never selects an account or supplies credentials. */
+export function readAgyAccountMarker(options: AgyAccountsOptions = {}): string {
+  const status = readJsonSafe<{ email?: string } | null>(getAgyPaths(options).statusCachePath, null);
+  const email = normalizeEmail(status?.email);
+  if (email && hasDefaultPathsOptions(options) && cachedLiveEmail?.email !== email) {
+    invalidateLiveActiveEmailCache();
+  }
+  return email;
+}
+
 function readSystemCredPayload(options: AgyAccountsOptions = {}): Record<string, unknown> | null {
   if (options.readSystemCred) return options.readSystemCred();
+  if (options.homeDir || options.baseDir || options.storePath) return null;
   if (process.platform === "darwin") return readMacKeychainCred();
   if (process.platform === "win32") return readWinCred();
   return null;
@@ -264,7 +280,7 @@ function extractTokensFromCredPayload(payload: Record<string, unknown> | null | 
   const accessToken = String(tokObj?.access_token || "");
   const refreshToken = String(tokObj?.refresh_token || "");
   const expiryRaw = tokObj?.expiry ?? tokObj?.expiry_date;
-  const expiresAt = typeof expiryRaw === "number"
+  const expiresAt = typeof expiryRaw === "number" && Number.isFinite(new Date(expiryRaw).getTime())
     ? new Date(expiryRaw).toISOString()
     : (typeof expiryRaw === "string" && expiryRaw ? expiryRaw : "");
   const idToken = typeof payload.id_token === "string" ? payload.id_token : undefined;
@@ -692,8 +708,9 @@ function writeMacKeychainCred(payload: Record<string, unknown>): { ok: boolean; 
       timeout: 5000,
     });
     return { ok: true };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  } catch {
+    // Child process exceptions may include the whole credential in the command line.
+    return { ok: false, error: "写入 macOS 钥匙串失败" };
   }
 }
 
@@ -727,9 +744,9 @@ function writeWinCred(payload: Record<string, unknown>): { ok: boolean; error?: 
       timeout: 6000,
       windowsHide: true,
     });
-    return res.status === 0 ? { ok: true } : { ok: false, error: res.stderr || `CredWrite exit ${res.status}` };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    return res.status === 0 ? { ok: true } : { ok: false, error: "写入 Windows 凭据管理器失败" };
+  } catch {
+    return { ok: false, error: "写入 Windows 凭据管理器失败" };
   }
 }
 
@@ -801,61 +818,33 @@ function pickEarlierResetTime(a: string | undefined, b: string | undefined): str
   return Date.parse(a) <= Date.parse(b) ? a : b;
 }
 
-function classifyPool(modelId: string): "gemini" | "claude" | null {
-  const id = modelId.trim().toLowerCase();
-  if (!id) return null;
-  if (id.includes("claude") || id.includes("anthropic") || id.includes("gpt") || id.includes("oss") || id.includes("3p")) {
-    return "claude";
-  }
-  if (
-    id.includes("gemini") ||
-    id.includes("neon") ||
-    id.includes("hydrogen") ||
-    id.includes("helium") ||
-    id.includes("carbon") ||
-    id.includes("argon") ||
-    id.includes("orchestrator") ||
-    id.includes("flash")
-  ) {
-    return "gemini";
-  }
-  return null;
+function quotaGroupPool(group: Record<string, unknown>): "gemini" | "claude" | null {
+  const modelIds = Array.isArray(group.modelIds) ? group.modelIds : [];
+  return agyQuotaPool(String(group.displayName || group.name || group.title || "")) ??
+    agyQuotaPool([group.groupId, group.description, ...modelIds].filter(Boolean).join(" "));
 }
 
 function parseBucketRemainingFraction(bucket: Record<string, unknown>): number | null {
   for (const rem of [bucket.remainingFraction, bucket.remaining_fraction, bucket.fraction]) {
-    if (typeof rem === "number" && Number.isFinite(rem)) {
-      return Math.max(0, Math.min(1, rem));
+    if (typeof rem === "number" && rem >= 0 && rem <= 1) {
+      return rem;
     }
   }
   for (const pct of [bucket.remainingPercentage, bucket.remaining_percentage]) {
-    if (typeof pct === "number" && Number.isFinite(pct)) {
-      return Math.max(0, Math.min(1, pct / 100));
+    if (typeof pct === "number" && pct >= 0 && pct <= 100) {
+      return pct / 100;
     }
   }
   return null;
 }
 
-function parseBucketRemainingPct(bucket: Record<string, unknown>): number | null {
-  const frac = parseBucketRemainingFraction(bucket);
-  return frac === null ? null : Math.round(frac * 100);
+function explicitQuotaWindow(bucket: Record<string, unknown>): "5h" | "7d" | null {
+  return agyQuotaWindow([bucket.window, bucket.bucketId, bucket.id, bucket.label, bucket.name, bucket.displayName]
+    .filter(x => typeof x === "string").join(" "));
 }
 
-function classifySummaryBucketWindow(bucket: Record<string, unknown>): "5h" | "7d" | null {
-  const hint = [bucket.window, bucket.bucketId, bucket.id, bucket.label]
-    .filter((x) => typeof x === "string")
-    .join(" ")
-    .toLowerCase();
-  if (/7\s*d|week|weekly|168\s*h|7天|每周/.test(hint)) return "7d";
-  if (/5\s*h|five|5小时/.test(hint)) return "5h";
-  const resetStr = typeof bucket.resetTime === "string"
-    ? bucket.resetTime
-    : (typeof bucket.reset_time === "string" ? bucket.reset_time : "");
-  const resetMs = resetStr ? Date.parse(resetStr) : NaN;
-  if (Number.isFinite(resetMs)) {
-    return (resetMs - Date.now()) / 3600000 > 12 ? "7d" : "5h";
-  }
-  return null;
+function inferredWindow(reset?: string): "5h" | "7d" {
+  return reset && Date.parse(reset) - Date.now() > 12 * 3600_000 ? "7d" : "5h";
 }
 
 function extractQuotaFromPayloads(
@@ -863,144 +852,69 @@ function extractQuotaFromPayloads(
   summaryPayload: Record<string, unknown> | null,
   tierName?: string
 ): AgyQuotaSnapshot {
-  const buckets = {
-    gemini5h: [] as number[],
-    gemini7d: [] as number[],
-    claude5h: [] as number[],
-    claude7d: [] as number[],
-  };
-  const windowResets: {
-    gemini5h?: string;
-    gemini7d?: string;
-    claude5h?: string;
-    claude7d?: string;
-  } = {};
-  const resetTimes: number[] = [];
-
-  // 1. Authoritative 5h + 7d buckets from v1internal:retrieveUserQuotaSummary
-  const summaryRoot = ((summaryPayload?.response && typeof summaryPayload.response === "object"
-    ? summaryPayload.response
-    : summaryPayload) || {}) as Record<string, unknown>;
-  const groups = Array.isArray(summaryRoot.groups) ? summaryRoot.groups : [];
-  for (const rawGroup of groups) {
-    if (!rawGroup || typeof rawGroup !== "object") continue;
-    const g = rawGroup as Record<string, unknown>;
-    const modelIds = Array.isArray(g.modelIds) ? g.modelIds.map(String) : [];
-    const hints = [g.groupId, g.displayName, g.name, g.description, ...modelIds]
-      .filter(Boolean)
-      .join(" ")
-      .toLowerCase();
-    let pool: "gemini" | "claude" | null = null;
-    if (hints.includes("3p") || hints.includes("claude") || hints.includes("anthropic") || hints.includes("gpt") || hints.includes("oss")) {
-      pool = "claude";
-    } else if (
-      hints.includes("gemini") ||
-      hints.includes("hydrogen") ||
-      hints.includes("helium") ||
-      hints.includes("neon") ||
-      hints.includes("carbon") ||
-      hints.includes("argon") ||
-      hints.includes("orchestrator") ||
-      hints.includes("flash")
-    ) {
-      pool = "gemini";
+  type Reading = { pct: number; reset?: string; priority: number; estimated: boolean };
+  const readings: Partial<Record<AgyAutoSwitchTarget, Reading>> = {};
+  const record = (pool: "gemini" | "claude", bucket: Record<string, unknown>, summary: boolean) => {
+    const fraction = parseBucketRemainingFraction(bucket);
+    if (fraction === null) return;
+    const reset = normalizeValidResetTime(bucket.resetTime ?? bucket.reset_time);
+    const explicit = explicitQuotaWindow(bucket);
+    if (!explicit && !reset && summary) return;
+    const window = explicit || inferredWindow(reset);
+    const target = (pool + window) as AgyAutoSwitchTarget;
+    // A weekly bucket might also reset within the next five hours. An
+    // inferred label can inform the UI but must never trigger a switch.
+    const estimated = !explicit || bucket.carried === true;
+    const priority = (estimated ? 0 : 2) + (summary ? 1 : 0);
+    const previous = readings[target];
+    if (previous && priority < previous.priority) return;
+    // Preserve fractional headroom for threshold comparisons, e.g. 10.25 > 10.
+    const pct = Number((fraction * 100).toPrecision(15));
+    if (previous && priority === previous.priority) {
+      previous.pct = Math.min(previous.pct, pct);
+      previous.reset = pickEarlierResetTime(previous.reset, reset);
+    } else {
+      readings[target] = { pct, reset, estimated, priority };
     }
-    if (!pool) continue;
+  };
 
-    const groupBuckets = Array.isArray(g.buckets) ? g.buckets : [];
-    for (const rawBucket of groupBuckets) {
-      if (!rawBucket || typeof rawBucket !== "object") continue;
-      const b = rawBucket as Record<string, unknown>;
-      const pct = parseBucketRemainingPct(b);
-      if (pct === null) continue;
-      const validReset = normalizeValidResetTime(b.resetTime ?? b.reset_time);
-      const resetMs = validReset ? Date.parse(validReset) : NaN;
-      if (Number.isFinite(resetMs)) resetTimes.push(resetMs);
-      const win = classifySummaryBucketWindow(b);
-      if (win === "7d") {
-        if (pool === "gemini") {
-          buckets.gemini7d.push(pct);
-          windowResets.gemini7d = pickEarlierResetTime(windowResets.gemini7d, validReset);
-        } else {
-          buckets.claude7d.push(pct);
-          windowResets.claude7d = pickEarlierResetTime(windowResets.claude7d, validReset);
-        }
-      } else if (win === "5h") {
-        if (pool === "gemini") {
-          buckets.gemini5h.push(pct);
-          windowResets.gemini5h = pickEarlierResetTime(windowResets.gemini5h, validReset);
-        } else {
-          buckets.claude5h.push(pct);
-          windowResets.claude5h = pickEarlierResetTime(windowResets.claude5h, validReset);
-        }
-      }
+  const summaryRoot = (summaryPayload?.response && typeof summaryPayload.response === "object"
+    ? summaryPayload.response : summaryPayload) as Record<string, unknown> | null;
+  for (const group of Array.isArray(summaryRoot?.groups) ? summaryRoot.groups : []) {
+    if (!group || typeof group !== "object" || !Array.isArray(group.buckets)) continue;
+    const pool = quotaGroupPool(group);
+    if (!pool) continue;
+    for (const bucket of group.buckets) {
+      if (bucket && typeof bucket === "object") record(pool, bucket, true);
     }
   }
 
-  const hasSummaryGemini5h = buckets.gemini5h.length > 0;
-  const hasSummaryGemini7d = buckets.gemini7d.length > 0;
-  const hasSummaryClaude5h = buckets.claude5h.length > 0;
-  const hasSummaryClaude7d = buckets.claude7d.length > 0;
-
-  // 2. Fallback / supplement from v1internal:fetchAvailableModels
-  const rawModels = (modelsPayload?.models || modelsPayload) as Record<string, unknown> | undefined;
-  if (rawModels && typeof rawModels === "object") {
-    for (const [modelId, info] of Object.entries(rawModels)) {
-      if (!info || typeof info !== "object") continue;
-      const lowerId = modelId.trim().toLowerCase();
-      if (lowerId.startsWith("chat_") || lowerId.startsWith("tab_") || lowerId.startsWith("gemini-2.5-") || lowerId.includes("image")) {
-        continue;
-      }
-      const rec = info as Record<string, unknown>;
-      if (rec.isInternal === true) continue;
-      const pool = classifyPool(modelId);
-      if (!pool) continue;
-      const quotaInfo = (rec.quotaInfo || rec) as Record<string, unknown>;
-      const rem = quotaInfo.remainingFraction;
-      if (typeof rem !== "number" || !Number.isFinite(rem)) continue;
-      const pct = Math.max(0, Math.min(100, Math.round(rem * 100)));
-
-      const validReset = normalizeValidResetTime(quotaInfo.resetTime ?? quotaInfo.reset_time);
-      const resetTime = validReset ? Date.parse(validReset) : NaN;
-      if (Number.isFinite(resetTime)) resetTimes.push(resetTime);
-      const hoursUntilReset = Number.isFinite(resetTime) ? (resetTime - Date.now()) / 3600000 : NaN;
-      if (Number.isFinite(hoursUntilReset) && hoursUntilReset > 12) {
-        if (pool === "gemini" && !hasSummaryGemini7d) {
-          buckets.gemini7d.push(pct);
-          windowResets.gemini7d = pickEarlierResetTime(windowResets.gemini7d, validReset);
-        } else if (pool === "claude" && !hasSummaryClaude7d) {
-          buckets.claude7d.push(pct);
-          windowResets.claude7d = pickEarlierResetTime(windowResets.claude7d, validReset);
-        }
-      } else {
-        if (pool === "gemini" && !hasSummaryGemini5h) {
-          buckets.gemini5h.push(pct);
-          windowResets.gemini5h = pickEarlierResetTime(windowResets.gemini5h, validReset);
-        } else if (pool === "claude" && !hasSummaryClaude5h) {
-          buckets.claude5h.push(pct);
-          windowResets.claude5h = pickEarlierResetTime(windowResets.claude5h, validReset);
-        }
-      }
+  const models = modelsPayload?.models || modelsPayload;
+  if (models && typeof models === "object") {
+    for (const [modelId, info] of Object.entries(models)) {
+      if (!info || typeof info !== "object" || info.isInternal === true) continue;
+      if (/^(chat_|tab_|gemini-2\.5-)|image/i.test(modelId.trim())) continue;
+      const pool = agyQuotaPool(modelId);
+      if (pool) record(pool, info.quotaInfo || info, false);
     }
   }
 
   const now = Date.now();
-  const minOrNull = (arr: number[]) => (arr.length ? Math.min(...arr) : null);
-  const nextResetAtMs = resetTimes.length ? Math.min(...resetTimes) : null;
-  return {
-    gemini5h: minOrNull(buckets.gemini5h),
-    gemini7d: minOrNull(buckets.gemini7d),
-    claude5h: minOrNull(buckets.claude5h),
-    claude7d: minOrNull(buckets.claude7d),
-    ...(windowResets.gemini5h ? { gemini5hResetTime: windowResets.gemini5h } : {}),
-    ...(windowResets.gemini7d ? { gemini7dResetTime: windowResets.gemini7d } : {}),
-    ...(windowResets.claude5h ? { claude5hResetTime: windowResets.claude5h } : {}),
-    ...(windowResets.claude7d ? { claude7dResetTime: windowResets.claude7d } : {}),
-    ...(hasSummaryGemini7d ? { fullCalibratedAtMs: now } : {}),
-    ...(tierName ? { tierName } : {}),
-    ...(nextResetAtMs !== null ? { nextResetAtMs } : {}),
-    updatedAtMs: now,
+  const quota: AgyQuotaSnapshot = {
+    gemini5h: null, gemini7d: null, claude5h: null, claude7d: null,
+    ...(tierName ? { tierName } : {}), updatedAtMs: now,
   };
+  for (const target of Object.keys(readings) as AgyAutoSwitchTarget[]) {
+    const reading = readings[target]!;
+    quota[target] = reading.pct;
+    if (reading.estimated) (quota.carriedWindows ??= []).push(target);
+    if (reading.reset) {
+      quota[`${target}ResetTime`] = reading.reset;
+      quota.nextResetAtMs = Math.min(quota.nextResetAtMs ?? Infinity, Date.parse(reading.reset));
+    }
+  }
+  if (readings.gemini7d?.priority === 3) quota.fullCalibratedAtMs = now;
+  return quota;
 }
 
 export function mergeAgyQuotaSnapshot(
@@ -1050,12 +964,17 @@ export function mergeAgyQuotaSnapshot(
     ? Math.min(...resetCandidates)
     : incoming.nextResetAtMs;
   const tierName = incoming.tierName || prev?.tierName;
+  const carriedWindows = [...(incoming.carriedWindows ?? [])];
+  if (incoming.gemini7d === null && gemini7d !== null) carriedWindows.push("gemini7d");
+  if (incoming.claude7d === null && claude7d !== null) carriedWindows.push("claude7d");
 
   return {
     gemini5h: incoming.gemini5h,
     gemini7d,
     claude5h: incoming.claude5h,
     claude7d,
+    ...(carriedWindows.length ? { carriedWindows: [...new Set(carriedWindows)] } : {}),
+    ...(incoming.requestStartedAtMs !== undefined ? { requestStartedAtMs: incoming.requestStartedAtMs } : {}),
     ...(incoming.gemini5hResetTime ? { gemini5hResetTime: incoming.gemini5hResetTime } : {}),
     ...(gemini7dResetTime ? { gemini7dResetTime } : {}),
     ...(incoming.claude5hResetTime ? { claude5hResetTime: incoming.claude5hResetTime } : {}),
@@ -1071,59 +990,36 @@ function synthesizeCompleteDirectQuotaGroups(
   groups: AgyDirectQuotaGroup[],
   quota: AgyQuotaSnapshot
 ): AgyDirectQuotaGroup[] {
-  const out = [...groups];
-  const hasGeminiGroup = out.some((g) => !/claude|anthropic|3p|gpt|oss/i.test(`${g.name} ${g.description || ""}`));
-  if (!hasGeminiGroup && (quota.gemini5h !== null || quota.gemini7d !== null)) {
-    const geminiBuckets: AgyDirectQuotaBucket[] = [];
-    if (quota.gemini7d !== null) {
-      geminiBuckets.push({
-        id: "gemini-weekly",
-        name: "Weekly Limit Remaining",
-        window: "weekly",
-        remainingFraction: Math.max(0, Math.min(1, quota.gemini7d / 100)),
-        ...(quota.gemini7dResetTime ? { resetTime: quota.gemini7dResetTime } : {}),
+  const out = groups.map(group => ({ ...group, buckets: [...group.buckets] }));
+  for (const pool of ["gemini", "claude"] as const) {
+    const matching = out.filter(g => (agyQuotaPool(g.name) || agyQuotaPool(g.description || "")) === pool);
+    // Do not invent a shared limit when the service returns multiple sub-pools.
+    if (matching.length > 1) continue;
+    const group = matching[0] ?? {
+      name: pool === "gemini" ? "Gemini Models" : "Claude and GPT models",
+      buckets: [] as AgyDirectQuotaBucket[],
+    };
+    for (const win of ["7d", "5h"] as const) {
+      const target = (pool + win) as AgyAutoSwitchTarget;
+      const pct = quota[target];
+      if (pct == null || !Number.isFinite(pct) || pct < 0 || pct > 100) continue;
+      const hasWindow = group.buckets.some(b => agyQuotaWindow([b.window, b.id, b.name].join(" ")) === win);
+      if (hasWindow) continue;
+      const weekly = win === "7d";
+      const resetTime = quota[`${target}ResetTime`];
+      group.buckets.push({
+        id: (pool === "gemini" ? "gemini-" : "3p-") + (weekly ? "weekly" : "5h"),
+        name: weekly ? "Weekly Limit Remaining" : "Five Hour Limit Remaining",
+        window: weekly ? "weekly" : "5h", remainingFraction: pct / 100,
+        ...(quota.carriedWindows?.includes(target) ? { carried: true } : {}),
+        ...(resetTime ? { resetTime } : {}),
       });
     }
-    if (quota.gemini5h !== null) {
-      geminiBuckets.push({
-        id: "gemini-5h",
-        name: "Five Hour Limit Remaining",
-        window: "5h",
-        remainingFraction: Math.max(0, Math.min(1, quota.gemini5h / 100)),
-        ...(quota.gemini5hResetTime ? { resetTime: quota.gemini5hResetTime } : {}),
-      });
-    }
-    if (geminiBuckets.length > 0) {
-      out.unshift({ name: "Gemini Models", buckets: geminiBuckets });
+    if (!matching.length && group.buckets.length) {
+      if (pool === "gemini") out.unshift(group);
+      else out.push(group);
     }
   }
-
-  const hasClaudeGroup = out.some((g) => /claude|3p|gpt/i.test(`${g.name} ${g.description || ""}`));
-  if (!hasClaudeGroup && (quota.claude5h !== null || quota.claude7d !== null)) {
-    const claudeBuckets: AgyDirectQuotaBucket[] = [];
-    if (quota.claude7d !== null) {
-      claudeBuckets.push({
-        id: "3p-weekly",
-        name: "Weekly Limit Remaining",
-        window: "weekly",
-        remainingFraction: Math.max(0, Math.min(1, quota.claude7d / 100)),
-        ...(quota.claude7dResetTime ? { resetTime: quota.claude7dResetTime } : {}),
-      });
-    }
-    if (quota.claude5h !== null) {
-      claudeBuckets.push({
-        id: "3p-5h",
-        name: "Five Hour Limit Remaining",
-        window: "5h",
-        remainingFraction: Math.max(0, Math.min(1, quota.claude5h / 100)),
-        ...(quota.claude5hResetTime ? { resetTime: quota.claude5hResetTime } : {}),
-      });
-    }
-    if (claudeBuckets.length > 0) {
-      out.push({ name: "Claude and GPT models", buckets: claudeBuckets });
-    }
-  }
-
   return out;
 }
 
@@ -1146,7 +1042,9 @@ function extractDirectQuotaGroups(summaryPayload: Record<string, unknown> | null
       const b = rawBucket as Record<string, unknown>;
       const frac = parseBucketRemainingFraction(b);
       if (frac === null) continue;
-      const win = classifySummaryBucketWindow(b);
+      const explicit = explicitQuotaWindow(b);
+      const resetStr = normalizeValidResetTime(b.resetTime ?? b.reset_time);
+      const win = explicit || (resetStr ? inferredWindow(resetStr) : null);
       const rawName = String(b.name || b.displayName || b.label || "").trim();
       const bName = rawName || (
         win === "7d"
@@ -1155,12 +1053,12 @@ function extractDirectQuotaGroups(summaryPayload: Record<string, unknown> | null
             ? "Five Hour Limit Remaining"
             : String(b.bucketId || b.id || "Quota Remaining")
       );
-      const resetStr = normalizeValidResetTime(b.resetTime ?? b.reset_time);
       buckets.push({
         id: String(b.bucketId || b.id || bName),
         name: bName,
-        window: String(b.window || win || ""),
+        window: String(explicit ? b.window || win : win || b.window || ""),
         remainingFraction: frac,
+        ...(!explicit && win ? { carried: true } : {}),
         ...(resetStr ? { resetTime: resetStr } : {}),
       });
     }
@@ -1214,24 +1112,26 @@ async function fetchQuotaSnapshot(
       }
 
       const reqBody = JSON.stringify(projectId ? { project: projectId } : {});
-      const [availRes, summaryRes] = await Promise.all([
+      const [available, summary] = await Promise.allSettled([
         httpJsonRequest(`${baseUrl}/v1internal:fetchAvailableModels`, { method: "POST", headers, body: reqBody }, options.fetchFn),
         httpJsonRequest(`${baseUrl}/v1internal:retrieveUserQuotaSummary`, { method: "POST", headers, body: reqBody }, options.fetchFn),
       ]);
-      if ((availRes.ok && availRes.json) || (summaryRes.ok && summaryRes.json)) {
-        const summaryJson = summaryRes.ok ? summaryRes.json : null;
+      const availRes = available.status === "fulfilled" ? available.value : undefined;
+      const summaryRes = summary.status === "fulfilled" ? summary.value : undefined;
+      const summaryJson = summaryRes?.ok ? summaryRes.json : null;
+      const quota = extractQuotaFromPayloads(availRes?.ok ? availRes.json : null, summaryJson, tierName || undefined);
+      if ([quota.gemini5h, quota.gemini7d, quota.claude5h, quota.claude7d].some(value => value !== null)) {
         return {
-          quota: extractQuotaFromPayloads(
-            availRes.ok ? availRes.json : null,
-            summaryJson,
-            tierName || undefined
-          ),
-          groups: extractDirectQuotaGroups(summaryJson),
+          quota, groups: extractDirectQuotaGroups(summaryJson),
           ...(projectId ? { projectId } : {}),
           ...(tierId ? { tierId } : {}),
         };
       }
-      lastError = `HTTP ${availRes.status || summaryRes.status}`;
+      if (summary.status === "rejected") throw summary.reason;
+      if (available.status === "rejected") throw available.reason;
+      lastError = !summaryRes?.ok && !availRes?.ok
+        ? "HTTP " + (summaryRes?.status || availRes?.status)
+        : "配额接口未返回有效额度，已保留上次记录。";
     } catch (e) {
       lastError = e instanceof Error ? e.message : String(e);
       if (/HTTP 401|HTTP 403/.test(lastError)) throw new Error(lastError);
@@ -1240,12 +1140,20 @@ async function fetchQuotaSnapshot(
   throw new Error(lastError);
 }
 
-async function ensureFreshToken(account: AgyStoredAccount, options: AgyAccountsOptions = {}): Promise<AgyStoredAccount> {
+function assertCredentialOwner(idToken: string | undefined, expected: string): void {
+  const owner = extractEmailFromCredPayload({ id_token: idToken });
+  if (owner && owner !== expected) throw new Error("AGY 账号与凭据不一致，请重新登录");
+}
+
+async function ensureFreshToken(account: AgyStoredAccount, expected: string, options: AgyAccountsOptions): Promise<AgyStoredAccount> {
+  if (normalizeEmail(account.email) !== expected) throw new Error("AGY 账号记录不一致，请重新导入");
+  assertCredentialOwner(account.idToken, expected);
   const expMs = Date.parse(account.expiresAt || "");
   if (account.accessToken && Number.isFinite(expMs) && expMs - Date.now() > 5 * 60 * 1000) {
     return account;
   }
   const refreshed = await refreshAccessToken(account.refreshToken, options);
+  assertCredentialOwner(refreshed.idToken, expected);
   return {
     ...account,
     accessToken: refreshed.accessToken,
@@ -1256,48 +1164,32 @@ async function ensureFreshToken(account: AgyStoredAccount, options: AgyAccountsO
 }
 
 export async function importCurrentAgyAccount(options: AgyAccountsOptions = {}): Promise<AgyActionResult> {
-  const paths = getAgyPaths(options);
-  const sysCred = options.readSystemCred
-    ? options.readSystemCred()
-    : (process.platform === "darwin" ? readMacKeychainCred() : (process.platform === "win32" ? readWinCred() : null));
-  const cliTok = readJsonSafe<Record<string, unknown> | null>(paths.cliTokenPath, null);
-  const oauthCreds = readJsonSafe<Record<string, unknown> | null>(paths.oauthCredsPath, null);
-  const googleAccounts = readJsonSafe<{ active?: string } | null>(paths.googleAccountsPath, null);
-  const statusCache = readJsonSafe<{ email?: string } | null>(paths.statusCachePath, null);
-
-  const primary = sysCred || cliTok;
-  const tokObj = (primary?.token && typeof primary.token === "object" ? primary.token : primary) as Record<string, unknown> | null;
-
-  let accessToken = String(tokObj?.access_token || oauthCreds?.access_token || "");
-  const refreshToken = String(tokObj?.refresh_token || oauthCreds?.refresh_token || "");
-  const expiryRaw = tokObj?.expiry || oauthCreds?.expiry_date;
-  let expiresAt = typeof expiryRaw === "number"
-    ? new Date(expiryRaw).toISOString()
-    : (typeof expiryRaw === "string" && expiryRaw ? expiryRaw : new Date(Date.now() + 3600000).toISOString());
-  let idToken = typeof primary?.id_token === "string"
-    ? primary.id_token
-    : (typeof oauthCreds?.id_token === "string" ? oauthCreds.id_token : undefined);
-
-  if (!refreshToken) {
-    return { ok: false, error: "未检测到当前 agy 登录凭据，请先点击“+ 登录添加”或在终端运行 agy auth login。" };
+  try {
+    return await importLiveAccount(options);
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
+}
 
-  let email = normalizeEmail(
-    extractEmailFromCredPayload(sysCred) ||
-    extractEmailFromCredPayload(cliTok) ||
-    extractEmailFromCredPayload(oauthCreds) ||
-    statusCache?.email ||
-    googleAccounts?.active
-  );
-  let name = typeof decodeJwtPayload(idToken)?.name === "string" ? String(decodeJwtPayload(idToken)?.name) : undefined;
-
-  if (!accessToken || Date.parse(expiresAt) - Date.now() < 60_000) {
+async function importLiveAccount(options: AgyAccountsOptions): Promise<AgyActionResult> {
+  // Resolve all fields from a single source. A status file can outlive a logout.
+  const credentials = readAccountCredentials(options, false);
+  if (!credentials) {
+    return { ok: false, error: "未检测到完整的 agy 登录凭据，请先点击“+ 登录添加”或在终端运行 agy auth login。" };
+  }
+  const { refreshToken } = credentials;
+  let { email, accessToken, expiresAt, idToken } = credentials;
+  const expiry = Date.parse(expiresAt);
+  if (!accessToken || !Number.isFinite(expiry) || expiry - Date.now() < 60_000) {
     const refreshed = await refreshAccessToken(refreshToken, options);
     accessToken = refreshed.accessToken;
     expiresAt = refreshed.expiresAt;
     if (refreshed.idToken) idToken = refreshed.idToken;
   }
-
+  const payload = decodeJwtPayload(idToken);
+  let name = typeof payload?.name === "string" ? payload.name : undefined;
+  if (email) assertCredentialOwner(idToken, email);
+  else email = extractEmailFromCredPayload({ id_token: idToken });
   if (!email) {
     const info = await fetchUserInfo(accessToken, options);
     email = normalizeEmail(info.email);
@@ -1323,6 +1215,10 @@ export async function importCurrentAgyAccount(options: AgyAccountsOptions = {}):
     quotaError = e instanceof Error ? e.message : String(e);
   }
 
+  const current = readAccountCredentials(options, false);
+  if (current?.refreshToken !== refreshToken || (current.email && current.email !== email)) {
+    return { ok: false, error: "登录账号已变更，请重新导入" };
+  }
   const store = loadAgyAccountsStore(options);
   const prev = store.accounts[email];
   store.accounts[email] = {
@@ -1565,11 +1461,18 @@ export async function refreshAgyAccountQuota(
   const acc = store.accounts[email];
   if (!acc) return { ok: false, error: `未找到账号 ${email}`, store };
   try {
-    const fresh = await ensureFreshToken(acc, options);
+    const startedAt = performance.timeOrigin + performance.now();
+    const fresh = await ensureFreshToken(acc, email, options);
     const q = await fetchQuotaSnapshot(fresh.accessToken, options);
     const latestStore = loadAgyAccountsStore(options);
     if (!latestStore.accounts[email]) return { ok: false, error: `未找到账号 ${email}`, store: latestStore };
-    if (latestStore.accounts[email].refreshToken !== acc.refreshToken) {
+    const latest = latestStore.accounts[email];
+    if ((latest.quota?.requestStartedAtMs ?? 0) > startedAt) {
+      return { ok: true, email, quotaOk: true, store: latestStore };
+    }
+    q.quota.requestStartedAtMs = startedAt;
+    if (latest.refreshToken !== acc.refreshToken || (latest.accessToken !== acc.accessToken &&
+      latest.accessToken !== fresh.accessToken)) {
       return { ok: false, email, error: "账号凭据已变更，请重新刷新", store: latestStore };
     }
     latestStore.accounts[email] = {
@@ -1689,8 +1592,21 @@ export async function refreshAllAgyAccountQuotas(options: AgyAccountsOptions = {
 }
 
 export async function switchAgyAccount(targetEmail: string, options: AgyAccountsOptions = {}): Promise<AgyActionResult> {
-  return switchWithFreshCredentials(targetEmail, options);
+  const key = getAgyPaths(options).storePath;
+  const request = Symbol();
+  manualSwitches.set(key, request);
+  try {
+    const live = resolveActiveAgyAccountEmail(options, true);
+    const active = loadAgyAccountsStore(options).activeEmail;
+    return await switchWithFreshCredentials(targetEmail, options, store =>
+      manualSwitches.get(key) === request && store.activeEmail === active &&
+      resolveActiveAgyAccountEmail(options, true) === live);
+  } finally {
+    if (manualSwitches.get(key) === request) manualSwitches.delete(key);
+  }
 }
+
+const manualSwitches = new Map<string, symbol>();
 
 async function switchWithFreshCredentials(
   targetEmail: string,
@@ -1704,7 +1620,7 @@ async function switchWithFreshCredentials(
 
   let fresh: AgyStoredAccount;
   try {
-    fresh = await ensureFreshToken(acc, options);
+    fresh = await ensureFreshToken(acc, email, options);
   } catch (e) {
     return { ok: false, error: `刷新 ${email} 凭据失败: ${e instanceof Error ? e.message : String(e)}`, store };
   }
@@ -1714,6 +1630,10 @@ async function switchWithFreshCredentials(
   const latest = store.accounts[email];
   if (!latest || latest.refreshToken !== acc.refreshToken || (canCommit && !canCommit(store))) {
     return { ok: false, superseded: true, error: "账号状态已变更，本次切换已取消", store };
+  }
+  if (normalizeEmail(latest.email) !== email || latest.idToken !== acc.idToken ||
+    (fresh !== acc && latest.accessToken !== acc.accessToken && latest.accessToken !== fresh.accessToken)) {
+    return { ok: false, superseded: true, error: "账号凭据已变更，请重新切换", store };
   }
   fresh = fresh === acc ? latest : {
     ...latest, accessToken: fresh.accessToken, expiresAt: fresh.expiresAt, idToken: fresh.idToken,
@@ -1740,10 +1660,10 @@ async function switchWithFreshCredentials(
   if (options.writeSystemCred) {
     const credRes = options.writeSystemCred(systemPayload);
     if (!credRes.ok) return { ok: false, error: credRes.error || "写入系统凭据失败", store };
-  } else if (process.platform === "darwin") {
+  } else if (!options.homeDir && !options.baseDir && !options.storePath && process.platform === "darwin") {
     const credRes = writeMacKeychainCred(systemPayload);
     if (!credRes.ok) return { ok: false, error: credRes.error || "写入 macOS 钥匙串失败", store };
-  } else if (process.platform === "win32") {
+  } else if (!options.homeDir && !options.baseDir && !options.storePath && process.platform === "win32") {
     const credRes = writeWinCred(systemPayload);
     if (!credRes.ok) return { ok: false, error: credRes.error || "写入 Windows 凭据管理器失败", store };
   }
@@ -1848,7 +1768,7 @@ export function clearCachedAgyQuotaStatus(options: AgyAccountsOptions = {}): voi
   }
 }
 
-function readDirectQuotaCredentials(options: AgyAccountsOptions) {
+function readAccountCredentials(options: AgyAccountsOptions, requireEmail = true) {
   const paths = getAgyPaths(options);
   const sources = [
     () => readSystemCredPayload(options),
@@ -1863,7 +1783,8 @@ function readDirectQuotaCredentials(options: AgyAccountsOptions) {
     if (!email && !tokens) continue;
     // A higher priority source with missing identity or credentials is ambiguous.
     // Let the CLI resolve its own login instead of combining accounts here.
-    if (!email || !tokens?.refreshToken) return null;
+    if ((!email && requireEmail) || !tokens?.refreshToken) return null;
+    if (email) assertCredentialOwner(tokens.idToken, email);
     return { ...tokens, email };
   }
   return null;
@@ -1880,7 +1801,8 @@ export async function fetchDirectAgyQuotaStatus(
   fullCalibratedAtMs?: number;
 }> {
   try {
-    const credentials = readDirectQuotaCredentials(options);
+    const startedAt = performance.timeOrigin + performance.now();
+    const credentials = readAccountCredentials(options);
     if (!credentials) {
       return { ok: false, error: "No identifiable direct AGY OAuth credentials available" };
     }
@@ -1898,9 +1820,14 @@ export async function fetchDirectAgyQuotaStatus(
     }
 
     const q = await fetchQuotaSnapshot(accessToken, options);
-    const currentCredentials = readDirectQuotaCredentials(options);
+    const currentCredentials = readAccountCredentials(options);
     const latestStore = loadAgyAccountsStore(options);
     const existing = latestStore.accounts[email];
+    if ((existing?.quota?.requestStartedAtMs ?? 0) > startedAt ||
+        (existing && existing.refreshToken !== refreshToken && currentCredentials?.refreshToken !== refreshToken)) {
+      return { ok: false, error: "AGY quota request superseded" };
+    }
+    q.quota.requestStartedAtMs = startedAt;
     const mergedQuota = mergeAgyQuotaSnapshot(q.quota, existing?.quota);
     const completeGroups = synthesizeCompleteDirectQuotaGroups(q.groups, mergedQuota);
     if (!completeGroups.length) {
@@ -1923,7 +1850,7 @@ export async function fetchDirectAgyQuotaStatus(
       ok: true,
       data,
       email,
-      missingAuthoritativeGemini7d: q.quota.gemini7d === null,
+      missingAuthoritativeGemini7d: q.quota.gemini7d === null || !!q.quota.carriedWindows?.includes("gemini7d"),
       ...(typeof mergedQuota.fullCalibratedAtMs === "number"
         ? { fullCalibratedAtMs: mergedQuota.fullCalibratedAtMs }
         : {}),
@@ -1936,19 +1863,23 @@ export async function fetchDirectAgyQuotaStatus(
 export function applyCliUsageGroupsToAccountStore(
   groups: AgyDirectQuotaGroup[],
   options: AgyAccountsOptions = {},
-  expectedEmail?: string
+  expectedEmail?: string,
+  startedAt = performance.timeOrigin + performance.now()
 ): AgyDirectQuotaStatus {
   const data: AgyDirectQuotaStatus = { groups, fetchedAt: Date.now() };
   const liveEmail = resolveActiveAgyAccountEmail(options, true);
   if (expectedEmail !== undefined && liveEmail !== expectedEmail) return data;
   const email = expectedEmail ?? liveEmail;
-  writeCachedAgyQuotaStatus(data, email, options);
   if (email) {
     const store = loadAgyAccountsStore(options);
     const existing = store.accounts[email];
     if (existing) {
       const cliSnapshot = extractQuotaFromPayloads(null, { groups }, existing.quota?.tierName);
-      cliSnapshot.fullCalibratedAtMs = data.fetchedAt;
+      if ((existing.quota?.requestStartedAtMs ?? 0) > startedAt) {
+        return readCachedAgyQuotaStatus(options) || data;
+      }
+      cliSnapshot.requestStartedAtMs = startedAt;
+      if (cliSnapshot.fullCalibratedAtMs) cliSnapshot.fullCalibratedAtMs = data.fetchedAt;
       store.accounts[email] = {
         ...existing,
         quota: mergeAgyQuotaSnapshot(cliSnapshot, existing.quota, data.fetchedAt),
@@ -1958,6 +1889,7 @@ export function applyCliUsageGroupsToAccountStore(
       invalidateLiveActiveEmailCache();
     }
   }
+  writeCachedAgyQuotaStatus(data, email, options);
   return data;
 }
 
@@ -1973,7 +1905,8 @@ export function updateAgyAutoSwitchConfig(
 }
 
 export async function evaluateAgyAutoSwitch(
-  options: AgyAccountsOptions & { nowMs?: number } = {}
+  options: AgyAccountsOptions & { nowMs?: number } = {},
+  isCurrent: () => boolean = () => true
 ): Promise<{
   switched: boolean;
   skippedReason?: string;
@@ -1984,6 +1917,8 @@ export async function evaluateAgyAutoSwitch(
   store: AgyAccountsStore;
 }> {
   const nowMs = options.nowMs ?? Date.now();
+  const canSwitch = () => isCurrent() && !manualSwitches.has(getAgyPaths(options).storePath);
+  if (!canSwitch()) return { switched: false, skippedReason: "state_changed", store: loadAgyAccountsStore(options) };
   const synced = syncAgyAccountsStoreWithSystem(options);
   let store = synced.store;
   const cfg = normalizeAutoSwitchConfig(store.autoSwitch);
@@ -2014,8 +1949,14 @@ export async function evaluateAgyAutoSwitch(
   if (!otherEmails.length) {
     return { switched: false, skippedReason: "no_candidates", store };
   }
-  const stale = otherEmails.filter(email => isAgyAccountQuotaStale(store.accounts[email], nowMs));
-  if (isAgyAccountQuotaStale(activeAcc, nowMs)) stale.unshift(activeEmail);
+  function needsRefresh(account: AgyStoredAccount | undefined, now: number): boolean {
+    const quota = account?.quota;
+    const reset = Date.parse(quota?.[`${cfg.target}ResetTime`] || "");
+    return isAgyAccountQuotaStale(account, now) || Boolean(quota?.carriedWindows?.includes(cfg.target)) ||
+      (Number.isFinite(reset) && reset > 86_400_000 && reset <= now);
+  }
+  const stale = otherEmails.filter(email => needsRefresh(store.accounts[email], nowMs));
+  if (needsRefresh(activeAcc, nowMs)) stale.unshift(activeEmail);
   if (stale.length) await refreshQuotaBatch(stale, options);
 
   const decisionTime = () => options.nowMs ?? Date.now();
@@ -2023,10 +1964,10 @@ export async function evaluateAgyAutoSwitch(
     const current = normalizeAutoSwitchConfig(latest.autoSwitch);
     const account = latest.accounts[activeEmail];
     const value = account?.quota?.[cfg.target];
-    return current.enabled && current.target === cfg.target && current.thresholdPct === cfg.thresholdPct &&
+    return canSwitch() && current.enabled && current.target === cfg.target && current.thresholdPct === cfg.thresholdPct &&
       current.cooldownSec === cfg.cooldownSec && current.lastSwitchAtMs === cfg.lastSwitchAtMs &&
-      latest.activeEmail === activeEmail && !isAgyAccountQuotaStale(account, decisionTime()) &&
-      typeof value === "number" && Number.isFinite(value) && value <= cfg.thresholdPct &&
+      latest.activeEmail === activeEmail && !needsRefresh(account, decisionTime()) &&
+      typeof value === "number" && value >= 0 && value <= cfg.thresholdPct &&
       resolveActiveAgyAccountEmail(options, true) === activeEmail;
   }
 
@@ -2034,9 +1975,9 @@ export async function evaluateAgyAutoSwitch(
     let best = "";
     let highest = cfg.thresholdPct;
     for (const [email, candidate] of Object.entries(latest.accounts)) {
-      if (email === activeEmail || !candidate.refreshToken || isAgyAccountQuotaStale(candidate, decisionTime())) continue;
+      if (email === activeEmail || !candidate.refreshToken || needsRefresh(candidate, decisionTime())) continue;
       const value = candidate.quota?.[cfg.target];
-      if (typeof value === "number" && Number.isFinite(value) && value > highest) {
+      if (typeof value === "number" && value <= 100 && value > highest) {
         best = email;
         highest = value;
       }

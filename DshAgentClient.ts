@@ -3,7 +3,7 @@ import { existsSync } from "fs";
 import { realpath } from "fs/promises";
 import { isAbsolute, win32 } from "path";
 import { inspectAgentCli } from "./AgentCliInstallation";
-import { dshToolCall, dshToolResult, nativeRecord, readDshHistory, readDshHistoryPage, verifyDshToolPolicy, type DshHistoryCursor, type NativeRecord } from "./DshHistory";
+import { dshToolCall, dshToolResult, nativeRecord, readDshHistory, readDshHistoryPage, readDshLastAssistantText, verifyDshToolPolicy, type DshHistoryCursor, type NativeRecord } from "./DshHistory";
 import type { DshWebTransport } from "./DshWebTransport";
 import { acquireDshWeb } from "./DshWebHost";
 import { PiAgentClient, piChildPath, resolvePosixSpawn, type MessageContent, type PiModel, type RpcEvent, type RpcRequest, type RpcResponse } from "./PiAgentClient";
@@ -21,6 +21,7 @@ type Turn = {
   stop?: Promise<void>;
   seen: number;
   step: string;
+  attempt?: { id: string; start: number; lastIndex: number };
   blocks: Map<number, { type: string; text: string }>;
   content: MessageContent[];
   current?: MessageContent;
@@ -124,13 +125,15 @@ export class DshAgentClient extends PiAgentClient {
       const lease = await acquireDshWeb(resolveDshLauncher(this.dshOptions.cliPath), cwd, {
         sessionId: () => this.running ? this.sessionId : undefined,
         event: event => this.interaction(event),
-        disconnect: () => { void this.destroy(); },
+        disconnect: () => { void this.destroy().catch(() => console.warn("[dsh] Connection cleanup failed.")); },
       });
       this.lease = lease;
       if (this.shutdown) throw new Error("DSH startup cancelled.");
       const web = await lease.ready;
+      if (this.shutdown || this.lease !== lease) throw new Error("DSH startup cancelled.");
       this.web = web;
       const modelCatalog = await web.call("session/modelCatalog");
+      if (this.shutdown || this.lease !== lease) throw new Error("DSH startup cancelled.");
       this.readCatalog(modelCatalog);
       if (this.sessionId) {
         await this.verifyWorkspace(this.sessionId, web);
@@ -245,7 +248,11 @@ export class DshAgentClient extends PiAgentClient {
     const requestId = randomUUID();
     let finish!: Turn["finish"];
     const settled = new Promise<string | undefined>(resolve => { finish = resolve; });
-    const turn: Turn = { requestId, finish: error => { turn.finished = true; finish(error); },
+    const turn: Turn = { requestId, finish: error => {
+      if (turn.finished) return;
+      turn.finished = true;
+      finish(error);
+    },
       seen: -1, claimed: false, admitted: false, cancelled: false, finished: false,
       step: "", blocks: new Map(), content: [], tools: new Map(), pendingApprovals: new Map() };
     this.turn = turn;
@@ -323,11 +330,13 @@ export class DshAgentClient extends PiAgentClient {
       // A late cancel RPC still targets this session. Keep it busy until that
       // request settles so a new turn cannot start under the old cancellation.
       await turn.stop?.catch(() => {});
+      if (this.turn !== turn) return;
+      this.finishBlock(turn);
       this.lastAssistantText = turn.content.map(block => block.text ?? "").join("");
       this.turn = undefined;
       this.event({ type: "message_end", message: { role: "assistant", content: turn.content, usage: turn.lastUsage } });
       this.event({ type: "agent_end" });
-      this.event({ type: "agent_settled", preserveDisplayedMessages: failed });
+      this.event({ type: "agent_settled", preserveDisplayedMessages: failed, aborted: turn.cancelled });
     }
   }
 
@@ -343,16 +352,29 @@ export class DshAgentClient extends PiAgentClient {
     if (type === "turn/end") {
       const reason = data.reason?.kind;
       turn.finish(reason === "error" || reason === "blocked" ? "DSH could not finish the response. Check its provider and credentials." : undefined);
+    } else if (type === "assistant/attempt") {
+      this.discardAttempt(turn);
     } else if (type === "assistant/message") {
       if (data.usage && typeof data.usage === "object") turn.lastUsage = data.usage;
       const content = data.message?.content;
       if (Array.isArray(content)) {
-        content.forEach((block: any, index: number) => this.acceptText(turn, `${data.turn}:${data.step}`, index, block));
+        const step = `${data.turn}:${data.step}`;
+        // The durable message wins if a retry rewrote a streamed prefix.
+        if (turn.attempt && (turn.step !== step || [...turn.blocks].some(([index, partial]) => {
+          const block = content[index];
+          return block?.type !== partial.type || typeof block.text !== "string" || !block.text.startsWith(partial.text);
+        }))) this.discardAttempt(turn);
+        content.forEach((block: any, index: number) => this.acceptText(turn, step, index, block));
+      } else if (typeof content === "string") {
+        this.discardAttempt(turn);
+        this.acceptText(turn, `${data.turn}:${data.step}`, 0, { type: "text", text: content });
       }
+      this.finishBlock(turn);
+      turn.attempt = undefined;
     } else if (type === "tool/call") {
       const block = dshToolCall(data, turn.tools);
       if (!block) return;
-      turn.current = undefined;
+      this.finishBlock(turn);
       turn.content.push(block);
       this.event({ type: "tool_execution_start", toolCallId: block.id, toolName: block.name, args: block.arguments });
       this.showApprovals(turn, block);
@@ -363,22 +385,62 @@ export class DshAgentClient extends PiAgentClient {
     }
   }
 
+  private finishBlock(turn: Turn): void {
+    if (!turn.current) return;
+    const type = turn.current.type;
+    turn.current = undefined;
+    this.event({ type: "message_update", dshAttempt: turn.attempt?.id, assistantMessageEvent: { type: `${type}_end` } });
+  }
+
+  private discardAttempt(turn: Turn): void {
+    const attempt = turn.attempt;
+    if (!attempt) return;
+    this.finishBlock(turn);
+    turn.attempt = undefined;
+    turn.blocks.clear();
+    if (turn.content.length === attempt.start) return;
+    // Tool records are durable and must survive a failed text attempt.
+    const kept = turn.content.slice(attempt.start).filter(block => block.type === "toolCall");
+    turn.content.splice(attempt.start, turn.content.length, ...kept);
+    this.event({ type: "dsh_attempt_discarded", dshAttempt: attempt.id,
+      text: turn.content.map(block => block.text ?? "").join("") });
+  }
+
   private acceptStream(turn: Turn, frame: any): void {
+    const id = String(frame?.attemptId ?? "");
     if (frame?.type === "start") {
       const step = `${frame.turn}:${frame.step}`;
-      if (turn.step !== step) { turn.step = step; turn.blocks.clear(); }
+      if (turn.attempt?.id === id && turn.step === step) return;
+      this.discardAttempt(turn);
+      turn.step = step;
+      turn.blocks.clear();
+      turn.attempt = { id, start: turn.content.length, lastIndex: -1 };
       return;
     }
-    const chunk = frame?.chunk;
-    if (frame?.type !== "chunk" || !Number.isSafeInteger(chunk?.index)) return;
-    // Native chunks use the attempt identity carried by the start frame.
+    const attempt = turn.attempt;
+    if (!attempt || attempt.id !== id) return;
+    if (frame?.type === "end") {
+      if (frame.outcome?.kind === "abandoned" || frame.outcome?.eventType === "assistant/attempt") {
+        this.discardAttempt(turn);
+      }
+      return;
+    }
+    if (frame?.type !== "chunk") return;
+    if (Number.isSafeInteger(frame.index)) {
+      if (frame.index <= attempt.lastIndex) return;
+      attempt.lastIndex = frame.index;
+    }
+    const chunk = frame.chunk;
+    if (!Number.isSafeInteger(chunk?.index) || chunk.index < 0) return;
     if (chunk.type === "text-delta" || chunk.type === "reasoning-delta") {
+      if (typeof chunk.text !== "string") return;
       const previous = turn.blocks.get(chunk.index);
       this.acceptText(turn, turn.step, chunk.index, {
         type: chunk.type === "text-delta" ? "text" : "reasoning", text: (previous?.text ?? "") + chunk.text,
       });
     } else if (chunk.type === "block-end") {
       this.acceptText(turn, turn.step, chunk.index, chunk.block);
+      this.finishBlock(turn);
     }
   }
 
@@ -393,13 +455,14 @@ export class DshAgentClient extends PiAgentClient {
     const thinking = block.type === "reasoning";
     const type = thinking ? "thinking" : "text";
     if (turn.current?.type !== type) {
+      this.finishBlock(turn);
       turn.current = thinking ? { type, thinking: "" } : { type, text: "" };
       turn.content.push(turn.current);
-      this.event({ type: "message_update", assistantMessageEvent: { type: `${type}_start` } });
+      this.event({ type: "message_update", dshAttempt: turn.attempt?.id, assistantMessageEvent: { type: `${type}_start` } });
     }
     if (thinking) turn.current.thinking += delta;
     else turn.current.text += delta;
-    this.event({ type: "message_update", assistantMessageEvent: { type: `${type}_delta`, delta } });
+    this.event({ type: "message_update", dshAttempt: turn.attempt?.id, assistantMessageEvent: { type: `${type}_delta`, delta } });
   }
 
   private interaction(value: any): void {
@@ -544,6 +607,7 @@ export class DshAgentClient extends PiAgentClient {
             const result = await web.call("session/selectModel", { request: {
               sessionId, ...route.selection, reasoningEffort,
             } });
+            if (this.web !== web || !this.running || sessionId !== this.sessionId) return fail("DSH session changed.");
             if (!result?.selected) throw new Error("DSH did not confirm the model selection.");
             this.selection = result.selected;
           } finally { this.switchingSession = false; }
@@ -552,8 +616,13 @@ export class DshAgentClient extends PiAgentClient {
         case "get_messages":
           await this.verifyWorkspace(sessionId);
           return ok({ messages: await readDshHistory(web, sessionId) });
-        case "get_last_assistant_text":
-          return ok({ text: this.lastAssistantText });
+        case "get_last_assistant_text": {
+          if (this.lastAssistantText) return ok({ text: this.lastAssistantText });
+          await this.verifyWorkspace(sessionId, web);
+          const text = await readDshLastAssistantText(web, sessionId);
+          if (this.web !== web || !this.running || sessionId !== this.sessionId) return fail("DSH session changed.");
+          return ok({ text: this.lastAssistantText || text });
+        }
         case "get_session_stats": {
           const projection = await web.call("session/projections", { request: { sessionId } });
           const pressure = projection?.values?.contextPressure;
@@ -572,6 +641,7 @@ export class DshAgentClient extends PiAgentClient {
           try {
             await this.verifyWorkspace(next);
             const selection = await this.readSelection(web, next);
+            if (this.web !== web || !this.running || sessionId !== this.sessionId) return fail("DSH session changed.");
             this.lease?.assertAvailable(next);
             this.sessionId = next;
             this.selection = selection;

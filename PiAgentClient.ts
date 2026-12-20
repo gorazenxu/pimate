@@ -4,6 +4,7 @@ import { EventEmitter } from "events";
 import * as path from "path";
 import * as fs from "fs";
 import { applyPiSystemProxy } from "./PiSystemProxy";
+import { literalPiKey } from "./PiAuthFile";
 import { inspectAgentCli, type AgentCliInstallation } from "./AgentCliInstallation";
 import {
   isPiCommandFromPath,
@@ -503,8 +504,8 @@ export class PiAgentClient extends EventEmitter {
       if (this.destroyed) throw new Error("Client destroyed");
       if (generation !== this.processGeneration) throw new Error("Pi startup cancelled");
     }
-    const trimmedKey = this.options.apiKey?.trim();
-    if (trimmedKey && !trimmedKey.startsWith("!")) {
+    const trimmedKey = literalPiKey(this.options.apiKey);
+    if (trimmedKey) {
       // Set common API key env vars based on provider
       const provider = this.options.provider || "anthropic";
       const keyMap: Record<string, string> = {
@@ -529,7 +530,7 @@ export class PiAgentClient extends EventEmitter {
         zai: "ZAI_API_KEY",
         "zai-coding-cn": "ZAI_CODING_CN_API_KEY",
       };
-      const envVar = keyMap[provider];
+      const envVar = Object.hasOwn(keyMap, provider) && keyMap[provider];
       if (envVar) {
         env[envVar] = trimmedKey;
       }
@@ -608,7 +609,7 @@ export class PiAgentClient extends EventEmitter {
           if (!isCurrent()) return;
           this.rejectPending(new Error("Pi process failed"));
           if (!settled) settle(err);
-          else this.emit("error", err);
+          else if (this.listenerCount("error")) this.emit("error", err);
         });
 
         child.stdin?.on("error", () => {
@@ -616,6 +617,9 @@ export class PiAgentClient extends EventEmitter {
         });
 
         child.on("close", (code) => {
+          if (!isCurrent()) return;
+          const tail = this.decoder.end();
+          if (this.buffer || this.pendingChunkChars || tail) this.handleData(Buffer.from(tail + "\n"), generation);
           if (!isCurrent()) return;
           this.process = null;
           this.buffer = "";
@@ -748,8 +752,8 @@ export class PiAgentClient extends EventEmitter {
         timeout,
       });
 
-      const payload = JSON.stringify(command) + "\n";
       try {
+        const payload = JSON.stringify(command) + "\n";
         this.process!.stdin!.write(payload, (error?: Error | null) => {
           const pending = this.pendingRequests.get(id);
           if (!error || !pending) return;
@@ -1011,61 +1015,85 @@ export class PiAgentClient extends EventEmitter {
   }
 
   async promptAndWait(message: string, timeoutMs = 120_000): Promise<RpcResponse> {
-    let settledResolve!: () => void;
-    let settledReject!: (err: Error) => void;
-    let timer: number | null = null;
-    const onEvent = (event: RpcEvent) => {
-      if (event.type === "agent_settled") {
+    // Pi can acknowledge before or after agent_settled. Observe both and
+    // bind the reply to this turn, including retry, failure and cancellation.
+    return new Promise<RpcResponse>((resolve, reject) => {
+      let acknowledged = false;
+      let settled = false;
+      let finished = false;
+      let sawUser = false;
+      let following = false;
+      let text: string | undefined;
+      let failure: string | undefined;
+      let timer: number | undefined;
+      const cleanup = () => {
+        finished = true;
+        if (timer !== undefined) window.clearTimeout(timer);
+        this.off("event", onEvent);
+        this.off("close", onClose);
+        this.off("destroyed", onDestroyed);
+      };
+      const fail = (error: unknown) => {
+        if (finished) return;
         cleanup();
-        settledResolve();
+        reject(error);
+      };
+      const onClose = () => fail(new Error("Agent process exited before settling"));
+      const onDestroyed = () => fail(new Error("Client destroyed"));
+      const finish = () => {
+        if (finished || !settled || !acknowledged) return;
+        if (failure) return fail(new Error(failure));
+        cleanup();
+        if (text === undefined) {
+          // Older Pi versions may only emit agent_settled.
+          resolve(this.getLastAssistantText());
+        } else {
+          resolve({ type: "response", command: "get_last_assistant_text", success: true, data: { text } });
+        }
+      };
+      const onEvent = (event: RpcEvent) => {
+        if (finished || settled) return;
+        const msg = event.message as Message | undefined;
+        const update = event.assistantMessageEvent as AssistantMessageEvent | undefined;
+        if (event.type === "message_start" && msg?.role === "user") {
+          if (sawUser) following = true;
+          sawUser = true;
+        }
+        if (event.type === "agent_settled") {
+          settled = true;
+          if (event.aborted && !following) failure ||= "Agent request aborted";
+          finish();
+        } else if (!following) {
+          if (event.type === "message_update" && update?.type === "error") {
+            failure = update.reason || "Agent request failed";
+          } else if (event.type === "message_end" && msg?.role === "assistant") {
+            if (msg.stopReason === "error") failure = String(msg.errorMessage || failure || "Agent request failed");
+            if (msg.stopReason === "aborted") failure = "Agent request aborted";
+            text = typeof msg.content === "string" ? msg.content :
+              Array.isArray(msg.content) ? msg.content.map(b => b?.type === "text" ? b.text || "" : "").join("") : "";
+          } else if (event.type === "auto_retry_end") {
+            failure = event.success ? undefined : String(event.finalError || failure || "Retry failed");
+          }
+        }
+      };
+      this.on("event", onEvent);
+      this.on("close", onClose);
+      this.on("destroyed", onDestroyed);
+      if (timeoutMs > 0) {
+        timer = window.setTimeout(() => fail(new Error("Timed out waiting for assistant response")), timeoutMs);
       }
-    };
-    const onClose = () => {
-      cleanup();
-      settledReject(new Error("Pi process exited before settling"));
-    };
-    const cleanup = () => {
-      if (timer !== null) {
-        window.clearTimeout(timer);
-        timer = null;
-      }
-      this.off("event", onEvent);
-      this.off("close", onClose);
-    };
-    const settledPromise = new Promise<void>((resolve, reject) => {
-      settledResolve = resolve;
-      settledReject = reject;
+      this.prompt(message).then((response) => {
+        if (finished) return;
+        if (!response.success) return fail(new Error(response.error || "Prompt rejected by agent"));
+        if ((response.data as { disposition?: string } | undefined)?.disposition === "handled") {
+          cleanup();
+          resolve({ type: "response", command: "get_last_assistant_text", success: true, data: { text: "" } });
+          return;
+        }
+        acknowledged = true;
+        finish();
+      }).catch(fail);
     });
-    settledPromise.catch(() => undefined);
-    this.on("event", onEvent);
-    this.on("close", onClose);
-    timer = window.setTimeout(() => {
-      cleanup();
-      settledReject(new Error("Timed out waiting for assistant response"));
-    }, timeoutMs);
-
-    try {
-      const promptRes = await this.prompt(message);
-      if (!promptRes.success) {
-        cleanup();
-        throw new Error(promptRes.error || "Prompt rejected by Pi");
-      }
-      const disposition = (promptRes.data as { disposition?: string } | undefined)?.disposition;
-      if (disposition === "handled") {
-        cleanup();
-        return {
-          type: "response",
-          command: "get_last_assistant_text",
-          success: true,
-          data: { text: "" },
-        };
-      }
-      await settledPromise;
-      return await this.getLastAssistantText();
-    } catch (err) {
-      cleanup();
-      throw err;
-    }
   }
 
   /**
@@ -1159,6 +1187,7 @@ export class PiAgentClient extends EventEmitter {
     if (this.destroyed && !this.process) return;
     this.destroyed = true;
     ++this.processGeneration;
+    this.emit("destroyed");
     this.cancelStartup?.();
     this.buffer = "";
     this.pendingChunks.length = 0;

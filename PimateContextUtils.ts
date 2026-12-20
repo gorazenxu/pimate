@@ -107,26 +107,24 @@ export function getVaultFileExtension(filePath: string): string {
   return name.slice(dot + 1).toLowerCase();
 }
 
-/**
- * Whether a vault-relative path is safe and useful for the @ context picker.
- * This is deliberately a pure path/extension check; vault enumeration stays
- * in the view and remains scoped to the active vault.
- */
+/** Files and folders in the @ picker must belong to the current vault. */
+function isAllowedContextPath(normalized: string): boolean {
+  if (!normalized || /^(?:\/|[a-z]:|[a-z][a-z0-9+.-]*:\/\/)/i.test(normalized)) return false;
+  return normalized.split("/").every(segment =>
+    segment !== "" && segment !== "." && segment !== ".." &&
+    !EXCLUDED_CONTEXT_PATH_SEGMENTS.has(segment.toLowerCase()));
+}
+
+export function isVaultContextFolderPath(folderPath: string): boolean {
+  return folderPath === "/" || isAllowedContextPath(folderPath.replace(/\\/g, "/"));
+}
+
 export function isVaultContextFilePath(filePath: string): boolean {
-  const normalized = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!normalized || normalized.endsWith("/")) return false;
-
-  const segments = normalized.split("/").filter(Boolean);
-  if (segments.length === 0) return false;
-  const lowerSegments = segments.map((segment) => segment.toLowerCase());
-  const fileName = lowerSegments[lowerSegments.length - 1];
-
-  if (EXCLUDED_CONTEXT_FILENAMES.has(fileName)) return false;
-  if (lowerSegments.some((segment) => EXCLUDED_CONTEXT_PATH_SEGMENTS.has(segment))) {
-    return false;
-  }
-
-  return CONTEXT_EXTENSIONS.has(getVaultFileExtension(normalized));
+  const normalized = filePath.replace(/\\/g, "/");
+  const fileName = normalized.slice(normalized.lastIndexOf("/") + 1);
+  return isAllowedContextPath(normalized) &&
+    !EXCLUDED_CONTEXT_FILENAMES.has(fileName.toLowerCase()) &&
+    CONTEXT_EXTENSIONS.has(getVaultFileExtension(normalized));
 }
 
 /** A compact label used beside a file name in attachment pickers. */

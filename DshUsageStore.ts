@@ -7,8 +7,8 @@ import { calculateAgyCost } from "./AgyPricing";
 
 const MILLION = 1_000_000;
 const ZSTD_MAGIC = 4247762216;
-// Version 1 could cache empty results when native Zstd was unavailable.
-export const DSH_USAGE_CACHE_VERSION = 2;
+// Rebuild old request/model associations when the decoder is available.
+export const DSH_USAGE_CACHE_VERSION = 3;
 
 // [ts, provider, model, uncachedInput, output, reasoning, cacheRead, cacheWrite, total, cost]
 export type DshUsageRecord = [
@@ -119,18 +119,27 @@ export function decompressDshZstdJsonl(buffer: Buffer): string {
   return Array.from(decompressDshZstdChunks(buffer)).join("");
 }
 
-function* decompressDshZstdChunks(buffer: Buffer): Generator<string> {
+function* decompressDshZstdChunks(buffer: Buffer, requireComplete = false): Generator<string> {
   const zstdDecompress = (zlib as unknown as { zstdDecompressSync?: (input: Buffer) => Buffer }).zstdDecompressSync;
-  if (typeof zstdDecompress !== "function") return;
+  if (typeof zstdDecompress !== "function") {
+    if (requireComplete) throw new Error("DSH log decompression unavailable.");
+    return;
+  }
   const decoder = new StringDecoder("utf8");
+  let consumed = 0;
   for (const frame of iterateZstdFrames(buffer)) {
     let decoded: Buffer;
     try {
       decoded = zstdDecompress(buffer.subarray(frame.start, frame.end));
-    } catch {
+    } catch (error) {
+      if (requireComplete) throw error;
       break;
     }
+    consumed = frame.end;
     yield decoder.write(decoded);
+  }
+  if (requireComplete && (!consumed || consumed !== buffer.length)) {
+    throw new Error("Incomplete DSH session log.");
   }
   yield decoder.end();
 }
@@ -247,6 +256,7 @@ function parseDshSessionLines(lines: Iterable<string>, st: { size: number; mtime
   let isSubagent = false;
   let currentProvider = "deepseek-official";
   let currentModel = "unknown";
+  let pendingRequests = 0;
   let lastSlot: { turn: number; step: number; index: number } | null = null;
 
   for (const line of lines) {
@@ -262,7 +272,7 @@ function parseDshSessionLines(lines: Iterable<string>, st: { size: number; mtime
     if (!ev || typeof ev !== "object") continue;
 
     if (ev.type === "session") {
-      if (ev.origin === "subagent" || (typeof ev.parentSession === "string" && ev.parentSession.length > 0)) {
+      if (ev.origin === "subagent" || ev.parentSessionId || (typeof ev.parentSession === "string" && ev.parentSession.length > 0)) {
         isSubagent = true;
       }
       continue;
@@ -271,12 +281,25 @@ function parseDshSessionLines(lines: Iterable<string>, st: { size: number; mtime
     if (ev.type === "request/context" && ev.data) {
       if (typeof ev.data.provider === "string" && ev.data.provider) currentProvider = ev.data.provider;
       if (typeof ev.data.model === "string" && ev.data.model) currentModel = ev.data.model;
+      // DSH writes user/message before preparing the model call. It writes
+      // request/context only when the model or other request settings change.
+      for (let i = requestRecords.length - pendingRequests; i < requestRecords.length; i++) {
+        requestRecords[i][1] = currentProvider;
+        requestRecords[i][2] = currentModel;
+      }
       continue;
     }
 
     if (ev.type === "user/message" && ev.data?.source?.kind === "user") {
       const ts = typeof ev.time === "number" && Number.isFinite(ev.time) ? ev.time : 0;
       requestRecords.push([ts, currentProvider, currentModel]);
+      pendingRequests++;
+      continue;
+    }
+
+    if (ev.type === "turn/end" || ev.type === "turn/start") {
+      pendingRequests = 0;
+      lastSlot = null;
       continue;
     }
 
@@ -288,6 +311,7 @@ function parseDshSessionLines(lines: Iterable<string>, st: { size: number; mtime
     }
 
     if (ev.type === "assistant/message" || ev.type === "assistant/attempt") {
+      pendingRequests = 0;
       const usage = extractDshEventUsage(ev);
       if (!usage) continue;
       const ts = typeof ev.time === "number" && Number.isFinite(ev.time) ? ev.time : 0;
@@ -353,7 +377,11 @@ function loadDshUsageCache(cachePath: string): DshUsageCache | null {
   try {
     if (!existsSync(cachePath)) return null;
     const parsed = JSON.parse(readFileSync(cachePath, "utf8"));
-    if (parsed && parsed.version === DSH_USAGE_CACHE_VERSION && parsed.perFile) {
+    if (parsed?.version === 2 && parsed.perFile) {
+      for (const file of Object.values(parsed.perFile) as DshUsageCacheFile[]) file.mtimeMs = -1;
+      parsed.version = DSH_USAGE_CACHE_VERSION;
+    }
+    if (parsed?.version === DSH_USAGE_CACHE_VERSION && parsed.perFile && typeof parsed.perFile === "object") {
       return parsed as DshUsageCache;
     }
   } catch {
@@ -416,7 +444,8 @@ export function scanDshUsageIncremental(
 
       try {
         const compressed = readFileSync(logPath);
-        const chunks = options?.decompress ? [options.decompress(compressed)] : decompressDshZstdChunks(compressed);
+        if (compressed.length !== st.size || !compressed.length) continue;
+        const chunks = options?.decompress ? [options.decompress(compressed)] : decompressDshZstdChunks(compressed, true);
         cache.perFile[rel] = parseDshSessionLines(readDshJsonlLines(chunks), st);
         dirty = true;
       } catch {

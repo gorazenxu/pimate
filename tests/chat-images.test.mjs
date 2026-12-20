@@ -296,6 +296,13 @@ test("extractAgyVaultImagePaths and history restoration safely recover AGY vault
   assert.equal(imgs[0].getAttribute("src"), "app://local/999agy对话图片/agy-20261124-1-abc.jpg");
 });
 
+test("AGY image references restore the saved formats and never match a filename prefix", () => {
+  const dir = "999agy对话图片/";
+  const paths = ["image.svg", "sample.tiff", "pic..1.jpg", "frame.PNG"].map(name => dir + name);
+  const refs = [...paths, dir + "truncated.png.md", dir + "img.jpg/not-a-file"].map(path => "@" + path).join("\n");
+  assert.deepEqual(extractAgyVaultImagePaths(refs), paths);
+});
+
 test("Pi collapses failed attempts and retries only the last prompt in its original tab", async () => {
   const sent = [];
   const { v, tab } = view({ engine: "pi", isRunning: () => true,

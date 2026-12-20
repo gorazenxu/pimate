@@ -17,17 +17,21 @@ import {
 import {
   closeSync,
   existsSync,
+  lstatSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "fs";
+import { createHash, randomUUID } from "crypto";
 import { basename, dirname, join, relative } from "path";
 import { homedir } from "os";
 import type PiAgentPlugin from "./main";
+import { piKeyForProvider, readPiAuth } from "./PiAuthFile";
 import { ChatScrollFollower } from "./ChatScrollFollower";
 import type {
   AgyConversationIndexEntry,
@@ -62,6 +66,7 @@ import {
   getAgyOrchestratorExecutorFamilies,
   groupAgyModelsByFamily,
   isAgyFixedEffortModel,
+  isAgyEffortLevel,
   normalizeAgyOrchestratorConfig,
   parseAgyModelEffortSuffix,
   pickAgyTitleModel,
@@ -96,6 +101,7 @@ import {
 import {
   AgyRequestStore,
   getAgyRequestStorePath,
+  type AgyRequestRecord,
 } from "./AgyRequestStore";
 import {
   buildActivityDashboardDataset,
@@ -116,6 +122,7 @@ import {
   getVaultFileIcon,
   getVaultFileTypeLabel,
   isVaultContextFilePath,
+  isVaultContextFolderPath,
 } from "./PimateContextUtils";
 
 export type AgentClient = PiAgentClient | AgyAgentClient;
@@ -160,6 +167,21 @@ const PIMATE_BUILTIN_COMMANDS: readonly PiCommandInfo[] = [
   { name: "stats", description: "Show current session statistics", source: "pimate" },
 ];
 
+function supportsBuiltin(engine: AgentEngine, name: string, args = ""): boolean {
+  if (engine === "pi") return true;
+  if (name === "compact") return engine === "antigravity";
+  if (name === "export") return args.trim().toLowerCase() !== "html";
+  return name === "model" || name === "new" || name === "stats";
+}
+
+function builtinCommandsFor(engine: AgentEngine = "pi"): PiCommandInfo[] {
+  return PIMATE_BUILTIN_COMMANDS
+    .filter(command => supportsBuiltin(engine, command.name))
+    .map(command => engine !== "pi" && command.name === "export"
+      ? { ...command, description: "Export the session as a Markdown note" }
+      : command);
+}
+
 interface ResumeSessionItem {
   path: string;
   label: string;
@@ -178,8 +200,9 @@ interface AgyHistoryBuckets {
 
 interface ResumeSessionPreviewCacheEntry {
   mtimeMs: number;
+  ctimeMs: number;
   size: number;
-  preview: string;
+  preview: string | null;
 }
 
 const SESSION_PREVIEW_MAX_BYTES = 128 * 1024;
@@ -214,6 +237,12 @@ interface ChatTab {
   label: string;
   showNumberOnly?: boolean;
   pendingManualTitle?: string;
+  pendingAutoTitle?: string;
+  titleRequest?: symbol;
+  titleClient?: AgentClient;
+  changingSession?: boolean;
+  restoringKey?: string;
+  statsSeq?: number;
   engine?: AgentEngine;
   client: AgentClient | null;
   isStreaming: boolean;
@@ -250,7 +279,14 @@ interface ChatTab {
   historySnapshot?: { client: AgentClient; sessionFile?: string; sessionId?: string; messages: any[]; total: number; complete: boolean; partialHistory?: boolean };
   isCompacting?: boolean;
   reloadInFlight?: boolean;
-  engineSwitch?: { ready: Promise<AgentClient | null>; pendingSend?: symbol };
+  piCredentialsDirty?: boolean;
+  piHasMessages?: boolean;
+  engineSwitch?: { ready: Promise<AgentClient | null> };
+  pendingSend?: symbol;
+  attachmentReads?: number;
+  savingImages?: boolean;
+  abortInFlight?: boolean;
+  hardSteerInFlight?: boolean;
   sendsInFlight?: number;
   // Composer state belongs to the tab even though the view reuses one visible
   // textarea and context row for the active tab.
@@ -310,8 +346,10 @@ export class PiAgentView extends ItemView {
   private tabStarts = new Map<ChatTab, Promise<void>>();
   private closingTabClients = new Map<AgentClient, { sessionKey?: string; cleanup: Promise<void> }>();
   private deletingAgyConversations = new Set<string>();
+  private deletingPiSessions = new Set<string>();
   private tabTrimPromise?: Promise<void>;
   private retryTabTrim = false;
+  private agyDisablePending = false;
   private viewClosed = false;
   private historyLoadSeq = 0;
   private sessionTabsEl: HTMLElement | null = null;
@@ -338,6 +376,7 @@ export class PiAgentView extends ItemView {
   private topbarTokensValEl: HTMLElement | null = null;
   private topbarTokensTimer: number | null = null;
   private topbarQuotaSeq = 0;
+  private topbarTokensSeq = 0;
   private unsubQuotaCalibrated: (() => void) | null = null;
   private speedStartedAt: number | null = null;
   private speedEstimatedTokens = 0;
@@ -358,8 +397,6 @@ export class PiAgentView extends ItemView {
   // Tab ids for which automatic title generation has already been requested.
   // A title is generated at most once per new tab, while manual titles remain
   // authoritative in settings.sessionTitles.
-  private titleGenRequested = new Set<string>();
-  private pendingAutoTitles = new Map<string, string>();
   private agyTitleGenerationTail: Promise<void> = Promise.resolve();
   private renderedMessages: RenderedMessage[] = [];
   private chatRenderComponents = new Map<HTMLElement, Component>();
@@ -406,13 +443,12 @@ export class PiAgentView extends ItemView {
     createdAt: number;
     buckets: AgyHistoryBuckets;
   } | null = null;
+  private agyHistoryLoad?: { workspacePath: string; task: Promise<AgyHistoryBuckets> };
   private nextTabNumber = 1;
   private contextItems: ContextItem[] = [];
   private isStreaming = false;
   // A hard steer is intentionally different from Pi's native `steer`: it
   // first aborts the current stream, then starts a replacement prompt.
-  private hardSteerInFlight = false;
-  private abortInFlight = false;
   private pendingQueuedMessages: PendingQueuedMessage[] = [];
   private currentAssistantMsg: RenderedMessage | null = null;
   private currentTextBlock: HTMLElement | null = null;
@@ -748,30 +784,14 @@ export class PiAgentView extends ItemView {
         item.setTitle(isZh ? "重置所有会话卡 (1, 2, 3)" : "Reset all session tabs")
             .setIcon("refresh-cw")
             .onClick(() => this.runAsync(async () => {
-              for (const t of this.tabs) {
-                await t.client?.destroy();
-                t.client = null;
-                t.sessionFile = undefined;
-                t.sessionId = undefined;
-                t.restored = false;
-                t.requiresBranchHistoryRpc = false;
-                t.label = "";
-                t.pendingManualTitle = undefined;
+              this.saveActiveComposerState();
+              for (const old of [...this.tabs]) {
+                const tab = this.replaceSessionTab(old);
+                tab.draft = old.draft;
+                tab.contextItems = old.contextItems;
               }
-              if (this.chatContainer) this.clearChatContainer();
-              this.renderedMessages = [];
-              this.renderEmptyState();
-              
               const active = this.activeTab;
-              if (active) {
-                await this.ensureTabClient(active);
-                this.client = active.client;
-                await this.refreshStateDisplay();
-                await this.loadAvailableCommands();
-              }
-              this.renderTabs();
-              this.updateButtons();
-              await this.persistSessionTabs();
+              if (active) await this.connectFreshTab(active);
               new Notice(isZh ? "所有会话卡均已重置" : "All session tabs reset");
             }));
       });
@@ -784,6 +804,7 @@ export class PiAgentView extends ItemView {
     forkBtn.onclick = () => this.runAsync(() => this.newSession());
     // 分支按钮右键：分支或克隆
     forkBtn.addEventListener("contextmenu", (e) => {
+      if (this.activeTab?.engine !== "pi") return;
       e.preventDefault();
       e.stopPropagation();
       const menu = new Menu();
@@ -868,6 +889,8 @@ export class PiAgentView extends ItemView {
     this.messageNavEl = navEl;
 
     this.inputEl.addEventListener("keydown", (e: KeyboardEvent) => {
+      // IME confirmation and Shift+Enter belong to the textarea, even with a popup open.
+      if (e.isComposing || e.keyCode === 229 || (e.key === "Enter" && e.shiftKey)) return;
       // 1. Mention autocomplete key intercepts
       if (this.mentionDropdown && this.filteredMentionFiles.length > 0) {
         if (e.key === "ArrowDown") {
@@ -1157,10 +1180,25 @@ export class PiAgentView extends ItemView {
     this.tabs = [];
     // 有历史缓存时按历史缓存的卡片数还原（保持关闭某些卡片后的数量），初次无缓存时直接满额开满 maxTabs 个
     const count = persisted.length > 0 ? Math.min(persisted.length, maxTabs) : maxTabs;
+    let savedIndex = this.plugin.settings.activeTabIndex;
+    if (!Number.isInteger(savedIndex) || savedIndex < 0 || savedIndex >= persisted.length) {
+      const file = this.plugin.settings.activeSessionFile;
+      savedIndex = file ? persisted.findIndex(item => item.sessionFile &&
+        this.workspacePathKey(item.sessionFile) === this.workspacePathKey(file)) : -1;
+    }
+    // A reduced limit can leave busy tabs open until the view closes. Keep
+    // the active conversation even when it is beyond the new limit.
+    const restored = persisted.slice(0, count);
+    if (savedIndex >= count) {
+      restored[count - 1] = persisted[savedIndex];
+      savedIndex = count - 1;
+    }
 
     for (let i = 1; i <= count; i++) {
-      const pTab = persisted[i - 1];
-      const engine = this.preferredEngine(pTab?.engine);
+      const saved = restored[i - 1];
+      const engine = this.preferredEngine(saved?.engine ?? (saved?.sessionFile ? "pi" : undefined));
+      // Disabled/invalid engines cannot share a native conversation or model with Pi.
+      const pTab = saved?.engine && saved.engine !== engine ? undefined : saved;
       this.tabs.push({
         id: `tab-static-${i}`,
         label: pTab?.label === String(i) ? "" : (pTab?.label || ""),
@@ -1189,21 +1227,13 @@ export class PiAgentView extends ItemView {
           : undefined,
         sessionFile: pTab?.sessionFile,
         sessionId: pTab?.sessionId,
+        piHasMessages: engine === "pi" ? pTab?.piHasMessages : undefined,
         restored: !!pTab?.sessionFile || !!pTab?.sessionId,
         requiresBranchHistoryRpc: false,
       });
     }
 
-    const savedIndex = this.plugin.settings.activeTabIndex;
-    let active = (typeof savedIndex === "number" && savedIndex >= 0 && savedIndex < this.tabs.length)
-      ? this.tabs[savedIndex]
-      : undefined;
-    if (!active && this.plugin.settings.activeSessionFile) {
-      active = this.tabs.find((tab) => tab.sessionFile?.toLowerCase() === this.plugin.settings.activeSessionFile?.toLowerCase());
-    }
-    if (!active) {
-      active = this.tabs[0];
-    }
+    const active = this.tabs[savedIndex] ?? this.tabs[0];
     this.activeTabId = active?.id || null;
     this.renderTabs();
     if (active) await this.switchToTab(active.id);
@@ -1398,49 +1428,17 @@ export class PiAgentView extends ItemView {
         tab.engine !== engine || tab.sessionFile !== sessionFile ||
         tab.sessionId !== sessionId || tab.client !== client) return;
 
+    this.cancelAutoTitle(tab);
     tab.pendingManualTitle = title;
     await this.persistAutoSessionTitle(tab, title);
     if (this.isHistoryOpen) await this.renderHistoryPanel();
   }
 
-  private async resetTabSession(tab: ChatTab): Promise<void> {
-    const isZh = this.plugin.settings.language === "zh";
-    if (tab.isStreaming) {
-      new Notice(isZh ? "该会话正在流式传输，请先停止" : "Streaming active, please stop first");
-      return;
-    }
-    await tab.client?.destroy();
-    tab.client = null;
-    tab.sessionFile = undefined;
-    tab.sessionId = undefined;
-    tab.restored = false;
-    tab.activityNotice = undefined;
-    tab.pendingManualTitle = undefined;
-    tab.requiresBranchHistoryRpc = false;
-    tab.label = "";
-    
-    if (tab.id === this.activeTabId) {
-      if (this.chatContainer) this.clearChatContainer();
-      this.renderedMessages = [];
-      this.pendingQueuedMessages = [];
-      this.renderEmptyState();
-      await this.ensureTabClient(tab);
-      this.client = tab.client;
-      await this.refreshStateDisplay();
-      await this.loadAvailableCommands();
-    }
-    this.renderTabs();
-    this.updateButtons();
-    await this.persistSessionTabs();
-    new Notice(isZh ? `会话卡 ${tab.label} 已重置` : `Session tab ${tab.label} reset`);
-  }
-
-  private async switchToTab(tabId: string): Promise<void> {
+  private async switchToTab(tabId: string, preparedClient?: AgentClient): Promise<void> {
     const tab = this.tabs.find((item) => item.id === tabId);
     if (!tab) return;
     this.closeModelPopup();
     this.closeEffortPopup();
-    const previousTab = this.activeTab;
     this.saveActiveComposerState();
     const switchSeq = ++this.tabSwitchSeq;
     this.activeTabId = tab.id;
@@ -1453,17 +1451,30 @@ export class PiAgentView extends ItemView {
     this.forkMessagesByEntryId.clear();
     this.forkScopeVersion++;
     this.pendingQueuedMessages = [];
-    this.availableCommands = [...PIMATE_BUILTIN_COMMANDS];
+    this.availableCommands = builtinCommandsFor(tab.engine);
     this.commandCatalogClient = null;
     this.isStreaming = tab.isStreaming;
     this.renderTabs(true);
     this.showPendingExtensionRequest();
     this.resetTabTranscriptView();
+    this.updateContextMeter(null, "Context usage");
+    if (tab.changingSession) {
+      this.setStatus(this.plugin.settings.language === "zh" ? "正在切换会话…" : "Switching sessions…", "thinking");
+      this.updateButtons();
+      return; // The operation will refresh this tab if it is still selected.
+    }
+    // Validate workspace ownership before reading or showing a cached transcript.
+    const previewId = tab.sessionId;
+    const previewFile = tab.sessionFile;
+    const workspace = tab.engine === "antigravity" && previewId
+      ? this.getAgyConversationWorkspaceStatus(previewId) : undefined;
+    const allowPreview = workspace !== "foreign" && workspace !== "missing";
     // Show an already-running tab snapshot before waiting for preference/state RPCs.
     const cachedClient = tab.client;
     const snapshot = tab.historySnapshot;
-    const canShowSnapshot = (!tab.engine || tab.engine === "pi" || tab.engine === "antigravity") && !tab.isStreaming &&
-      !!cachedClient?.isRunning() && snapshot?.client === cachedClient &&
+    const canShowSnapshot = allowPreview && (!tab.engine || tab.engine === "pi" || tab.engine === "antigravity") && !tab.isStreaming &&
+      !!cachedClient && (cachedClient.engine === "antigravity" || cachedClient.isRunning()) &&
+      snapshot?.client === cachedClient &&
       snapshot.sessionFile === tab.sessionFile && snapshot.sessionId === tab.sessionId &&
       (!tab.sessionFile || this.isSessionFileInCurrentWorkspace(tab.sessionFile));
     if (canShowSnapshot && snapshot) {
@@ -1480,7 +1491,7 @@ export class PiAgentView extends ItemView {
     }
     let showedLocalPreview = false;
     let agyLocalPreview: ReturnType<typeof AgyAgentClient.readTranscriptSnapshot> | null = null;
-    if (!canShowSnapshot && !tab.isStreaming) {
+    if (allowPreview && !canShowSnapshot && !tab.isStreaming) {
       const limit = this.plugin.settings.maxHistoryDisplay;
       if (tab.engine === "antigravity" && tab.sessionId) {
         const preview = AgyAgentClient.readTranscriptSnapshot(
@@ -1501,7 +1512,7 @@ export class PiAgentView extends ItemView {
       } else if (
         (!tab.engine || tab.engine === "pi") &&
         tab.sessionFile &&
-        this.isSessionFileInCurrentWorkspace(tab.sessionFile)
+        this.isSessionFileInCurrentWorkspace(tab.sessionFile, tab.piHasMessages === true, tab.sessionId)
       ) {
         const preview = this.readLastMessagesFromFile(
           tab.sessionFile,
@@ -1518,21 +1529,16 @@ export class PiAgentView extends ItemView {
         }
       }
     }
-    await this.ensureTabClient(tab);
-    if (this.tabSwitchSeq !== switchSeq || this.activeTab !== tab) return;
+    if (!preparedClient || preparedClient !== tab.client) await this.ensureTabClient(tab);
+    if (this.viewClosed || this.tabSwitchSeq !== switchSeq || this.activeTab !== tab) return;
 
     const client = tab.client;
     this.client = client;
-    if ((canShowSnapshot || showedLocalPreview) && client !== cachedClient && !showedLocalPreview) {
-      this.resetActiveRenderState();
-      this.clearChatContainer();
-      this.renderedMessages = [];
-      this.activeBranchHistory = null;
-      this.historyShownCount = 0;
-      this.historyTotalCount = 0;
-      this.historyHasMoreRemote = false;
-      this.historyBannerEl = null;
-      this.renderEmptyState();
+    const previewChanged = tab.engine === "antigravity" ? tab.sessionId !== previewId : tab.sessionFile !== previewFile;
+    if ((canShowSnapshot && client !== cachedClient) || ((canShowSnapshot || showedLocalPreview) && previewChanged)) {
+      this.resetTabTranscriptView();
+      agyLocalPreview = null;
+      showedLocalPreview = false;
     }
     if (!client) {
       this.updateButtons();
@@ -1552,9 +1558,7 @@ export class PiAgentView extends ItemView {
       // AGY clients stay alive with their tabs. Check transcript stat before
       // discarding the cached snapshot so unchanged tabs switch instantaneously.
       const agyStale = (client as AgyAgentClient).invalidateHistoryCacheIfStale();
-      if (canShowSnapshot && client === cachedClient && !agyStale && previousTab !== tab) {
-        skipAgyReload = true;
-      } else if (canShowSnapshot && client === cachedClient && !agyStale) {
+      if (canShowSnapshot && !previewChanged && client === cachedClient && !agyStale) {
         skipAgyReload = true;
       } else if (showedLocalPreview && agyLocalPreview && !agyStale) {
         tab.historySnapshot = {
@@ -1594,7 +1598,7 @@ export class PiAgentView extends ItemView {
     this.renderActiveTabSpeed();
     this.renderActiveTabModelAndEffort();
     this.updateButtons();
-    void this.persistSessionTabs();
+    this.runAsync(() => this.persistSessionTabs());
   }
 
   private resetTabTranscriptView(): void {
@@ -1635,6 +1639,11 @@ export class PiAgentView extends ItemView {
   }
 
   private detachTabClient(tab: ChatTab, notifyFailure: boolean): void {
+    this.cancelAutoTitle(tab);
+    this.tabStarts.delete(tab);
+    tab.engineSwitch = undefined;
+    tab.pendingSend = undefined;
+    tab.piCredentialsDirty = false;
     const client = tab.client;
     if (!client) return;
     tab.client = null;
@@ -1658,13 +1667,28 @@ export class PiAgentView extends ItemView {
     this.closingTabClients.set(client, { sessionKey, cleanup });
   }
 
-  private isSessionFileInCurrentWorkspace(sessionFile: string): boolean {
+  private isSessionFileInCurrentWorkspace(sessionFile: string, mustExist = false, expectedId?: string): boolean {
     if (!sessionFile) return false;
     const vaultPath = (this.app.vault.adapter as any).getBasePath?.() || "";
-    if (!vaultPath) return true;
-    const encodedDirName = this.encodeWorkspacePath(vaultPath).toLowerCase();
-    const pathLower = sessionFile.toLowerCase().replace(/\\/g, "/");
-    return pathLower.includes(`/sessions/${encodedDirName}/`);
+    if (!vaultPath) return !mustExist || existsSync(sessionFile);
+    const expected = this.workspacePathKey(this.encodeWorkspacePath(vaultPath));
+    const file = this.workspacePathKey(sessionFile);
+    if (!file.endsWith(".jsonl") || !file.slice(0, file.lastIndexOf("/")).endsWith('/sessions/' + expected)) return false;
+    try {
+      const fileStat = lstatSync(sessionFile);
+      if (!fileStat.isFile() || (mustExist && !fileStat.size)) return false;
+      // Recheck the header even if the list preview was cached. Different
+      // vaults can map to the same Pi folder ("/one-two" and "/one/two").
+      return this.readSessionPreview(sessionFile, vaultPath, true, expectedId) !== null;
+    } catch (error) {
+      // A new Pi session can have a path before the first turn is persisted.
+      return !mustExist && (error as NodeJS.ErrnoException).code === "ENOENT";
+    }
+  }
+
+  private workspacePathKey(path: string): string {
+    const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "").normalize("NFC");
+    return process.platform === "win32" || process.platform === "darwin" ? normalized.toLowerCase() : normalized;
   }
 
   private async ensureTabClient(
@@ -1696,46 +1720,41 @@ export class PiAgentView extends ItemView {
     const startup = this.tabStarts.get(tab);
     const ownsStartup = () => !this.viewClosed && this.tabs.includes(tab) && this.tabStarts.get(tab) === startup;
     if (!ownsStartup()) return;
-    if (tab.engine === "antigravity" && tab.sessionId) {
-      const conversationId = tab.sessionId.trim();
-      const workspaceStatus = this.getAgyConversationWorkspaceStatus(conversationId);
-      if (workspaceStatus === "foreign" || workspaceStatus === "missing") {
-        const reason = workspaceStatus === "foreign"
-          ? "another workspace"
-          : "no longer exists";
-        console.warn(
-          `[pimate] Unbinding AGY conversation ${conversationId}: ${reason}.`
-        );
-        const staleClient = tab.client;
-        if (staleClient) {
-          await staleClient.destroy().catch(() => undefined);
-          if (!ownsStartup()) return;
-          if (tab.client === staleClient) tab.client = null;
-          if (this.client === staleClient) this.client = null;
-        }
-        // Keep the AGY transcript and Pimate title metadata. Only remove the
-        // tab's runtime binding so the next client starts a new conversation
-        // in the current Vault.
-        tab.sessionId = undefined;
-        tab.restored = false;
-      }
-    }
-
-    if (tab.sessionFile && !this.isSessionFileInCurrentWorkspace(tab.sessionFile)) {
-      console.log(`[pi-agent] SessionFile ${tab.sessionFile} belongs to another workspace, unbinding to start fresh.`);
+    const agyWorkspace = tab.engine === "antigravity" && tab.sessionId
+      ? this.getAgyConversationWorkspaceStatus(tab.sessionId.trim()) : undefined;
+    if (agyWorkspace === "foreign" || agyWorkspace === "missing" ||
+        (tab.sessionFile && !this.isSessionFileInCurrentWorkspace(tab.sessionFile))) {
+      // Never reuse a live process or cached messages from a different vault.
+      // Remove the binding only, leaving the native history untouched.
+      const stale = tab.client;
+      tab.client = null;
+      if (this.client === stale) this.client = null;
+      this.clearPreviousSessionState(tab);
+      tab.label = "";
       tab.sessionFile = undefined;
       tab.sessionId = undefined;
       tab.restored = false;
-      tab.requiresBranchHistoryRpc = false;
+      if (stale) {
+        this.clearExtensionRequests(tab, stale);
+        await stale.destroy().catch(() => undefined);
+        if (!ownsStartup() || tab.client) return;
+      }
     }
 
-    if (tab.client?.isRunning()) {
-      await this.applyTabRuntimePreferences(tab);
-      return;
+    // A tab switch only changes visibility. The existing process owns the
+    // model and effort, and an idle AGY client also owns pending retries.
+    if (tab.client && (tab.client.isRunning() || tab.client.engine === "antigravity")) return;
+    if (tab.client) {
+      const stale = tab.client;
+      tab.client = null;
+      if (this.client === stale) this.client = null;
+      await stale.destroy().catch(() => undefined);
+      if (!ownsStartup() || tab.client) return;
     }
 
     if (this.viewClosed || !this.tabs.includes(tab)) return;
     const client = this.createClient(tab);
+    if (client.engine === "pi") tab.piCredentialsDirty = false;
     tab.client = client;
     const ownsClient = () => !this.viewClosed && this.tabs.includes(tab) && tab.client === client;
 
@@ -1755,7 +1774,12 @@ export class PiAgentView extends ItemView {
       if (event.type === "agent_settled" || event.type === "queue_update" || event.type === "compaction_end") {
         this.scheduleTabTrim();
       }
-      if (this.activeTabId !== tab.id) return;
+      if (this.activeTabId !== tab.id) {
+        if (event.type === "message_start" && (event.message as PiHistoryMessage)?.role === "user") {
+          tab.pendingUserImages = [];
+        }
+        return;
+      }
       this.handleEvent(event, tab);
     });
 
@@ -1792,7 +1816,14 @@ export class PiAgentView extends ItemView {
         tab.sessionId = (client as AgyAgentClient).getConversationId() || tab.sessionId;
       } else if (client instanceof DshAgentClient) {
         tab.sessionId = client.getConversationId();
-      } else if (tab.sessionFile) {
+      } else if (tab.sessionFile || tab.piHasMessages) {
+        // Pi can create a fresh conversation at a missing path. Only an
+        // unused tab may start without the original file on disk.
+        if (!tab.sessionFile || !this.isSessionFileInCurrentWorkspace(tab.sessionFile, tab.piHasMessages === true, tab.sessionId)) {
+          throw new Error(this.plugin.settings.language === "zh"
+            ? "无法确认原 Pi 会话，输入已保留。请从历史记录恢复或新建会话。"
+            : "Cannot verify the original Pi session. Draft kept. Restore from history or start a new session.");
+        }
         const result = await client.switchSession(tab.sessionFile);
         if (!ownsClient()) return;
         if (!result.success || (result.data as any)?.cancelled) {
@@ -1806,8 +1837,9 @@ export class PiAgentView extends ItemView {
         return;
       }
       if (ownsClient() && this.activeTabId === tab.id) {
+        this.client = client;
         this.setStatus("Ready", "ok");
-        void this.loadAvailableCommands();
+        void this.loadAvailableCommands(client);
       }
     } catch (err) {
       if (ownsClient() && this.activeTabId === tab.id) {
@@ -1817,9 +1849,10 @@ export class PiAgentView extends ItemView {
           "error"
         );
       }
-      await client.destroy().catch(() => undefined);
       if (tab.client === client) tab.client = null;
       if (this.client === client) this.client = null;
+      this.clearExtensionRequests(tab, client);
+      await client.destroy().catch(() => undefined);
       throw err;
     }
   }
@@ -1831,6 +1864,9 @@ export class PiAgentView extends ItemView {
       adapter instanceof FileSystemAdapter ? adapter.getBasePath() : undefined;
 
     const engine = this.preferredEngine(tab?.engine);
+    if (tab?.engine === "antigravity" && engine !== tab.engine) {
+      throw new Error("Antigravity is disabled");
+    }
     if (engine === "dsh") {
       return new DshAgentClient({ cliPath: settings.dshPath, cwd: vaultBasePath || "", sessionId: tab?.sessionId });
     }
@@ -1859,11 +1895,7 @@ export class PiAgentView extends ItemView {
       provider,
       modelId,
       thinkingLevel,
-      // 优先用当前 provider 在 auth.json 里的 key（面板"凭证配置区"填的），
-      // 否则回退到全局 settings.apiKey。PiAgentClient 会按 provider 把它
-      // 注入对应环境变量（如 ZAI_API_KEY），让 pi 后端 models.json 的
-      // "$XXX_API_KEY" 能解析成功。
-      apiKey: this.readProviderApiKey(provider) || settings.apiKey,
+      apiKey: this.readProviderApiKey(provider),
       cwd: vaultBasePath,
       noSession: false,
       extensionPaths: this.plugin.piReloadBridgePath
@@ -1872,52 +1904,81 @@ export class PiAgentView extends ItemView {
     });
   }
 
-  // 按当前 provider 从 ~/.pi/agent/auth.json 读取 API Key。
-  // 与 PiAgentSettings.readApiKey 同源（面板"凭证配置区"写入的就是这里）。
-  // OAuth 类型（如 openai-codex）不返回 key —— pi 后端自行用 auth.json 的 OAuth token。
   private readProviderApiKey(provider: string): string {
-    try {
-      const filePath = join(homedir(), ".pi", "agent", "auth.json");
-      if (!existsSync(filePath)) return "";
-      const data = JSON.parse(readFileSync(filePath, "utf-8"));
-      const item = data?.[provider];
-      if (item && item.type === "api_key" && typeof item.key === "string") {
-        const trimmed = item.key.trim();
-        // Keep !command credentials in auth.json for Pi itself to execute;
-        // injecting "!..." into process.env would override it as a literal string.
-        return trimmed.startsWith("!") ? "" : trimmed;
-      }
-      return "";
-    } catch (e) {
-      console.warn("[pimate] readProviderApiKey failed:", e);
-      return "";
-    }
+    const data = readPiAuth(join(homedir(), ".pi", "agent", "auth.json"));
+    return piKeyForProvider(data, provider, this.plugin.settings);
   }
 
   /**
    * Refresh cached credentials and restart Pi clients without touching AGY tabs.
    */
   public async restartPiClients(): Promise<void> {
-    const settings = this.plugin.settings;
-    for (const tab of [...this.tabs]) {
-      const effectiveEngine = tab.engine || settings.defaultEngine;
-      if (effectiveEngine === "antigravity" || !tab.client || tab.client.engine !== "pi") {
-        continue;
-      }
-      const piClient = tab.client as PiAgentClient;
-      const provider = tab.modelProvider || settings.provider || "";
-      const nextKey = this.readProviderApiKey(provider) || settings.apiKey;
-      piClient.setApiKey(nextKey);
-      if (piClient.isRunning()) {
-        await piClient.restart();
-        if (this.activeTab === tab) {
-          await this.refreshStateDisplay();
+    this.piModelsCache = null;
+    const tabs = this.tabs.filter(tab => tab.client?.engine === "pi");
+    for (const tab of tabs) tab.piCredentialsDirty = true;
+    // An in-progress turn can finish with its original process. Refresh it
+    // before the next idle send, instead of aborting it from the settings UI.
+    let failure: unknown;
+    for (const tab of tabs) {
+      try { await this.refreshPiCredentials(tab); }
+      catch (error) { failure ??= error; }
+    }
+    if (failure) throw failure;
+  }
+
+  private async refreshPiCredentials(tab: ChatTab): Promise<boolean> {
+    const client = tab.client;
+    if (!tab.piCredentialsDirty || client?.engine !== "pi") return true;
+    if (this.viewClosed || !this.tabs.includes(tab) || this.tabStarts.has(tab) ||
+        tab.changingSession || tab.sendsInFlight || tab.isStreaming || tab.queueCount ||
+        tab.reloadInFlight || tab.isCompacting || tab.engineSwitch || tab.hardSteerInFlight ||
+        tab.abortInFlight || tab.pendingUIRequests?.length) return false;
+
+    tab.reloadInFlight = true;
+    tab.piCredentialsDirty = false;
+    try {
+      if (client.isRunning()) {
+        const result = await client.getState(5_000);
+        if (this.viewClosed || tab.client !== client || !this.tabs.includes(tab)) return false;
+        const state = result.data;
+        if (!result.success || !state || state.isStreaming !== false || state.isCompacting ||
+            state.pendingMessageCount || tab.isStreaming || tab.queueCount) {
+          tab.piCredentialsDirty = true;
+          return false;
         }
-      } else {
-        await piClient.destroy().catch(() => undefined);
-        if (tab.client === piClient) tab.client = null;
-        if (this.client === piClient) this.client = null;
+        const saved = state.sessionFile && existsSync(state.sessionFile) &&
+          this.isSessionFileInCurrentWorkspace(state.sessionFile, true, state.sessionId) ? state.sessionFile : undefined;
+        if (!saved && state.messageCount !== 0) {
+          tab.piCredentialsDirty = true;
+          new Notice(this.plugin.settings.language === "zh"
+            ? "当前会话尚无法确认可恢复，已保留原 Pi 进程。" : "Pi was kept running because its session could not be verified.");
+          return false;
+        }
+        this.applyAuthoritativePiState(tab, state);
+        tab.sessionFile = saved;
       }
+      await client.destroy();
+      if (this.viewClosed || tab.client !== client || !this.tabs.includes(tab)) return false;
+      tab.client = null;
+      tab.historySnapshot = undefined;
+      if (this.client === client) this.client = null;
+      await this.ensureTabClient(tab, { requireSessionRestore: true });
+      const replacement = (tab as ChatTab).client;
+      if (!replacement || this.viewClosed || !this.tabs.includes(tab)) return false;
+      if (this.activeTab === tab) {
+        this.client = replacement;
+        this.commandCatalogClient = null;
+        void this.loadAvailableCommands(replacement);
+        void this.refreshStateDisplay(tab, replacement);
+      }
+      await this.persistSessionTabs();
+      return !tab.piCredentialsDirty;
+    } catch (error) {
+      if (tab.client === client) tab.piCredentialsDirty = true;
+      throw error;
+    } finally {
+      tab.reloadInFlight = false;
+      this.scheduleTabTrim();
     }
   }
 
@@ -1928,7 +1989,7 @@ export class PiAgentView extends ItemView {
   public async handleAgyAccountSwitched(): Promise<void> {
     if (this.viewClosed) return;
     this.agyModelsCache = null;
-    this.agyHistoryCache = null;
+    this.invalidateAgyHistoryCache();
     const activeEngine = this.activeTab?.engine || this.plugin.settings.defaultEngine || "pi";
     if (activeEngine === "antigravity") {
       this.closeModelPopup();
@@ -1958,7 +2019,9 @@ export class PiAgentView extends ItemView {
   private async applyTabRuntimePreferences(tab: ChatTab): Promise<void> {
     const client = tab.client;
     if (!client) return;
-    if (client.engine === "dsh") {
+    // DSH restores its native choice. AGY has already resolved the requested
+    // variant at startup, including any fallback for a retired model.
+    if (client.engine !== "pi") {
       await this.syncTabStateFromPi(tab);
       return;
     }
@@ -1967,39 +2030,60 @@ export class PiAgentView extends ItemView {
         await client.setModel(tab.modelProvider, tab.modelId);
       }
       if (tab.client !== client) return;
-      const skipAgyEffortOverride =
-        client.engine === "antigravity" &&
-        !!tab.modelId &&
-        (isAgyFixedEffortModel(tab.modelId) || !!parseAgyModelEffortSuffix(tab.modelId));
-      if (!skipAgyEffortOverride && typeof tab.thinkingLevel === "string" && tab.thinkingLevel) {
-        await client.setThinkingLevel(tab.thinkingLevel);
-      }
+      if (tab.thinkingLevel) await client.setThinkingLevel(tab.thinkingLevel);
     } catch (err) {
       console.warn("[pimate] failed to apply tab runtime preferences", err);
-    } finally {
-      // Pull authoritative state so any clamp by Pi overrides the
-      // persisted preference value (e.g. `xhigh` was saved but the
-      // resumed model only supports `high`).
-      if (tab.client === client) await this.syncTabStateFromPi(tab);
     }
+    if (tab.client !== client) return;
+    // Reuse the state read for model/effort reconciliation. Pi can report a
+    // successful switch to a newly created session at the original path.
+    const verifyRestore = tab.piHasMessages === true && !!tab.sessionFile;
+    const synced = await this.syncTabStateFromPi(tab, verifyRestore);
+    if (verifyRestore && !synced && tab.client === client) {
+      throw new Error(this.plugin.settings.language === "zh"
+        ? "Pi 未确认恢复到原会话，消息未发送。"
+        : "Pi did not confirm the original conversation. Message not sent.");
+    }
+  }
+
+  private async reconnectDshForPreference(tab: ChatTab): Promise<void> {
+    const dead = tab.client;
+    if (dead) {
+      tab.client = null;
+      if (this.client === dead) this.client = null;
+      await dead.destroy().catch(() => undefined);
+    }
+    if (this.viewClosed || this.activeTab !== tab || tab.changingSession) return;
+    await this.ensureTabClient(tab, { requireSessionRestore: true });
+    if (this.viewClosed || this.activeTab !== tab || tab.changingSession) return;
+    if (!tab.client?.isRunning()) throw new Error("DSH session did not start");
+    this.client = tab.client;
   }
 
   private async updateActiveTabModel(provider: string, modelId: string): Promise<void> {
     const tab = this.activeTab;
-    if (!tab?.client || (tab.engine !== "antigravity" && !tab.client.isRunning())) {
+    if (!tab || this.viewClosed || tab.changingSession) return;
+    const startup = this.tabStarts.get(tab);
+    if (startup) await startup;
+    if (this.viewClosed || this.activeTab !== tab || tab.changingSession) return;
+    if (tab.engine === "dsh" && !tab.client?.isRunning()) {
+      await this.reconnectDshForPreference(tab);
+      if (this.viewClosed || this.activeTab !== tab || tab.changingSession) return;
+    }
+    const client = tab.client;
+    if (!client || (tab.engine !== "antigravity" && !client.isRunning())) {
       // A failed Pi process cannot accept set_model. Save the user's explicit
       // selection for this tab so a subsequent tab switch can restart it,
       // without discarding its session or silently choosing another model.
-      if (tab?.client) {
-        const deadClient = tab.client;
+      if (client) {
         tab.client = null;
-        if (this.client === deadClient) this.client = null;
-        await deadClient.destroy().catch(() => undefined);
+        if (this.client === client) this.client = null;
+        await client.destroy().catch(() => undefined);
+        if (this.viewClosed || this.activeTab !== tab || tab.client || tab.changingSession) return;
       }
-      if (tab) {
-        tab.modelProvider = provider;
-        tab.modelId = modelId;
-      }
+      tab.modelProvider = provider;
+      tab.modelId = modelId;
+      tab.piModelMeta = null;
       if (tab?.engine === "antigravity") {
         const clamped = clampAgyEffortForModel(
           modelId,
@@ -2017,10 +2101,10 @@ export class PiAgentView extends ItemView {
         this.plugin.settings.provider = provider;
         this.plugin.settings.modelId = modelId;
       }
-      await this.plugin.saveSettings();
       await this.persistSessionTabs();
+      if (this.viewClosed || this.activeTab !== tab) return;
       this.renderActiveTabModelAndEffort();
-      if (tab && !tab.client) {
+      if (!tab.client) {
         if (tab.engine === "antigravity") {
           await this.ensureTabClient(tab, { requireSessionRestore: true });
           const recoveredClient = (tab as ChatTab).client;
@@ -2041,7 +2125,8 @@ export class PiAgentView extends ItemView {
 
     let response;
     try {
-      response = await tab.client.setModel(provider, modelId);
+      response = await client.setModel(provider, modelId);
+      if (this.viewClosed || !this.tabs.includes(tab) || tab.client !== client || tab.changingSession) return;
     } catch (err) {
       console.error("[pimate] setModel failed", err);
       throw err;
@@ -2092,50 +2177,46 @@ export class PiAgentView extends ItemView {
       return;
     }
 
+    if (!tab || this.viewClosed || tab.changingSession || tab.engine !== "antigravity") return;
     const normalized = normalizeAgyOrchestratorConfig(nextConfig);
-    if (tab?.client instanceof AgyAgentClient) {
-      const resp = await tab.client.setOrchestratorConfig(normalized);
+    const client = tab.client;
+    if (client instanceof AgyAgentClient) {
+      const resp = await client.setOrchestratorConfig(normalized);
+      if (this.viewClosed || !this.tabs.includes(tab) || tab.client !== client || tab.changingSession) return;
       if (!resp.success) {
         new Notice(resp.error || "Failed to update Orchestrator settings");
         return;
       }
     }
 
-    if (tab) {
-      tab.agyOrchestrator = normalized;
-    }
+    tab.agyOrchestrator = normalized;
+    if (this.activeTab !== tab) return this.persistSessionTabs();
     this.plugin.settings.agyOrchestratorPlannerEffort = normalized.plannerEffort || "";
     this.plugin.settings.agyOrchestratorExecutorModel = normalized.executorModel || "";
     this.plugin.settings.agyOrchestratorExecutorEffort = normalized.executorEffort || "";
-    await this.plugin.saveSettings();
     await this.persistSessionTabs();
     this.renderActiveTabModelAndEffort();
   }
 
   private async updateActiveTabThinkingLevel(level: string): Promise<void> {
     const tab = this.activeTab;
-    if (tab?.engine === "dsh" && (!tab.client || !tab.client.isRunning())) {
-      if (tab.client) {
-        const deadClient = tab.client;
-        tab.client = null;
-        if (this.client === deadClient) this.client = null;
-        await deadClient.destroy().catch(() => undefined);
-      }
-      await this.ensureTabClient(tab, { requireSessionRestore: true });
-      const recoveredClient = (tab as ChatTab).client;
-      if (this.activeTab !== tab || !recoveredClient?.isRunning()) {
-        throw new Error("DSH session did not start");
-      }
-      this.client = recoveredClient;
-    } else if (!tab?.client || (tab.engine !== "antigravity" && !tab.client.isRunning())) {
+    if (!tab || this.viewClosed || tab.changingSession) return;
+    const startup = this.tabStarts.get(tab);
+    if (startup) await startup;
+    if (this.viewClosed || this.activeTab !== tab || tab.changingSession) return;
+    if (tab.engine === "dsh" && !tab.client?.isRunning()) {
+      await this.reconnectDshForPreference(tab);
+      if (this.viewClosed || this.activeTab !== tab || tab.changingSession) return;
+    } else if (!tab.client || (tab.engine !== "antigravity" && !tab.client.isRunning())) {
       const hadDeadClient = Boolean(tab?.client);
       if (tab?.client) {
         const deadClient = tab.client;
         tab.client = null;
         if (this.client === deadClient) this.client = null;
         await deadClient.destroy().catch(() => undefined);
+        if (this.viewClosed || this.activeTab !== tab || tab.client || tab.changingSession) return;
       }
-      if (tab?.engine === "antigravity") {
+      if (tab.engine === "antigravity") {
         const clamped = clampAgyEffortForModel(
           tab.modelId || this.plugin.settings.agyModel || DEFAULT_AGY_MODEL_ID,
           level,
@@ -2152,8 +2233,8 @@ export class PiAgentView extends ItemView {
       } else if (tab) {
         tab.thinkingLevel = level;
       }
-      await this.plugin.saveSettings();
       await this.persistSessionTabs();
+      if (this.viewClosed || this.activeTab !== tab) return;
       this.renderActiveTabModelAndEffort();
       if (hadDeadClient && tab && tab.engine !== "antigravity") {
         this.setStatus(
@@ -2174,6 +2255,7 @@ export class PiAgentView extends ItemView {
     let response;
     try {
       response = await activeClient.setThinkingLevel(level);
+      if (this.viewClosed || !this.tabs.includes(tab) || tab.client !== activeClient || tab.changingSession) return;
     } catch (err) {
       console.error("[pimate] setThinkingLevel failed", err);
       throw err;
@@ -2184,13 +2266,7 @@ export class PiAgentView extends ItemView {
 
     // Pi/AGY may clamp or adjust suffixed model IDs; let getState() be authoritative.
     await this.syncTabStateFromPi(tab);
-    if (tab.engine === "antigravity") {
-      if (tab.modelId) this.plugin.settings.agyModel = tab.modelId;
-      if (tab.thinkingLevel) this.plugin.settings.agyEffort = tab.thinkingLevel as any;
-      await this.plugin.saveSettings();
-      await this.persistSessionTabs();
-    }
-    this.renderActiveTabModelAndEffort();
+    if (this.isCurrentTabClient(tab, activeClient)) this.renderActiveTabModelAndEffort();
   }
 
   // ─── Pi authoritative state sync ───────────────────────────────────────────
@@ -2219,7 +2295,7 @@ export class PiAgentView extends ItemView {
     return null;
   }
 
-  private async syncTabStateFromPi(tab: ChatTab): Promise<boolean> {
+  private async syncTabStateFromPi(tab: ChatTab, verifyRestore = false): Promise<boolean> {
     if (!tab.client) return false;
     const client = tab.client;
     const seq = (tab.syncSeq ?? 0) + 1;
@@ -2237,6 +2313,9 @@ export class PiAgentView extends ItemView {
     if (tab.syncSeq !== seq) return false;
     if (tab.client !== client) return false;
     if (!response?.success || !response.data) return false;
+    if (verifyRestore && (!response.data.sessionFile ||
+        this.workspacePathKey(response.data.sessionFile) !== this.workspacePathKey(tab.sessionFile ?? "") ||
+        (tab.sessionId && response.data.sessionId !== tab.sessionId))) return false;
 
     this.applyAuthoritativePiState(tab, response.data);
     return true;
@@ -2249,6 +2328,8 @@ export class PiAgentView extends ItemView {
     const previousProvider = tab.modelProvider;
     const previousModelId = tab.modelId;
     const previousLevel = tab.thinkingLevel;
+    const previousFile = tab.sessionFile;
+    const previousId = tab.sessionId;
 
     if (state.model) {
       tab.piModelMeta = state.model;
@@ -2267,6 +2348,7 @@ export class PiAgentView extends ItemView {
     // fork or clone cannot leave the tab pointing at its previous file.
     if (typeof state.sessionFile === "string") tab.sessionFile = state.sessionFile;
     if (typeof state.sessionId === "string") tab.sessionId = state.sessionId;
+    if (tab.engine === "pi" && typeof state.messageCount === "number") tab.piHasMessages = state.messageCount > 0;
     if (typeof state.thinkingLevel === "string") {
       tab.thinkingLevel = state.thinkingLevel;
     } else if (tab.engine === "dsh" || (state.thinkingLevel == null && tab.piModelMeta?.reasoning === false)) {
@@ -2286,8 +2368,6 @@ export class PiAgentView extends ItemView {
       previousProvider !== tab.modelProvider ||
       previousModelId !== tab.modelId;
     const levelChanged = previousLevel !== tab.thinkingLevel;
-    let settingsChanged = false;
-
     // Reflect into global settings so newly created/restarted tabs inherit
     // the Pi-confirmed pair (e.g. prevent openai-codex + MiniMax-M3 combos).
     if (
@@ -2302,7 +2382,6 @@ export class PiAgentView extends ItemView {
         this.plugin.settings.provider = tab.modelProvider;
         this.plugin.settings.modelId = tab.modelId;
       }
-      settingsChanged = true;
     }
     if (
       levelChanged &&
@@ -2310,17 +2389,16 @@ export class PiAgentView extends ItemView {
       tab === this.activeTab && tab.engine !== "dsh"
     ) {
       if (tab.engine === "antigravity") {
-        this.plugin.settings.agyEffort = tab.thinkingLevel as any;
+        const effort = tab.thinkingLevel.trim().toLowerCase();
+        if (isAgyEffortLevel(effort)) this.plugin.settings.agyEffort = effort;
       } else {
         this.plugin.settings.thinkingLevel = tab.thinkingLevel;
       }
-      settingsChanged = true;
     }
 
     // Persist + notify footer only when something actually changed.
-    if (modelChanged || levelChanged) {
-      void this.persistSessionTabs();
-      if (settingsChanged) void this.plugin.saveSettings();
+    if (modelChanged || levelChanged || previousFile !== tab.sessionFile || previousId !== tab.sessionId) {
+      this.runAsync(() => this.persistSessionTabs());
       if (tab.engine === "dsh" && tab === this.activeTab) {
         this.renderActiveTabModelAndEffort();
         return;
@@ -2403,6 +2481,9 @@ export class PiAgentView extends ItemView {
     this.currentThinkingBlock = null;
     this.currentThinkingContent = null;
     this.currentBlockRawText = "";
+    this.currentRawText = "";
+    if (this.thinkingTimer != null) window.clearInterval(this.thinkingTimer);
+    this.thinkingTimer = null;
   }
 
   // ─── Event Handling ───────────────────────────────────────────────────
@@ -2418,7 +2499,16 @@ export class PiAgentView extends ItemView {
 
   private recordTabRuntimeState(tab: ChatTab, event: RpcEvent): void {
     if (event.type === "agent_start") tab.reviewGeneration = (tab.reviewGeneration ?? 0) + 1;
+    // A get_state already in flight may describe the state before this event.
+    if (event.type === "agent_start" || event.type === "agent_settled" ||
+        event.type === "compaction_start" || event.type === "compaction_end") {
+      tab.syncSeq = (tab.syncSeq ?? 0) + 1;
+    }
     if (tab.client?.engine === "pi") {
+      if (event.type === "message_start" && !tab.piHasMessages) {
+        tab.piHasMessages = true;
+        if (tab.sessionFile) this.runAsync(() => this.persistSessionTabs());
+      }
       const msg = event.message as PiHistoryMessage | undefined;
       if (event.type === "agent_start" || (event.type === "message_start" && msg?.role === "user")) {
         tab.piFailure = undefined;
@@ -2454,6 +2544,7 @@ export class PiAgentView extends ItemView {
         break;
       case "agent_settled":
         tab.isStreaming = false;
+        this.scheduleTopbarTotalTokensRefresh(500);
         if (this.activeTabId !== tab.id && tab.activityNotice !== "error") tab.activityNotice = "completed";
         this.renderTabs();
         break;
@@ -2480,6 +2571,9 @@ export class PiAgentView extends ItemView {
       }
       case "thinking_level_changed":
       case "model_changed":
+        // Startup reconciles these explicitly after restoring the session.
+        // An early event must not persist the launcher's temporary session ID.
+        if (tab.client?.engine === "pi" && (this.tabStarts.has(tab) || tab.changingSession)) break;
         // Authoritative state — pull full state from Pi to reconcile.
         // The level / model fields on this event are advisory; getState()
         // is the single source of truth for clamp results.
@@ -2521,6 +2615,20 @@ export class PiAgentView extends ItemView {
   private handleEvent(event: RpcEvent, sourceTab?: ChatTab | null): void {
     const tab = sourceTab || this.activeTab;
     switch (event.type) {
+      case "dsh_attempt_discarded": {
+        if (tab?.engine !== "dsh" || typeof event.dshAttempt !== "string") break;
+        const message = this.currentAssistantMsg;
+        if (!message) break;
+        for (const child of Array.from(message.contentEl.children)) {
+          if (child.getAttribute("data-dsh-attempt") !== event.dshAttempt) continue;
+          this.invalidateStreamRender(child as HTMLElement);
+          child.remove();
+        }
+        this.resetActiveRenderState();
+        this.currentAssistantMsg = message;
+        this.currentRawText = typeof event.text === "string" ? event.text : "";
+        break;
+      }
       case "agent_start":
         this.isStreaming = true;
         if (tab) tab.isStreaming = true;
@@ -2547,7 +2655,7 @@ export class PiAgentView extends ItemView {
         this.stopSpeedIndicator();
         this.updateButtons();
         this.renderActiveTabRuntimeStatus();
-        if (tab?.piFailure && tab.client?.engine === "pi" && !this.hardSteerInFlight) {
+        if (tab?.piFailure && tab.client?.engine === "pi" && !tab.hardSteerInFlight) {
           this.setStatus(tab.piFailure, "warning");
           const last = this.renderedMessages.at(-1);
           if (!last?.contentEl?.querySelector(".pi-agent-error-block")) {
@@ -2559,7 +2667,7 @@ export class PiAgentView extends ItemView {
         // A hard steer immediately follows this settled event with a fresh
         // prompt. Reloading history or starting Smart Review in between would
         // race that replacement prompt and can revive the old direction.
-        if (!this.hardSteerInFlight && event.preserveDisplayedMessages !== true) {
+        if (!tab?.hardSteerInFlight && event.preserveDisplayedMessages !== true) {
           void this.refreshForkMessagesAndReloadHistory();
           if (!tab?.piFailure && !tab?.piCancelled && event.aborted !== true) {
             void this.maybeAutoContinueSmartReview(tab || undefined);
@@ -2601,15 +2709,6 @@ export class PiAgentView extends ItemView {
 
       case "queue_update":
         this.handleQueueUpdate(event, tab);
-        break;
-
-      case "thinking_level_changed":
-      case "model_changed":
-        // Authority lives in Pi. recordTabRuntimeState() will fire
-        // syncTabStateFromPi() to reconcile this tab's state.
-        if (this.activeTab) {
-          this.recordTabRuntimeState(this.activeTab, event);
-        }
         break;
 
       case "compaction_start":
@@ -2770,6 +2869,9 @@ export class PiAgentView extends ItemView {
                 ? "pi-agent-text-block markdown-preview-view markdown-rendered"
                 : "pi-agent-text-block pi-agent-streaming-block"
             );
+          if (typeof event.dshAttempt === "string") {
+            this.currentTextBlock.setAttribute("data-dsh-attempt", event.dshAttempt);
+          }
           if (!usePretty) {
             this.streamingTextEl = this.currentTextBlock.createDiv(
               "pi-agent-streaming-text"
@@ -2806,6 +2908,9 @@ export class PiAgentView extends ItemView {
             message.contentEl.createDiv(
               "pi-agent-thinking-block"
             );
+          if (typeof event.dshAttempt === "string") {
+            this.currentThinkingBlock.setAttribute("data-dsh-attempt", event.dshAttempt);
+          }
           const header = this.currentThinkingBlock.createDiv(
             "pi-agent-thinking-header"
           );
@@ -2913,7 +3018,16 @@ export class PiAgentView extends ItemView {
                 : "Resend this turn only. Pimate never retries automatically.",
             },
           });
-          retryBtn.onclick = () => this.retryLastAgyTurn(retryBtn);
+          const tab = this.activeTab;
+          const client = tab?.client;
+          const turn = tab?.reviewGeneration;
+          retryBtn.onclick = () => {
+            if (!tab || !client || !this.isCurrentTabClient(tab, client) || tab.reviewGeneration !== turn) {
+              retryBtn.remove();
+              return;
+            }
+            this.retryLastAgyTurn(retryBtn);
+          };
         }
         followBottom();
         break;
@@ -2969,9 +3083,12 @@ export class PiAgentView extends ItemView {
   private retryLastAgyTurn(button: HTMLButtonElement): void {
     const tab = this.activeTab;
     const client = tab?.client;
-    if (!tab || !client || client.engine !== "antigravity") return;
+    if (!tab || !client || client.engine !== "antigravity" || button.disabled ||
+        this.plugin.settings.enableAntigravity === false || tab.sendsInFlight ||
+        tab.changingSession || tab.abortInFlight || tab.isCompacting || tab.engineSwitch) return;
 
     button.disabled = true;
+    tab.sendsInFlight = (tab.sendsInFlight ?? 0) + 1;
     this.runAsync(async () => {
       try {
         if (tab.isStreaming) {
@@ -2987,6 +3104,9 @@ export class PiAgentView extends ItemView {
         new Notice(
           `❌ ${this.plugin.settings.language !== "en" ? "重试失败：" : "Retry failed: "}${(err as Error).message}`
         );
+      } finally {
+        tab.sendsInFlight = (tab.sendsInFlight ?? 1) - 1;
+        this.scheduleTabTrim();
       }
     });
   }
@@ -3880,7 +4000,7 @@ export class PiAgentView extends ItemView {
       new Notice(isZh ? "当前没有正在生成的任务" : "There is no active response to redirect");
       return false;
     }
-    if (this.hardSteerInFlight || this.abortInFlight) {
+    if (tab.hardSteerInFlight || tab.abortInFlight) {
       new Notice(isZh ? "正在调整方向，请稍候" : "Redirecting the current response…");
       return false;
     }
@@ -3892,7 +4012,7 @@ export class PiAgentView extends ItemView {
     const hasQueuedMessages =
       queuedBeforeAbort.length > 0 || (tab.queueCount || 0) > 0;
 
-    this.hardSteerInFlight = true;
+    tab.hardSteerInFlight = true;
     tab.smartReviewContinues = 0;
     tab.smartReviewOriginalGoal = null;
     if (options.steerBtn) options.steerBtn.disabled = true;
@@ -3905,6 +4025,7 @@ export class PiAgentView extends ItemView {
         throw new Error(abortResponse.error || "Pi did not stop the current response");
       }
 
+      if (this.viewClosed || tab.client !== initialClient) return false;
       let client = initialClient;
       if (hasQueuedMessages) {
         if (initialClient.engine === "antigravity") {
@@ -3932,6 +4053,7 @@ export class PiAgentView extends ItemView {
         }
       }
 
+      if (this.viewClosed || tab.client !== client) return false;
       const response = await client.prompt(message, { images: options.images });
       if (!response.success) {
         throw new Error(response.error || "Pi did not accept the redirect message");
@@ -3948,7 +4070,7 @@ export class PiAgentView extends ItemView {
       new Notice(`❌ ${isZh ? "调整方向失败：" : "Could not redirect: "}${(err as Error).message}`);
       return false;
     } finally {
-      this.hardSteerInFlight = false;
+      tab.hardSteerInFlight = false;
       this.updateButtons();
       this.scheduleTabTrim();
     }
@@ -3992,21 +4114,30 @@ export class PiAgentView extends ItemView {
       restartError: string;
     }
   ): Promise<AgentClient> {
-    const synchronized = await this.syncTabStateFromPi(tab);
-    if (!synchronized) {
-      throw new Error("Could not verify the current session before restarting Pi");
-    }
-    if (tab.client !== previousClient) {
-      throw new Error("The conversation changed while restarting Pi");
-    }
-    if (!tab.sessionFile) {
+    if (previousClient.engine !== "pi" || tab.client !== previousClient || this.viewClosed) {
       throw new Error(options.missingSessionError);
     }
-
-    const sessionFile = tab.sessionFile;
-    const sessionId = tab.sessionId;
+    const result = await previousClient.getState(5_000);
+    if (this.viewClosed || tab.client !== previousClient || !this.tabs.includes(tab)) {
+      throw new Error("The conversation changed while restarting Pi");
+    }
+    const state = result.data;
+    if (!result.success || !state || state.isStreaming !== false || state.isCompacting ||
+        (!options.clearQueuedState && (state.pendingMessageCount || tab.queueCount))) {
+      throw new Error("Could not verify the current session before restarting Pi");
+    }
+    // Never trust the tab's older binding if Pi no longer reports a file.
+    const sessionFile = state.sessionFile;
+    if (!sessionFile || !existsSync(sessionFile) || !this.isSessionFileInCurrentWorkspace(sessionFile, true, state.sessionId)) {
+      throw new Error(options.missingSessionError);
+    }
+    const sessionId = state.sessionId;
+    this.applyAuthoritativePiState(tab, state);
     await previousClient.destroy();
-    if (tab.client === previousClient) tab.client = null;
+    if (this.viewClosed || tab.client !== previousClient || !this.tabs.includes(tab)) {
+      throw new Error("The conversation changed while restarting Pi");
+    }
+    tab.client = null;
     if (options.clearQueuedState) {
       tab.queueCount = 0;
       tab.steeringCount = 0;
@@ -4019,14 +4150,15 @@ export class PiAgentView extends ItemView {
     tab.sessionFile = sessionFile;
     tab.sessionId = sessionId;
     await this.ensureTabClient(tab, { requireSessionRestore: true });
-    if (!tab.client?.isRunning()) throw new Error(options.restartError);
+    const replacement = (tab as ChatTab).client;
+    if (!replacement?.isRunning()) throw new Error(options.restartError);
 
     if (this.activeTab === tab) {
       this.client = tab.client;
       this.isStreaming = false;
       this.renderActiveTabRuntimeStatus();
     }
-    return tab.client;
+    return replacement;
   }
 
   private normalizeQueuedMessage(text: string): string {
@@ -4054,7 +4186,7 @@ export class PiAgentView extends ItemView {
     rpcMessage: string,
     userInput: string,
     images: Array<{ data: string; mimeType: string }>
-  ): void {
+  ): PendingQueuedMessage {
     const displayText = userInput || rpcMessage;
     const rendered = this.addMessage("user", displayText, {
       userInput: userInput || displayText,
@@ -4064,19 +4196,10 @@ export class PiAgentView extends ItemView {
     if (images.length > 0) {
       this.renderUserMessageImages(rendered, images);
     }
-    this.pendingQueuedMessages.push({ rendered, rpcMessage, userInput, images });
+    const pending = { rendered, rpcMessage, userInput, images };
+    this.pendingQueuedMessages.push(pending);
     this.updateButtons();
-  }
-
-  private removePendingQueuedMessage(rpcMessage: string): void {
-    const index = this.pendingQueuedMessages.findIndex(
-      (pending) => pending.rpcMessage === rpcMessage
-    );
-    if (index === -1) return;
-    const [pending] = this.pendingQueuedMessages.splice(index, 1);
-    this.removeRenderedMessage(pending.rendered);
-    const renderedIndex = this.renderedMessages.indexOf(pending.rendered);
-    if (renderedIndex !== -1) this.renderedMessages.splice(renderedIndex, 1);
+    return pending;
   }
 
   private bindForkEntry(message: RenderedMessage, forkMessage: ForkMessage): void {
@@ -4193,14 +4316,6 @@ export class PiAgentView extends ItemView {
       window.clearTimeout(this.speedHideTimer);
       this.speedHideTimer = null;
     }
-    if (this.historySearchTimer) {
-      clearTimeout(this.historySearchTimer);
-      this.historySearchTimer = null;
-    }
-    if (this.topbarTokensTimer) {
-      window.clearTimeout(this.topbarTokensTimer);
-      this.topbarTokensTimer = null;
-    }
     if (this.speedTimer) {
       window.clearInterval(this.speedTimer);
       this.speedTimer = null;
@@ -4276,7 +4391,6 @@ export class PiAgentView extends ItemView {
     } else {
       this.updateSpeedIndicator(true);
     }
-    this.scheduleTopbarTotalTokensRefresh(500);
     void this.refreshTopbarQuota({ postTurn: true });
   }
 
@@ -4289,14 +4403,6 @@ export class PiAgentView extends ItemView {
     if (this.speedHideTimer) {
       window.clearTimeout(this.speedHideTimer);
       this.speedHideTimer = null;
-    }
-    if (this.historySearchTimer) {
-      clearTimeout(this.historySearchTimer);
-      this.historySearchTimer = null;
-    }
-    if (this.topbarTokensTimer) {
-      window.clearTimeout(this.topbarTokensTimer);
-      this.topbarTokensTimer = null;
     }
     const tab = this.activeTab;
     if (!tab) {
@@ -4387,6 +4493,7 @@ export class PiAgentView extends ItemView {
 
   private scheduleTopbarTotalTokensRefresh(delayMs = 150): void {
     if (this.viewClosed || !this.topbarTokensValEl) return;
+    const seq = ++this.topbarTokensSeq;
     if (this.topbarTokensTimer) {
       window.clearTimeout(this.topbarTokensTimer);
       this.topbarTokensTimer = null;
@@ -4398,7 +4505,7 @@ export class PiAgentView extends ItemView {
       const sessionsBaseDir = `${home}/.pi/agent/sessions`;
       void scanUnifiedUsageRange(sessionsBaseDir, null, null)
         .then((res) => {
-          if (this.viewClosed || !this.topbarTokensValEl || !this.topbarTokensEl) return;
+          if (this.viewClosed || seq !== this.topbarTokensSeq || !this.topbarTokensValEl || !this.topbarTokensEl) return;
           const total = res.totals.totalTokens || 0;
           this.topbarTokensValEl.setText(formatTopbarTokens(total));
           const isZh = this.plugin.settings.language === "zh";
@@ -4663,6 +4770,7 @@ export class PiAgentView extends ItemView {
 
   private showMoreMenu(event: MouseEvent): void {
     const menu = new Menu();
+    const engine = this.activeTab?.engine ?? "pi";
     const isZh = this.plugin.settings.language === "zh";
 
     menu.addItem((item) =>
@@ -4712,49 +4820,55 @@ export class PiAgentView extends ItemView {
         .setIcon("history")
         .onClick(() => this.showResumeSelector())
     );
-    menu.addItem((item) =>
-      item
-        .setTitle(isZh ? "可 Fork 的历史节点..." : "Forkable history…")
-        .setIcon("git-branch")
-        .onClick(() => this.showForkHistoryModal())
-    );
-    menu.addItem((item) =>
-      item
-        .setTitle(isZh ? "从提示词分叉..." : "Fork from prompt…")
-        .setIcon("git-fork")
-        .onClick(() => this.showForkSelector())
-    );
-    menu.addItem((item) =>
-      item
-        .setTitle(isZh ? "克隆当前分支" : "Clone current branch")
-        .setIcon("copy")
-        .onClick(() => this.cloneCurrentBranch())
-    );
-    menu.addItem((item) =>
-      item
-        .setTitle(isZh ? "重载扩展与技能 (/reload)" : "Reload extensions & skills (/reload)")
-        .setIcon("refresh-cw")
-        .onClick(() => this.runAsync(() => this.reloadExtensions()))
-    );
+    if (engine === "pi") {
+      menu.addItem((item) =>
+        item
+          .setTitle(isZh ? "可 Fork 的历史节点..." : "Forkable history…")
+          .setIcon("git-branch")
+          .onClick(() => this.showForkHistoryModal())
+      );
+      menu.addItem((item) =>
+        item
+          .setTitle(isZh ? "从提示词分叉..." : "Fork from prompt…")
+          .setIcon("git-fork")
+          .onClick(() => this.showForkSelector())
+      );
+      menu.addItem((item) =>
+        item
+          .setTitle(isZh ? "克隆当前分支" : "Clone current branch")
+          .setIcon("copy")
+          .onClick(() => this.cloneCurrentBranch())
+      );
+      menu.addItem((item) =>
+        item
+          .setTitle(isZh ? "重载扩展与技能 (/reload)" : "Reload extensions & skills (/reload)")
+          .setIcon("refresh-cw")
+          .onClick(() => this.runAsync(() => this.reloadExtensions()))
+      );
+    }
     menu.addSeparator();
-    menu.addItem((item) =>
-      item
-        .setTitle(isZh ? "压缩上下文" : "Compact context")
-        .setIcon("archive")
-        .onClick(() => this.runAsync(() => this.compactSession()))
-    );
+    if (supportsBuiltin(engine, "compact")) {
+      menu.addItem((item) =>
+        item
+          .setTitle(isZh ? "压缩上下文" : "Compact context")
+          .setIcon("archive")
+          .onClick(() => this.runAsync(() => this.compactSession()))
+      );
+    }
     menu.addItem((item) =>
       item
         .setTitle(isZh ? "导出为 Vault 笔记" : "Export to Vault Note")
         .setIcon("file-output")
         .onClick(() => this.runAsync(() => this.exportSessionToVaultNote()))
     );
-    menu.addItem((item) =>
-      item
-        .setTitle(isZh ? "导出 HTML" : "Export HTML")
-        .setIcon("download")
-        .onClick(() => this.runAsync(() => this.exportSessionHtml()))
-    );
+    if (engine === "pi") {
+      menu.addItem((item) =>
+        item
+          .setTitle(isZh ? "导出 HTML" : "Export HTML")
+          .setIcon("download")
+          .onClick(() => this.runAsync(() => this.exportSessionHtml()))
+      );
+    }
     menu.addItem((item) =>
       item
         .setTitle(isZh ? "会话统计" : "Session stats")
@@ -4845,32 +4959,106 @@ export class PiAgentView extends ItemView {
     if (isBash && this.statusBar) this.statusBar.setText("Bash mode");
   }
 
+  private captureComposer(tab: ChatTab, input: HTMLTextAreaElement) {
+    const draft = input.value;
+    const context = [...this.contextItems];
+    const switchSeq = this.tabSwitchSeq;
+    const unchanged = () => !this.viewClosed && this.tabSwitchSeq === switchSeq &&
+      this.activeTab === tab && this.inputEl === input && input.value === draft &&
+      this.contextItems.length === context.length &&
+      context.every((item, index) => this.contextItems[index] === item);
+    return { draft, context, unchanged };
+  }
+
   private async sendMessage(streamingBehavior?: "steer" | "followUp"): Promise<void> {
     const tab = this.activeTab;
     if (!tab) return;
+    if (tab.engine === "antigravity" && this.plugin.settings.enableAntigravity === false) {
+      new Notice(this.plugin.settings.language === "zh"
+        ? "AGY 已关闭，当前任务结束后将切换至 Pi。输入已保留。"
+        : "Antigravity is disabled. Pimate will switch to Pi when idle. Draft kept.");
+      return;
+    }
     if (tab.engine === "antigravity" && tab.isCompacting) {
       new Notice(this.plugin.settings.language === "en"
         ? "Wait for AGY to finish compacting the context."
         : "AGY 正在压缩上下文，请稍后发送。");
       return;
     }
-    const transition = tab.engineSwitch;
-    if (transition) {
-      const input = this.inputEl;
-      if (!input) return;
-      const draft = input.value;
-      const context = [...this.contextItems];
+    if (tab.changingSession) {
+      new Notice(this.plugin.settings.language === "zh" ? "会话切换中，请稍后发送。" : "Wait for the session switch to finish.");
+      return;
+    }
+    if (tab.attachmentReads || tab.savingImages) {
+      new Notice(this.plugin.settings.language === "zh" ? "正在处理图片，请稍后发送。" : "Wait for the images to finish loading.");
+      return;
+    }
+    if (tab.abortInFlight || tab.hardSteerInFlight) {
+      new Notice(this.plugin.settings.language === "zh" ? "正在停止当前回复，请稍后发送。" : "Wait for the current response to stop.");
+      return;
+    }
+    // A running process may still be restoring a different session. A second
+    // Enter replaces the pending send, never the draft of a different tab.
+    const ready = tab.engineSwitch?.ready ?? this.tabStarts.get(tab);
+    const requestedProvider = (tab.engine ?? "pi") === "pi" ? tab.modelProvider : undefined;
+    const reconnect = !ready && !tab.isStreaming && !tab.reloadInFlight &&
+      (!tab.client || (tab.client.engine === "pi" && !tab.client.isRunning()));
+    if (ready || reconnect) {
+      if (!this.inputEl) return;
+      const { draft, context, unchanged } = this.captureComposer(tab, this.inputEl);
       if (!draft.trim() && !context.length) return;
-      const switchSeq = this.tabSwitchSeq;
-      const pendingSend = Symbol();
-      transition.pendingSend = pendingSend;
+      const engine = tab.engine ?? "pi";
+      const file = tab.sessionFile;
+      const id = tab.sessionId;
+      // Older saved tabs have no message flag. Only a known-empty Pi tab
+      // may acquire a new native ID while a draft is waiting for startup.
+      const requireSameId = !!id && (engine !== "pi" || tab.piHasMessages !== false);
+      if (reconnect && engine === "pi" && (file
+        ? !this.isSessionFileInCurrentWorkspace(file, tab.piHasMessages !== false, tab.sessionId)
+        : tab.piHasMessages)) {
+        new Notice(this.plugin.settings.language === "zh"
+          ? "无法确认原 Pi 会话，输入已保留。请从历史记录恢复或新建会话。"
+          : "Could not verify the Pi session. Draft kept. Restore it from history or start a new session.");
+        return;
+      }
+      const pendingSend = tab.pendingSend = Symbol();
       this.setStatus(this.plugin.settings.language === "zh"
         ? "连接后发送…" : "Sending when connected…", "thinking");
-      const client = await transition.ready;
-      if (!client || transition.pendingSend !== pendingSend || this.viewClosed || this.tabSwitchSeq !== switchSeq ||
-        this.activeTab !== tab || tab.client !== client || this.inputEl !== input ||
-        input.value !== draft || this.contextItems.length !== context.length ||
-        context.some((item, index) => this.contextItems[index] !== item)) return;
+      try {
+        await (ready ?? this.ensureTabClient(tab, { requireSessionRestore: true }));
+      } catch {
+        // Startup already reports its failure. Leave the draft intact.
+        return;
+      }
+      if (tab.pendingSend !== pendingSend || !tab.client || !unchanged()) return;
+      tab.pendingSend = undefined;
+      if (engine !== tab.client.engine || (requireSameId && tab.sessionId !== id) ||
+          (engine === "pi" && file && this.workspacePathKey(tab.sessionFile ?? "") !== this.workspacePathKey(file))) {
+        new Notice(this.plugin.settings.language === "zh"
+          ? "会话已变化，消息未发送。请确认当前会话。" : "Session changed. Check the conversation before sending.");
+        return;
+      }
+      this.client = tab.client;
+    }
+    // The settings page may have changed credentials while startup was in
+    // flight. Check here, before sendsInFlight would prevent a safe restart.
+    if (tab.piCredentialsDirty) {
+      if (!this.inputEl) return;
+      const { unchanged } = this.captureComposer(tab, this.inputEl);
+      const refreshed = await this.refreshPiCredentials(tab);
+      if (!unchanged()) return;
+      if (!refreshed || tab.piCredentialsDirty) {
+        new Notice(this.plugin.settings.language === "zh"
+          ? "Pi 凭据尚未更新，消息未发送。请等会话空闲后重试。"
+          : "Pi credentials are still pending. Message not sent. Retry when the session is idle.");
+        return;
+      }
+    }
+    if (requestedProvider && tab.modelProvider !== requestedProvider) {
+      new Notice(this.plugin.settings.language === "zh"
+        ? "Pi 服务商已变化。请核对当前模型后重新发送。"
+        : "Pi provider changed. Check the active model before resending.");
+      return;
     }
     tab.sendsInFlight = (tab.sendsInFlight || 0) + 1;
     try {
@@ -4887,6 +5075,10 @@ export class PiAgentView extends ItemView {
       new Notice(getPimateUiText(this.plugin.settings.language, "conversationNotReady"));
       return;
     }
+    const { draft, context, unchanged } = this.captureComposer(tab, this.inputEl);
+    const stillCurrent = () => unchanged() && tab.client === client && !tab.engineSwitch &&
+      (tab.engine !== "antigravity" || this.plugin.settings.enableAntigravity !== false) &&
+      !tab.attachmentReads && !tab.abortInFlight && !tab.hardSteerInFlight;
     // AGY print-mode processes may exit after an interrupted turn. Do not
     // reconnect proactively: only revive the same client when the user sends
     // a new message, preserving its conversation ID and avoiding background
@@ -4905,7 +5097,9 @@ export class PiAgentView extends ItemView {
           "thinking"
         );
         await client.start();
+        if (!stillCurrent()) return;
       } catch (err) {
+        if (!stillCurrent()) return;
         this.setStatus(
           `❌ ${isZh ? "无法恢复会话：" : "Could not restore session: "}${(err as Error).message}`,
           "error"
@@ -4927,10 +5121,27 @@ export class PiAgentView extends ItemView {
       new Notice("Pi 正在重新加载资源，请稍候");
       return;
     }
-    const rawMessage = this.inputEl.value.trim();
+    const rawMessage = draft.trim();
     const contextPrefix = this.buildContextPrefix();
     const images = this.getImagePayloads();
     const builtinCommand = this.parsePimateBuiltinCommand(rawMessage);
+    if (builtinCommand && !supportsBuiltin(client.engine, builtinCommand.name, builtinCommand.args)) {
+      const name = AGENT_BRANDS[client.engine].fullName;
+      new Notice(this.plugin.settings.language === "zh"
+        ? name + " 不支持此命令。" : "This command is unavailable in " + name + ".");
+      return;
+    }
+    if (client.engine === "pi" && rawMessage.startsWith("!") && context.length) {
+      new Notice(this.plugin.settings.language === "zh"
+        ? "请先移除附加内容，再执行 ! 命令。" : "Remove the attachments before running a ! command.");
+      return;
+    }
+    if (client.engine !== "pi" && rawMessage.startsWith("!")) {
+      const name = AGENT_BRANDS[client.engine].fullName;
+      new Notice(this.plugin.settings.language === "zh"
+        ? name + " 不支持直接执行 ! 命令。" : "Direct ! commands are unavailable in " + name + ".");
+      return;
+    }
     if (client instanceof DshAgentClient) {
       const isZh = this.plugin.settings.language === "zh";
       if (tab.isStreaming || client.isSwitchingSession()) {
@@ -4941,23 +5152,14 @@ export class PiAgentView extends ItemView {
         new Notice(isZh ? "当前 DSH 配置不支持图片输入。" : "The current DSH configuration does not support images.");
         return;
       }
-      if (rawMessage.startsWith("!")) {
-        new Notice(isZh ? "DSH 不支持直接执行 ! 命令。" : "Direct ! commands are unavailable in DSH.");
-        return;
-      }
     }
     if (builtinCommand) {
       this.inputEl.value = "";
       this.inputEl.setCssProps({ height: "auto" });
       this.updateInputModeState();
       this.closeCommandDropdown();
-      this.clearContextItems();
-      tab.pendingUserImages = [];
-      if (images.length > 0) {
-        new Notice(
-          getPimateUiText(this.plugin.settings.language, "bashImagesIgnored")
-        );
-      }
+      // Local commands such as /stats do not consume the next prompt's attachments.
+      tab.draft = "";
       await this.executePimateBuiltinCommand(builtinCommand.name, builtinCommand.args);
       return;
     }
@@ -4965,12 +5167,16 @@ export class PiAgentView extends ItemView {
     let agyImagePaths: string[] = [];
     if (client.engine === "antigravity" && images.length > 0) {
       try {
+        tab.savingImages = true;
         agyImagePaths = await this.persistAgyImageAttachments(images);
+        if (!stillCurrent() || tab.isCompacting) return;
       } catch (err) {
         new Notice(
           `❌ ${this.plugin.settings.language !== "en" ? "保存 AGY 图片失败：" : "Could not save image for AGY: "}${(err as Error).message}`
         );
         return;
+      } finally {
+        tab.savingImages = false;
       }
     }
     const agyImagePrefix = this.buildAgyImagePrefix(agyImagePaths);
@@ -4986,26 +5192,24 @@ export class PiAgentView extends ItemView {
 
     const message = this.applySystemPrompt(baseMessage);
     const shouldQueue = tab.isStreaming && !message.startsWith("!");
+    const previousGoal = tab.smartReviewOriginalGoal;
+    const previousContinues = tab.smartReviewContinues;
     const shouldHardSteer = shouldQueue && streamingBehavior === "steer";
     // Pi receives native image payloads. AGY receives the generated local-file
     // references in `message` instead; its stream-json adapter must stay text-only.
     const sendImages = client.engine === "antigravity" ? [] : images;
 
-    this.maybeTitleActiveTab(rawMessage || userMessage);
-
     // Stash images so the user-message bubble (rendered when Pi echoes via
     // message_start) can show the attached images at the top, like Claudian.
-    tab.pendingUserImages = images.map((i) => ({ data: i.data, mimeType: i.mimeType }));
+    const pendingImages = images.map((i) => ({ data: i.data, mimeType: i.mimeType }));
+    tab.pendingUserImages = pendingImages;
+    let queued: PendingQueuedMessage | undefined;
 
     // Queued prompts do not always emit message_start until Pi begins the next
     // turn. Render a temporary user bubble now, then reconcile it when the
     // authoritative event arrives.
     if (shouldQueue && !shouldHardSteer) {
-      this.addOptimisticQueuedMessage(
-        message,
-        rawMessage || userMessage,
-        images.map((i) => ({ data: i.data, mimeType: i.mimeType }))
-      );
+      queued = this.addOptimisticQueuedMessage(message, rawMessage || userMessage, pendingImages);
       tab.pendingUserImages = [];
     }
 
@@ -5022,6 +5226,23 @@ export class PiAgentView extends ItemView {
     tab.draft = "";
     tab.contextItems = [];
 
+    const undoPendingSend = () => {
+      if (queued && this.pendingQueuedMessages.includes(queued)) this.discardQueuedMessageBubbles([queued]);
+      if (tab.pendingUserImages === pendingImages) tab.pendingUserImages = [];
+      if (tab.smartReviewOriginalGoal === (rawMessage || message)) {
+        tab.smartReviewOriginalGoal = previousGoal ?? null;
+        tab.smartReviewContinues = previousContinues;
+      }
+    };
+    const restoreRejectedInput = () => {
+      undoPendingSend();
+      if (this.viewClosed || !this.tabs.includes(tab) || tab.client !== client) return;
+      const visible = this.activeTab === tab;
+      if (visible ? this.inputEl?.value || this.contextItems.length : tab.draft || tab.contextItems?.length) return;
+      tab.draft = draft;
+      tab.contextItems = context;
+      if (visible) this.restoreComposerState(tab);
+    };
     try {
       if (message.startsWith("!")) {
         tab.smartReviewOriginalGoal = null;
@@ -5030,28 +5251,31 @@ export class PiAgentView extends ItemView {
         // This is deliberately not Pi's native `steer`: the action promises
         // to stop the current output before starting this input as a fresh
         // direction.
-        await this.hardSteerMessage(message, {
+        const redirected = await this.hardSteerMessage(message, {
           images: sendImages,
           userGoal: rawMessage || userMessage,
           tab,
           client,
         });
-      } else if (shouldQueue) {
-        // Normal Enter remains a non-destructive follow-up queue.
-        const response = await client.prompt(message, {
-          streamingBehavior: "followUp",
-          images: sendImages,
-        });
-        if (!response.success) {
-          throw new Error(response.error || "Pi did not accept the queued message");
+        if (!redirected) {
+          restoreRejectedInput();
+          return;
         }
       } else {
-        const response = await client.prompt(message, { images: sendImages });
-        if (!response.success) {
-          throw new Error(response.error || "Pi did not accept the message");
+        const response = await client.prompt(message, {
+          ...(shouldQueue ? { streamingBehavior: "followUp" as const } : {}),
+          images: sendImages,
+        });
+        if (!response.success) throw new Error(response.error || "The agent did not accept the message");
+        // An extension can consume the prompt without starting a turn.
+        if ((response.data as { disposition?: string })?.disposition === "handled") {
+          undoPendingSend();
+          return;
         }
       }
-      if (client.engine === "antigravity" && !message.startsWith("!")) {
+      if (this.viewClosed || !this.tabs.includes(tab) || tab.client !== client || message.startsWith("!")) return;
+      this.maybeTitleTab(tab, rawMessage || userMessage);
+      if (client.engine === "antigravity") {
         void this.recordAgyConversationAfterAcceptedPrompt(
           tab,
           rawMessage || userMessage
@@ -5060,7 +5284,8 @@ export class PiAgentView extends ItemView {
         });
       }
     } catch (err) {
-      if (shouldQueue && !shouldHardSteer) this.removePendingQueuedMessage(message);
+      restoreRejectedInput();
+      if (this.viewClosed || !this.tabs.includes(tab) || tab.client !== client) return;
       if (this.activeTab === tab) {
         this.addSystemMessage(`❌ Failed to send: ${(err as Error).message}`);
       } else {
@@ -5172,7 +5397,8 @@ export class PiAgentView extends ItemView {
     const client = tab?.client;
     if (this.plugin.settings.smartReviewEnabled !== true) return;
     if (!tab || !client || client.engine === "dsh") return;
-    if (tab.isStreaming) return;
+    if (client.engine === "antigravity" && this.plugin.settings.enableAntigravity === false) return;
+    if (tab.isStreaming || tab.changingSession || tab.reloadInFlight || tab.piCredentialsDirty) return;
     if (tab.smartReviewOriginalGoal == null) return;
 
     const max = this.getSmartReviewMaxContinues();
@@ -5196,6 +5422,8 @@ export class PiAgentView extends ItemView {
       return;
     }
     if (!this.isCurrentTabClient(tab, client) || tab.isStreaming || tab.piCancelled || tab.piFailure ||
+        (client.engine === "antigravity" && this.plugin.settings.enableAntigravity === false) ||
+        tab.changingSession || tab.reloadInFlight || tab.piCredentialsDirty || this.plugin.settings.smartReviewEnabled !== true ||
         tab.reviewGeneration !== generation || tab.smartReviewOriginalGoal !== goal) return;
     if (!result.success) return;
     const text = ((result.data as any)?.text as string | null | undefined) ?? "";
@@ -5216,12 +5444,10 @@ export class PiAgentView extends ItemView {
 
     try {
       if (!this.isCurrentTabClient(tab, client)) return;
-      if (tab.isStreaming) {
-        await client.steer(continuePrompt);
-      } else {
-        await client.prompt(continuePrompt);
-      }
+      const response = await client.prompt(continuePrompt);
+      if (!response.success) throw new Error(response.error || "The agent did not accept the request.");
     } catch (err) {
+      if (!this.isCurrentTabClient(tab, client) || tab.smartReviewOriginalGoal !== goal) return;
       this.addSystemMessage(
         `❌ Smart review continue failed: ${(err as Error).message}`,
       );
@@ -5383,6 +5609,7 @@ export class PiAgentView extends ItemView {
 
   private invalidateAgyHistoryCache(): void {
     this.agyHistoryCache = null;
+    this.agyHistoryLoad = undefined;
   }
 
   private upsertAgyConversationIndex(
@@ -5463,7 +5690,7 @@ export class PiAgentView extends ItemView {
       title: this.getAgySessionTitle(conversationId),
       preview: seed,
     });
-    const pendingTitle = tab.pendingManualTitle || this.pendingAutoTitles.get(tab.id);
+    const pendingTitle = tab.pendingManualTitle || tab.pendingAutoTitle;
     if (pendingTitle) {
       await this.persistAutoSessionTitle(tab, pendingTitle);
       return;
@@ -5561,10 +5788,16 @@ export class PiAgentView extends ItemView {
     return deleted;
   }
 
-  private maybeTitleActiveTab(seed: string): void {
-    if (this.plugin.settings.autoNameSessions === false) return;
-    const tab = this.activeTab;
-    if (!tab || tab.pendingManualTitle || this.titleGenRequested.has(tab.id)) return;
+  private cancelAutoTitle(tab: ChatTab): void {
+    tab.titleRequest = undefined;
+    tab.pendingAutoTitle = undefined;
+    const client = tab.titleClient;
+    tab.titleClient = undefined;
+    if (client) void client.destroy().catch(() => undefined);
+  }
+
+  private maybeTitleTab(tab: ChatTab, seed: string): void {
+    if (this.plugin.settings.autoNameSessions === false || tab.pendingManualTitle || tab.titleRequest) return;
     if (tab.engine === "dsh") {
       if (tab.sessionId && !this.hasSessionTitle(`dsh:${tab.sessionId}`)) {
         void this.persistAutoSessionTitle(tab, this.fallbackSessionTitle(seed));
@@ -5583,34 +5816,34 @@ export class PiAgentView extends ItemView {
       .replace(/\s+/g, " ")
       .trim();
     if (!cleanedSeed) return;
-    this.titleGenRequested.add(tab.id);
-    void this.generateTitleWithLLM(cleanedSeed, tab);
+    const request = tab.titleRequest = Symbol();
+    this.runAsync(async () => {
+      const title = await this.generateTitleWithLLM(cleanedSeed, tab, request);
+      if (!this.viewClosed && this.tabs.includes(tab) && tab.titleRequest === request) {
+        await this.persistAutoSessionTitle(tab, title || this.fallbackSessionTitle(cleanedSeed));
+      }
+    });
   }
 
-  private async generateTitleWithLLM(seed: string, tab: ChatTab): Promise<void> {
+  private async generateTitleWithLLM(seed: string, tab: ChatTab, request: symbol): Promise<string> {
     const settings = this.plugin.settings;
     if (tab.engine === "antigravity") {
       // AGY does not expose a no-session metadata request. Reuse one hidden
       // conversation per vault instead of creating one native record per
       // title. The queue is important because AGY cannot safely accept two
       // independent print-mode clients writing the same conversation.
-      const queued = this.agyTitleGenerationTail.then(
-        () => this.generateAgyTitleWithFixedSession(seed, tab),
-        () => this.generateAgyTitleWithFixedSession(seed, tab)
+      const queued = this.agyTitleGenerationTail.then(() =>
+        !this.viewClosed && tab.titleRequest === request && this.tabs.includes(tab)
+          ? this.generateAgyTitleWithFixedSession(seed, tab, request) : ""
       );
-      this.agyTitleGenerationTail = queued.then(
-        () => undefined,
-        () => undefined
-      );
-      await queued;
-      return;
+      this.agyTitleGenerationTail = queued.then(() => undefined, () => undefined);
+      return queued;
     }
 
     const provider = tab.modelProvider || settings.provider || "";
     const modelId = tab.modelId || settings.modelId || "";
     if (!provider || !modelId) {
-      await this.persistAutoSessionTitle(tab, this.fallbackSessionTitle(seed));
-      return;
+      return "";
     }
 
     const oneOff = new PiAgentClient({
@@ -5618,35 +5851,39 @@ export class PiAgentView extends ItemView {
       provider,
       modelId,
       thinkingLevel: tab.thinkingLevel || settings.thinkingLevel,
-      apiKey: this.readProviderApiKey(provider) || settings.apiKey,
+      apiKey: this.readProviderApiKey(provider),
       // Pi supports noSession, so this metadata-only request never becomes a
       // visible Pi or AGY conversation.
       noSession: true,
     });
 
     try {
+      tab.titleClient = oneOff;
       await oneOff.start();
+      if (tab.titleRequest !== request || this.viewClosed) return "";
       const prompt = this.buildTitlePrompt(seed);
       const title = await this.raceTitleFetch(oneOff, prompt, 15_000);
-      const cleaned = this.cleanTitleOutput(title);
-      await this.persistAutoSessionTitle(tab, cleaned || this.fallbackSessionTitle(seed));
+      return this.cleanTitleOutput(title);
     } catch (err) {
-      console.warn("[pi-agent] auto title generation failed:", err);
-      await this.persistAutoSessionTitle(tab, this.fallbackSessionTitle(seed));
+      if (tab.titleRequest === request) console.warn("[pi-agent] auto title generation failed:", err);
+      return "";
     } finally {
-      await oneOff.destroy().catch(() => undefined);
+      if (tab.titleClient === oneOff) {
+        tab.titleClient = undefined;
+        await oneOff.destroy().catch(() => undefined);
+      }
     }
   }
 
   private async generateAgyTitleWithFixedSession(
     seed: string,
-    tab: ChatTab
-  ): Promise<void> {
+    tab: ChatTab,
+    request: symbol
+  ): Promise<string> {
     const settings = this.plugin.settings;
     const workspacePath = this.getCurrentAgyWorkspacePath();
     if (!workspacePath) {
-      await this.persistAutoSessionTitle(tab, this.fallbackSessionTitle(seed));
-      return;
+      return "";
     }
 
     let conversationId = settings.agyTitleConversationId?.trim() || "";
@@ -5687,7 +5924,9 @@ export class PiAgentView extends ItemView {
     });
 
     try {
+      tab.titleClient = titleClient;
       await titleClient.start();
+      if (tab.titleRequest !== request || this.viewClosed) return "";
       const actualConversationId = titleClient.getConversationId()?.trim();
       if (!actualConversationId) {
         throw new Error("AGY did not return a title conversation id");
@@ -5709,23 +5948,24 @@ export class PiAgentView extends ItemView {
         await this.plugin.saveSettings();
       }
 
+      if (tab.titleRequest !== request || this.viewClosed) return "";
       const title = await this.raceTitleFetch(
         titleClient,
         this.buildTitlePrompt(seed),
         15_000
       );
-      const cleaned = this.cleanTitleOutput(title);
+      if (tab.titleRequest !== request || this.viewClosed) return "";
       settings.agyTitleConversationTurns += 1;
       await this.plugin.saveSettings();
-      await this.persistAutoSessionTitle(
-        tab,
-        cleaned || this.fallbackSessionTitle(seed)
-      );
+      return this.cleanTitleOutput(title);
     } catch (err) {
-      console.warn("[pimate] AGY auto title generation failed:", err);
-      await this.persistAutoSessionTitle(tab, this.fallbackSessionTitle(seed));
+      if (tab.titleRequest === request) console.warn("[pimate] AGY auto title generation failed:", err);
+      return "";
     } finally {
-      await titleClient.destroy().catch(() => undefined);
+      if (tab.titleClient === titleClient) {
+        tab.titleClient = undefined;
+        await titleClient.destroy().catch(() => undefined);
+      }
     }
   }
 
@@ -5735,7 +5975,7 @@ export class PiAgentView extends ItemView {
     if (tab.engine === "antigravity") {
       const conversationId = this.getAgyConversationId(tab);
       if (!conversationId || !this.isAgyConversationTrackedInCurrentVault(conversationId)) {
-        if (!manualTitle) this.pendingAutoTitles.set(tab.id, title);
+        if (!manualTitle) tab.pendingAutoTitle = title;
         tab.label = title;
         this.renderTabs();
         await this.persistSessionTabs();
@@ -5753,7 +5993,7 @@ export class PiAgentView extends ItemView {
       this.upsertAgyConversationIndex(conversationId, "pimate", {
         title: existing || title,
       });
-      this.pendingAutoTitles.delete(tab.id);
+      tab.pendingAutoTitle = undefined;
       tab.pendingManualTitle = undefined;
       tab.label = existing || title;
       this.renderTabs();
@@ -5768,14 +6008,14 @@ export class PiAgentView extends ItemView {
         this.renderTabs();
         await this.persistSessionTabs();
       } else {
-        this.pendingAutoTitles.set(tab.id, title);
+        tab.pendingAutoTitle = title;
       }
       return;
     }
     if (!manualTitle && this.hasSessionTitle(titleKey)) return;
     if (!this.plugin.settings.sessionTitles) this.plugin.settings.sessionTitles = {};
     this.plugin.settings.sessionTitles[this.normalizeSessionTitleKey(titleKey)] = title;
-    this.pendingAutoTitles.delete(tab.id);
+    tab.pendingAutoTitle = undefined;
     tab.pendingManualTitle = undefined;
     tab.label = title;
     this.renderTabs();
@@ -5860,11 +6100,11 @@ export class PiAgentView extends ItemView {
     const tab = this.activeTab;
     const client = tab?.client;
     const isZh = this.plugin.settings.language !== "en";
-    if (!tab || !client || !tab.isStreaming || this.abortInFlight || this.hardSteerInFlight) {
+    if (!tab || !client || !tab.isStreaming || tab.abortInFlight || tab.hardSteerInFlight) {
       return;
     }
 
-    this.abortInFlight = true;
+    tab.abortInFlight = true;
     tab.smartReviewContinues = 0;
     tab.smartReviewOriginalGoal = null;
     this.setStatus(isZh ? "⏹ 正在停止…" : "⏹ Stopping…", "warning");
@@ -5877,6 +6117,7 @@ export class PiAgentView extends ItemView {
         if (!response.success) {
           throw new Error(response.error || "Pi did not stop the current response");
         }
+        if (this.viewClosed || this.activeTab !== tab || tab.client !== client) return;
         if (client.engine === "antigravity") {
           // Agy abort() deliberately drops prompts that were still queued in
           // the adapter. Remove their optimistic bubbles instead of leaving
@@ -5894,69 +6135,36 @@ export class PiAgentView extends ItemView {
       } catch (err) {
         new Notice(`❌ ${isZh ? "停止失败：" : "Could not stop: "}${(err as Error).message}`);
       } finally {
-        this.abortInFlight = false;
-        this.updateButtons();
+        tab.abortInFlight = false;
+        this.scheduleTabTrim();
+        if (!this.viewClosed) this.updateButtons();
       }
     });
   }
 
+  private replaceSessionTab(old: ChatTab): ChatTab {
+    // Keep the slot and model, but give the new conversation its own identity.
+    // Late events, drafts and pending starts still belong to the retired tab.
+    const tab: ChatTab = {
+      id: old.id, label: "", engine: old.engine, showNumberOnly: old.showNumberOnly,
+      modelProvider: old.modelProvider, modelId: old.modelId, thinkingLevel: old.thinkingLevel,
+      agyOrchestrator: old.agyOrchestrator, piModelMeta: old.piModelMeta,
+      client: null, isStreaming: false,
+    };
+    this.detachTabClient(old, true);
+    this.tabs[this.tabs.indexOf(old)] = tab;
+    return tab;
+  }
+
   private async newSession(): Promise<void> {
-    const tab = this.activeTab;
-    if (!tab) return;
-    const operationSeq = this.tabSwitchSeq;
-
-    const previousClient = tab.client;
-    if (previousClient) {
-      await previousClient.destroy().catch(() => undefined);
+    const old = this.activeTab;
+    if (!old || this.viewClosed) return;
+    const tab = this.replaceSessionTab(old);
+    this.restoreComposerState(tab);
+    await this.connectFreshTab(tab);
+    if (this.activeTab === tab && tab.client && !this.viewClosed) {
+      new Notice(this.plugin.settings.language === "zh" ? "已重置并开启新会话" : "Session reset and new chat started");
     }
-
-    // 清空当前 Tab 绑定的会话参数
-    tab.sessionFile = undefined;
-    tab.sessionId = undefined;
-    tab.restored = false;
-    tab.requiresBranchHistoryRpc = false;
-    tab.draft = "";
-    tab.contextItems = [];
-    tab.pendingUserImages = [];
-    tab.smartReviewContinues = 0;
-    tab.smartReviewOriginalGoal = null;
-    tab.client = null;
-    tab.label = "";
-    tab.pendingManualTitle = undefined;
-    tab.isStreaming = false;
-    tab.activityNotice = undefined;
-    tab.piFailure = undefined;
-    tab.piCancelled = false;
-    this.renderTabs();
-
-    // 清除聊天框 DOM 状态
-    if (this.chatContainer) this.clearChatContainer();
-    this.renderedMessages = [];
-    this.pendingQueuedMessages = [];
-    this.activeBranchHistory = null;
-    if (this.inputEl) {
-      this.inputEl.value = "";
-      this.resizeInputEl();
-    }
-    this.contextItems = [];
-    this.renderContextItems();
-    this.renderEmptyState();
-    this.updateWidget("tasks", undefined);
-
-    // 重新实例化并同步空白客户端
-    await this.ensureTabClient(tab);
-    if (this.activeTab !== tab || this.tabSwitchSeq !== operationSeq) {
-      await this.persistSessionTabs();
-      return;
-    }
-    this.client = tab.client;
-    await this.refreshStateDisplay();
-    await this.loadAvailableCommands();
-    this.updateButtons();
-    await this.persistSessionTabs();
-
-    const isZh = this.plugin.settings.language === "zh";
-    new Notice(isZh ? "已重置并开启新会话" : "Session reset and new chat started");
   }
 
   private parsePimateBuiltinCommand(
@@ -6024,7 +6232,13 @@ export class PiAgentView extends ItemView {
     const client = tab?.client;
     if (!tab || !client) return;
     const isZh = this.plugin.settings.language === "zh";
-    if (tab.isCompacting) return;
+    if (tab.isCompacting || tab.changingSession || tab.engineSwitch || this.tabStarts.has(tab)) return;
+    if (client.engine === "dsh" || tab.isStreaming || tab.queueCount || tab.abortInFlight || tab.hardSteerInFlight) {
+      new Notice(client.engine === "dsh"
+        ? (isZh ? "DSH 暂不支持手动压缩。" : "Manual compaction is unavailable for DSH.")
+        : (isZh ? "请等当前回复和队列处理完成后再压缩。" : "Wait for the response and queue to finish before compacting."));
+      return;
+    }
     if (tab.reloadInFlight) {
       new Notice(isZh ? "Pi 正在重新加载资源，请稍候" : "Pi resources are reloading");
       return;
@@ -6069,31 +6283,46 @@ export class PiAgentView extends ItemView {
   }
 
   private async showStats(): Promise<void> {
-    if (!this.client) return;
+    const tab = this.activeTab;
+    const client = tab?.client;
+    if (!tab || !client) return;
+    const seq = this.tabSwitchSeq;
+    const current = () => this.isCurrentTabClient(tab, client) && seq === this.tabSwitchSeq && !tab.changingSession;
+    const isZh = this.plugin.settings.language === "zh";
+    const unavailable = isZh ? "暂无数据" : "unavailable";
     try {
-      const result = await this.client.getSessionStats();
-      if (result.success && result.data) {
-        const data = result.data as any;
-        const tokens = data.tokens || {};
-        const usageKnown = data.usageKnown !== false;
-        const info = [
-          `Messages: ${data.totalMessages || 0}`,
-          usageKnown
-            ? `Tokens: ${tokens.total || 0} (in: ${tokens.input || 0}, out: ${tokens.output || 0}, thinking: ${tokens.thinking || 0}, cache read: ${tokens.cacheRead || 0})`
-            : "Tokens: unavailable until AGY completes a turn",
-          data.costKnown === false
-            ? "Cost: unavailable"
-            : `Cost: $${(data.cost || 0).toFixed(4)}`,
-        ];
-        if (data.contextUsage?.percent != null) {
-          info.push(
-            `Context: ${data.contextUsage.percent}% (${data.contextUsage.tokens}/${data.contextUsage.contextWindow})`
-          );
-        }
-        new Notice(info.join("\n"), 8000);
+      const result = await client.getSessionStats();
+      if (!current()) return;
+      if (!result.success || !result.data) {
+        new Notice(result.error || (isZh ? "无法获取会话统计" : "Could not load session stats"));
+        return;
       }
+      const data = result.data as any;
+      const tokens = data.tokens;
+      const count = Number.isFinite(data.totalMessages) ? data.totalMessages + (data.partialHistory ? "+" : "") : unavailable;
+      const cost = data.costKnown !== false && Number.isFinite(data.cost)
+        ? (data.costEstimated ? "≈ " : "") + "$" + data.cost.toFixed(4)
+        : unavailable;
+      const usage = data.usageKnown !== false && Number.isFinite(tokens?.total)
+        ? tokens.total + " (" + [
+            [isZh ? "输入" : "in", tokens.input], [isZh ? "输出" : "out", tokens.output],
+            [isZh ? "思考" : "thinking", tokens.thinking], [isZh ? "缓存读取" : "cache read", tokens.cacheRead],
+            [isZh ? "缓存写入" : "cache write", tokens.cacheWrite],
+          ].filter(([, n]) => Number.isFinite(n)).map(([label, n]) => label + ": " + n).join(", ") + ")"
+        : unavailable;
+      const info = [
+        (isZh ? "消息数：" : "Messages: ") + count,
+        "Tokens: " + usage,
+        (isZh ? "费用：" : "Cost: ") + cost,
+      ];
+      const context = data.contextUsage;
+      if (Number.isFinite(context?.percent)) {
+        info.push((isZh ? "上下文：" : "Context: ") + Number(context.percent.toFixed(1)) +
+          "% (" + (context.tokens ?? "?") + "/" + (context.contextWindow ?? "?") + ")");
+      }
+      new Notice(info.join("\n"), 8000);
     } catch (err) {
-      new Notice(`Failed: ${(err as Error).message}`);
+      if (current()) new Notice((isZh ? "获取会话统计失败：" : "Failed: ") + (err as Error).message);
     }
   }
 
@@ -6104,6 +6333,10 @@ export class PiAgentView extends ItemView {
       new Notice(
         getPimateUiText(this.plugin.settings.language, "piClientNotReady")
       );
+      return;
+    }
+    if (client.engine !== "pi") {
+      new Notice(this.plugin.settings.language === "zh" ? "仅 Pi 支持查看分支树。" : "Session trees require Pi.");
       return;
     }
     new SessionTreeModal(
@@ -6130,15 +6363,19 @@ export class PiAgentView extends ItemView {
       new Notice(isZh ? "Pi 进程未运行" : "Pi is not running");
       return;
     }
-    if (tab.reloadInFlight) {
-      new Notice(isZh ? "Pi 正在重新加载资源" : "Pi resources are already reloading");
+    if (client.engine !== "pi") {
+      new Notice(isZh ? "仅 Pi 支持重载扩展。" : "Extension reload requires Pi.");
+      return;
+    }
+    if (tab.reloadInFlight || tab.changingSession || tab.engineSwitch || this.tabStarts.has(tab)) {
+      new Notice(isZh ? "Pi 会话正在更新" : "The Pi session is already updating");
       return;
     }
     if (
       tab.isStreaming ||
       tab.isCompacting ||
-      this.hardSteerInFlight ||
-      this.abortInFlight ||
+      tab.hardSteerInFlight ||
+      tab.abortInFlight ||
       (tab.queueCount || 0) > 0
     ) {
       new Notice(
@@ -6172,8 +6409,6 @@ export class PiAgentView extends ItemView {
           isZh ? "Pi 当前不空闲，请稍后重试" : "Pi is not idle; try again shortly"
         );
       }
-      if (state) this.applyAuthoritativePiState(tab, state);
-
       let reloadedInProcess = false;
       let fallbackToRestart = !this.plugin.piReloadBridgePath;
       let bridgeError = "Pimate reload bridge is unavailable";
@@ -6237,10 +6472,17 @@ export class PiAgentView extends ItemView {
   }
 
   private async exportSessionToVaultNote(): Promise<void> {
-    if (!this.client) return;
+    const tab = this.activeTab;
+    const client = tab?.client;
+    if (!tab || !client || tab.changingSession) return;
+    const seq = this.tabSwitchSeq;
     const language = this.plugin.settings.language;
     try {
-      const res = await this.client.getMessages();
+      const isAgy = client.engine === "antigravity";
+      const res = isAgy
+        ? await (client as AgyAgentClient).getMessages({ limit: 0 })
+        : await client.getMessages();
+      if (!this.isCurrentTabClient(tab, client) || seq !== this.tabSwitchSeq || tab.changingSession) return;
       if (!res.success || !res.data) {
         new Notice(getPimateUiText(language, "exportMessagesFailed"));
         return;
@@ -6252,11 +6494,12 @@ export class PiAgentView extends ItemView {
       }
 
       const now = new Date();
-      const dateStr = now.toISOString().slice(0, 10);
+      const dateStr = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
       const timeStr = now.toTimeString().slice(0, 8).replace(/:/g, "-");
       const fileName = `Pimate Export ${dateStr} ${timeStr}.md`;
 
-      const isAgy = (this.activeTab?.engine || this.client.engine) === "antigravity";
+      const assistantRole = client.engine === "dsh" ? "exportDshAssistantRole" :
+        isAgy ? "exportAgyAssistantRole" : "exportAssistantRole";
       let mdContent = `# ${getPimateUiText(language, "exportTitle", { date: dateStr })}\n\n`;
       mdContent += `> ${getPimateUiText(language, "exportedAt", {
         time: now.toLocaleString(language === "zh" ? "zh-CN" : "en-US"),
@@ -6282,7 +6525,7 @@ export class PiAgentView extends ItemView {
         const roleStr = msg.role === "user"
           ? getPimateUiText(language, "exportUserRole")
           : msg.role === "assistant"
-            ? getPimateUiText(language, isAgy ? "exportAgyAssistantRole" : "exportAssistantRole")
+            ? getPimateUiText(language, assistantRole)
             : msg.role;
         mdContent += `### ${roleStr}\n\n`;
         if (typeof msg.content === "string") {
@@ -6332,19 +6575,25 @@ export class PiAgentView extends ItemView {
 
   private async showResumeSelector(): Promise<void> {
     try {
-      const isAgy = this.activeTab?.engine === "antigravity";
-      const isDsh = this.activeTab?.engine === "dsh";
+      const tab = this.activeTab;
+      const seq = this.tabSwitchSeq;
+      const current = () => !this.viewClosed && tab === this.activeTab && this.tabSwitchSeq === seq;
+      const isAgy = tab?.engine === "antigravity";
+      const isDsh = tab?.engine === "dsh";
       const sessions = await this.listResumeSessionsForActiveEngine();
+      if (!current()) return;
       if (sessions.length === 0) {
         new Notice("No previous sessions found");
         return;
       }
       new ResumeSessionSuggestModal(this.app, sessions, async (session) => {
+        if (!current()) return;
         if (isAgy || isDsh) {
           await this.openResumeSession(session);
           return;
         }
         new ResumeActionModal(this.app, session, async (action) => {
+          if (!current()) return;
           if (action === "open") await this.openResumeSession(session);
           if (action === "delete") await this.deleteResumeSession(session);
         }).open();
@@ -6357,7 +6606,7 @@ export class PiAgentView extends ItemView {
   private async listAgyHistoryBuckets(): Promise<AgyHistoryBuckets> {
     const workspacePath = this.getCurrentAgyWorkspacePath();
     const empty: AgyHistoryBuckets = { current: [], unassigned: [], all: [] };
-    if (!workspacePath) return empty;
+    if (!workspacePath || this.viewClosed) return empty;
 
     const cached = this.agyHistoryCache;
     if (
@@ -6368,9 +6617,24 @@ export class PiAgentView extends ItemView {
       return cached.buckets;
     }
 
-    const [usageSnapshots] = await Promise.all([
-      AgyUsageStore.readAll(),
-    ]);
+    if (this.agyHistoryLoad?.workspacePath === workspacePath) return this.agyHistoryLoad.task;
+    const task = AgyUsageStore.readAll().then(usageSnapshots => {
+      if (this.viewClosed || this.agyHistoryLoad?.task !== task ||
+          this.getCurrentAgyWorkspacePath() !== workspacePath) return empty;
+      return this.buildAgyHistoryBuckets(workspacePath, usageSnapshots);
+    });
+    this.agyHistoryLoad = { workspacePath, task };
+    try {
+      return await task;
+    } finally {
+      if (this.agyHistoryLoad?.task === task) this.agyHistoryLoad = undefined;
+    }
+  }
+
+  private buildAgyHistoryBuckets(
+    workspacePath: string,
+    usageSnapshots: Awaited<ReturnType<typeof AgyUsageStore.readAll>>
+  ): AgyHistoryBuckets {
     // AGY's metadata cache is global. Do the one synchronous scan once, then
     // classify it against Pimate's vault-owned index and usage journal.
     const summaries = AgyAgentClient.listConversations();
@@ -6510,17 +6774,12 @@ export class PiAgentView extends ItemView {
         continue;
       }
       const key = this.normalizeAgySessionTitleKey(summary.conversationId);
-      const scopeOverride = this.getAgyConversationScopeOverride(summary.conversationId);
-      const scope: NonNullable<ResumeSessionItem["agyHistoryScope"]> =
-        scopeOverride === "current"
-          ? "current"
-          : scopeOverride === "unassigned"
-            ? "unassigned"
-            : currentIds.has(key)
-              ? "current"
-              : summary.workspaceUris.length === 0
-                ? "unassigned"
-                : "other";
+      // Metadata can gain a workspace after the user classified an unscoped
+      // conversation. Never let a stale override undo the ownership check.
+      const scope = isExplicitlyForeign(summary) ? "other"
+        : currentIds.has(key) ? "current"
+        : !summary.workspaceUris.length || this.getAgyConversationScopeOverride(key) === "unassigned"
+          ? "unassigned" : "other";
       const item = toItem(summary, scope);
       all.push(item);
       if (scope === "current") current.push(item);
@@ -6539,7 +6798,7 @@ export class PiAgentView extends ItemView {
       createdAt: Date.now(),
       buckets,
     };
-    if (indexChanged) void this.plugin.saveSettings();
+    if (indexChanged) this.runAsync(() => this.plugin.saveSettings());
     return buckets;
   }
 
@@ -6567,12 +6826,18 @@ export class PiAgentView extends ItemView {
       return;
     }
     const active = this.activeTab;
-    const transition = active?.engineSwitch;
+    if (!active || this.viewClosed || active.changingSession) return;
+    const transition = active.engineSwitch;
     if (transition) {
       const switchSeq = this.tabSwitchSeq;
       const client = await transition.ready;
       if (this.viewClosed || this.activeTab !== active || this.tabSwitchSeq !== switchSeq ||
         !client || active?.client !== client) return;
+    }
+    if (this.tabStarts.has(active)) {
+      const seq = this.tabSwitchSeq;
+      await this.tabStarts.get(active)?.catch(() => undefined);
+      if (this.viewClosed || this.activeTab !== active || this.tabSwitchSeq !== seq) return;
     }
     const engine = session.engine === "dsh" ? "dsh"
       : session.engine === "antigravity" || session.conversationId ? "antigravity" : "pi";
@@ -6593,321 +6858,159 @@ export class PiAgentView extends ItemView {
         }
       }
     }
-    if (session.engine === "dsh") {
-      const tab = this.activeTab;
-      const client = tab?.client;
-      const id = session.conversationId;
-      if (!tab || !(client instanceof DshAgentClient) || !id || tab.isStreaming) return;
-      const existing = this.tabs.find(item => item.engine === "dsh" && item.sessionId === id);
-      if (existing) { await this.switchToTab(existing.id); return; }
-      const result = await client.switchSession(id);
-      if (!result.success) throw new Error(result.error || "Failed to resume DSH session.");
-      if (tab.client !== client || !this.tabs.includes(tab)) return;
-      tab.sessionId = id;
-      tab.label = session.label;
-      tab.restored = true;
-      tab.pendingManualTitle = undefined;
-      await this.syncTabStateFromPi(tab);
-      if (tab.client !== client || tab.sessionId !== id || !this.tabs.includes(tab)) return;
-      await this.persistSessionTabs();
-      if (tab === this.activeTab) await this.switchToTab(tab.id);
-      return;
-    }
-    if (session.engine === "antigravity" || session.conversationId) {
+    if (this.activeTab !== active || !sessionKey || this.viewClosed) return;
+    if (engine === "pi" && this.deletingPiSessions.has(sessionKey)) return;
+    if (engine === "antigravity" && this.deletingAgyConversations?.has(sessionKey.toLowerCase())) return;
+    if (engine === "antigravity") {
       await this.openAgyResumeSession(session);
       return;
     }
-
-    if (!active || this.activeTab !== active) return;
-    active.piFailure = undefined;
-    active.piCancelled = false;
-
-    const isZh = this.plugin.settings.language === "zh";
-
-    const existing = this.tabs.find((tab) => tab.sessionFile?.toLowerCase() === session.path?.toLowerCase());
-    if (existing) {
-      await this.switchToTab(existing.id);
+    if (engine !== (active.engine ?? "pi")) return;
+    if (engine === "pi" && !this.isSessionFileInCurrentWorkspace(session.path, true)) {
+      new Notice(this.plugin.settings.language === "zh"
+        ? "Pi 会话文件不存在或属于其他工作区。" : "This Pi session is missing or belongs to another workspace.");
       return;
     }
-
-    // If the session belongs to a different workspace (different CWD), we
-    // cannot just hot-switch — the running Pi child process is pinned to the
-    // current vault. Force a destroy + recreate so ensureTabClient picks up
-    // the new session file on the next start.
-    const crossWorkspace = !this.isSessionFileInCurrentWorkspace(session.path);
-    if (crossWorkspace && active.client) {
-      await active.client.destroy();
-      active.client = null;
-    }
-
-    // 核心优化：若进程已运行，先秒开渲染本地尾部记录，再热切换 session 文件并校准分支树
-    if (active.client && active.client.isRunning()) {
-      const switchSeq = ++this.tabSwitchSeq;
-      const limit = this.plugin.settings.maxHistoryDisplay;
-      const preview = this.readLastMessagesFromFile(
-        session.path,
-        limit > 0 ? limit : 100
-      );
-      if (preview.messages.length > 0) {
-        this.resetActiveRenderState();
-        if (this.chatContainer) this.clearChatContainer();
-        this.renderedMessages = [];
-        this.historyBannerEl = null;
-        this.renderEmptyState();
-        this.activeBranchHistory = null;
-        this.historyShownCount = preview.messages.length;
-        this.historyTotalCount = preview.total;
-        this.historyHasMoreRemote = Boolean(preview.truncated);
-        this.renderHistoryMessages(preview.messages);
-        this.renderHistoryBanner();
-        this.scrollToBottom(true, true);
-      }
-      try {
-        this.setStatus(isZh ? "正在载入历史会话..." : "Restoring session...", "thinking");
-        const result = await active.client.switchSession(session.path);
-        if (this.viewClosed || this.tabSwitchSeq !== switchSeq || this.activeTab !== active) {
-          return;
-        }
-        if (!result.success || (result.data as any)?.cancelled) {
-          if (preview.messages.length > 0) {
-            await this.reloadAfterSessionRebind().catch(() => undefined);
-          }
-          this.setStatus("Ready", "ok");
-          new Notice(isZh ? "切换历史会话失败" : "Failed to switch session");
-          return;
-        }
-        active.sessionFile = session.path;
-        active.label = session.label;
-        active.pendingManualTitle = undefined;
-        active.sessionId = undefined;
-        active.restored = true;
-
-        await this.applyTabRuntimePreferences(active);
-        if (this.viewClosed || this.tabSwitchSeq !== switchSeq || this.activeTab !== active) {
-          return;
-        }
-
-        await this.reloadAfterSessionRebind();
-        this.renderTabs();
-        this.setStatus("Ready", "ok");
-        this.updateButtons();
-        await this.persistSessionTabs();
-        return;
-      } catch (err) {
-        if (this.viewClosed || this.tabSwitchSeq !== switchSeq || this.activeTab !== active) {
-          return;
-        }
-        if (preview.messages.length > 0) {
-          await this.reloadAfterSessionRebind().catch(() => undefined);
-        }
-        this.setStatus("Ready", "ok");
-        new Notice(isZh ? `切换历史会话出错: ${(err as Error).message}` : `Switch error: ${(err as Error).message}`);
-        // 异常则降级到传统的销毁重建流程
-      }
-    }
-
-    if (active.client) {
-      await active.client.destroy();
-      active.client = null;
-    }
-
-    active.sessionFile = session.path;
-    active.label = session.label;
-    active.pendingManualTitle = undefined;
-    active.sessionId = undefined;
-    active.restored = true;
-
-    this.resetActiveRenderState();
-    if (this.chatContainer) this.clearChatContainer();
-    this.renderedMessages = [];
-
-    await this.switchToTab(active.id);
+    await this.resumeTabSession(active, session, sessionKey);
   }
 
   private async openAgyResumeSession(session: ResumeSessionItem): Promise<void> {
     const active = this.activeTab;
     const conversationId = session.conversationId?.trim();
     const isZh = this.plugin.settings.language === "zh";
-    if (!active || !conversationId) return;
-    if (active.engine !== "antigravity") {
-      new Notice(
-        isZh
-          ? "当前会话卡不是 AGY，无法载入 AGY 历史会话"
-          : "The active tab is not using Antigravity, so this conversation cannot be loaded here"
-      );
-      return;
-    }
+    if (!active || !conversationId || active.engine !== "antigravity") return;
     if (!AgyAgentClient.conversationExists(conversationId)) {
       new Notice(isZh ? "AGY 历史会话不存在或已被删除" : "Antigravity conversation was not found");
       return;
     }
     if (this.getAgyConversationWorkspaceStatus(conversationId) === "foreign") {
-      new Notice(
-        isZh
-          ? "该 AGY 会话属于其他工作区，不能载入当前 Vault"
-          : "This Antigravity conversation belongs to another workspace and cannot be loaded here"
-      );
+      new Notice(isZh ? "该 AGY 会话属于其他工作区，不能载入当前 Vault"
+        : "This Antigravity conversation belongs to another workspace and cannot be loaded here");
       return;
     }
+    await this.resumeTabSession(active, session, conversationId);
+  }
 
-    const existing = this.tabs.find(
-      (tab) => tab.engine === "antigravity" && tab.sessionId === conversationId
-    );
+  /** Invalidate outstanding history, state and fork reads before a native rebind. */
+  private beginSessionChange(tab: ChatTab): boolean {
+    if (this.viewClosed || tab !== this.activeTab) return false;
+    if (tab.changingSession || tab.engineSwitch || tab.isStreaming || tab.isCompacting ||
+        tab.reloadInFlight || tab.attachmentReads || tab.savingImages || tab.queueCount ||
+        tab.pendingUIRequests?.length || tab.abortInFlight || tab.hardSteerInFlight) {
+      new Notice(this.plugin.settings.language === "zh"
+        ? "请等待当前会话任务完成后再切换。" : "Wait for the current session's work to finish.");
+      return false;
+    }
+    tab.changingSession = true;
+    tab.syncSeq = (tab.syncSeq ?? 0) + 1;
+    tab.statsSeq = (tab.statsSeq ?? 0) + 1;
+    ++this.tabSwitchSeq;
+    ++this.historyLoadSeq;
+    ++this.forkScopeVersion;
+    this.closeModelPopup();
+    this.closeEffortPopup();
+    this.setStatus(this.plugin.settings.language === "zh" ? "正在切换会话…" : "Switching sessions…", "thinking");
+    return true;
+  }
+
+  private clearPreviousSessionState(tab: ChatTab): void {
+    this.cancelAutoTitle(tab);
+    tab.piHasMessages = undefined;
+    tab.pendingManualTitle = undefined;
+    tab.pendingUserImages = [];
+    tab.requiresBranchHistoryRpc = false;
+    tab.historySnapshot = undefined;
+    tab.piFailure = undefined;
+    tab.piCancelled = false;
+    tab.activityNotice = undefined;
+    tab.smartReviewContinues = 0;
+    tab.smartReviewOriginalGoal = null;
+    tab.reviewGeneration = (tab.reviewGeneration ?? 0) + 1;
+    tab.syncSeq = (tab.syncSeq ?? 0) + 1;
+    tab.statsSeq = (tab.statsSeq ?? 0) + 1;
+    tab.speedStartedAt = tab.speedHideAt = tab.lastSpeedTps = null;
+    tab.speedWaiting = false;
+    tab.speedEstimatedTokens = 0;
+  }
+
+  private async finishSessionChange(tab: ChatTab): Promise<void> {
+    tab.changingSession = false;
+    tab.restoringKey = undefined;
+    if (this.viewClosed || !this.tabs.includes(tab)) return;
+    this.scheduleTabTrim();
+    this.renderTabs();
+    // A successful native switch is authoritative, even if its tab is now in
+    // the background. Only the still-visible tab can replace the shared DOM.
+    const refresh = this.activeTab === tab ? this.switchToTab(tab.id, tab.client ?? undefined) : undefined;
+    await Promise.all([this.persistSessionTabs(), refresh]);
+  }
+
+  private async resumeTabSession(tab: ChatTab, session: ResumeSessionItem, key: string): Promise<void> {
+    const engine = tab.engine ?? "pi";
+    const zh = this.plugin.settings.language === "zh";
+    const existing = this.tabs.find(item => (item.engine ?? "pi") === engine &&
+      (engine === "pi" ? item.sessionFile?.toLowerCase() : item.sessionId) === key);
     if (existing) {
       await this.switchToTab(existing.id);
       return;
     }
-
-    if (active.isStreaming) {
-      new Notice(
-        isZh
-          ? "当前会话正在生成中，请先等待或停止"
-          : "The current conversation is still generating; wait or stop it first"
-      );
+    if (tab.sendsInFlight || this.tabs.some(item => item.engine === tab.engine && item.restoringKey === key)) {
+      new Notice(zh ? "会话仍在处理中，请稍后重试。" : "A session operation is in progress. Try again shortly.");
       return;
     }
-
-    const client = active.client;
-    if (client?.engine === "antigravity" && client.isRunning()) {
-      const previousSessionFile = active.sessionFile;
-      const previousSessionId = active.sessionId;
-      const previousLabel = active.label;
-      const previousPendingManualTitle = active.pendingManualTitle;
-      const previousRestored = active.restored;
-      const previousSnapshot = active.historySnapshot;
-      const switchSeq = ++this.tabSwitchSeq;
-      const restorePreviousTabState = () => {
-        active.sessionFile = previousSessionFile;
-        active.sessionId = previousSessionId;
-        active.label = previousLabel;
-        active.pendingManualTitle = previousPendingManualTitle;
-        active.restored = previousRestored;
-        active.historySnapshot = previousSnapshot;
-        this.renderTabs();
-      };
-
-      active.sessionFile = undefined;
-      active.sessionId = conversationId;
-      active.label = session.label;
-      active.pendingManualTitle = undefined;
-      active.restored = true;
-      active.historySnapshot = undefined;
-
-      const limit = this.plugin.settings.maxHistoryDisplay;
-      const preview = AgyAgentClient.readTranscriptSnapshot(
-        conversationId,
-        limit > 0 ? limit : 0
-      );
-      this.resetActiveRenderState();
-      if (this.chatContainer) this.clearChatContainer();
-      this.renderedMessages = [];
-      this.historyBannerEl = null;
-      this.renderEmptyState();
-      this.activeBranchHistory = preview.hasMore ? null : preview.messages;
-      this.historyShownCount = preview.messages.length;
-      this.historyTotalCount = preview.messages.length;
-      this.historyHasMoreRemote = preview.hasMore;
-      for (const message of preview.messages) {
-        this.renderMessageFromHistory(message);
-      }
-      this.renderHistoryBanner();
-      this.scrollToBottom(true, true);
-      this.renderTabs();
-
-      try {
-        this.setStatus(isZh ? "正在连接历史会话..." : "Connecting session...", "thinking");
-        const result = await (client as AgyAgentClient).switchSession(conversationId, {
-          modelId: active.modelId,
-          effort: active.thinkingLevel,
-        });
-        if (
-          this.viewClosed ||
-          this.tabSwitchSeq !== switchSeq ||
-          this.activeTab !== active ||
-          active.client !== client
-        ) {
-          return;
+    if (!this.beginSessionChange(tab)) return;
+    tab.restoringKey = key;
+    const client = tab.client;
+    try {
+      if (client?.isRunning()) {
+        // Keep the previous binding until the engine confirms the change. A
+        // failed switch must never persist a preview as the real session.
+        const limit = this.plugin.settings.maxHistoryDisplay;
+        const preview = engine === "antigravity" ? AgyAgentClient.readTranscriptSnapshot(key, limit > 0 ? limit : 0)
+          : engine === "pi" ? this.readLastMessagesFromFile(session.path, limit > 0 ? limit : 100) : null;
+        if (preview?.messages.length) {
+          this.resetTabTranscriptView();
+          this.renderHistoryMessages(preview.messages);
+          this.scrollToBottom(true, true);
         }
+        const result = engine === "antigravity"
+          ? await (client as AgyAgentClient).switchSession(key, { modelId: tab.modelId, effort: tab.thinkingLevel })
+          : await client.switchSession(engine === "pi" ? session.path : key);
+        if (this.viewClosed || tab.client !== client || !this.tabs.includes(tab)) return;
         if (!result.success || (result.data as any)?.cancelled) {
-          restorePreviousTabState();
-          await this.reloadAfterSessionRebind();
-          this.setStatus("Ready", "ok");
-          new Notice(
-            isZh
-              ? result.error || "切换历史会话失败"
-              : result.error || "Failed to switch Antigravity conversation"
-          );
+          new Notice(result.error || (zh ? "切换历史会话失败" : "Failed to switch session"));
           return;
         }
-
-        this.client = active.client;
-        await this.applyTabRuntimePreferences(active);
-        if (this.viewClosed || this.tabSwitchSeq !== switchSeq || this.activeTab !== active) {
-          return;
-        }
-        await this.recordAgyConversationResume(conversationId, session.preview);
-        if (preview.messages.length > 0) {
-          (client as AgyAgentClient).primeHistorySnapshot(
-            conversationId,
-            preview,
-            limit > 0 ? limit : 0
-          );
-        }
-        const needsReload =
-          preview.messages.length === 0 ||
-          (client as AgyAgentClient).invalidateHistoryCacheIfStale();
-        if (needsReload) {
-          await this.reloadAfterSessionRebind();
-        } else {
-          active.historySnapshot = {
-            client,
-            sessionFile: active.sessionFile,
-            sessionId: active.sessionId,
-            messages: preview.messages,
-            total: preview.messages.length,
-            complete: !preview.hasMore,
-            partialHistory: preview.hasMore,
-          };
-          await this.refreshStateDisplay();
-          await this.persistSessionTabs();
-        }
-        this.renderTabs();
-        this.setStatus("Ready", "ok");
-        this.updateButtons();
-        return;
-      } catch (err) {
-        if (this.viewClosed || this.tabSwitchSeq !== switchSeq || this.activeTab !== active) {
-          return;
-        }
-        restorePreviousTabState();
-        await this.reloadAfterSessionRebind().catch(() => undefined);
-        this.setStatus("Ready", "ok");
-        new Notice(
-          isZh
-            ? `切换历史会话出错: ${(err as Error).message}`
-            : `Switch error: ${(err as Error).message}`
-        );
-        return;
+      } else if (client) {
+        this.detachTabClient(tab, false);
       }
-    }
 
-    if (active.client) {
-      await active.client.destroy().catch(() => undefined);
-      active.client = null;
+      this.clearPreviousSessionState(tab);
+      tab.sessionFile = engine === "pi" ? session.path : undefined;
+      tab.sessionId = engine === "pi" ? undefined : key;
+      tab.label = session.label;
+      tab.restored = true;
+      if (tab.client) await this.applyTabRuntimePreferences(tab);
+      if (engine === "antigravity" && tab.sessionId === key && !this.viewClosed && this.tabs.includes(tab)) {
+        await this.recordAgyConversationResume(key, session.preview);
+      }
+    } catch (err) {
+      if (!this.viewClosed && this.tabs.includes(tab)) {
+        new Notice((zh ? "恢复会话时出错：" : "Session restore error: ") + (err as Error).message);
+      }
+    } finally {
+      await this.finishSessionChange(tab);
     }
-    active.sessionFile = undefined;
-    active.sessionId = conversationId;
-    active.label = session.label;
-    active.pendingManualTitle = undefined;
-    active.restored = true;
-    this.resetActiveRenderState();
-    if (this.chatContainer) this.clearChatContainer();
-    this.renderedMessages = [];
-    await this.switchToTab(active.id);
-    const restoredClient = active.client as AgentClient | null;
-    if (restoredClient?.isRunning()) {
-      await this.recordAgyConversationResume(conversationId, session.preview);
-    }
+  }
+
+  private listenOutsidePopup(anchor: HTMLElement, popup: HTMLElement, close: () => void): () => void {
+    // A pop-out window can lose focus before its popup closes.
+    const doc = anchor.ownerDocument;
+    const outside = (e: PointerEvent) => {
+      if (!popup.contains(e.target as Node) && !anchor.contains(e.target as Node)) close();
+    };
+    doc.addEventListener("pointerdown", outside);
+    return () => doc.removeEventListener("pointerdown", outside);
   }
 
   private async toggleModelPopup(anchorEl: HTMLElement): Promise<void> {
@@ -6978,17 +7081,7 @@ export class PiAgentView extends ItemView {
       loadingEl.setText(isZh ? "正在加载模型列表..." : "Loading models...");
       
       // 注册关闭事件，使得即使在 Loading 期间，用户点击别处也能随时关闭它！
-      this.modelOutsideClickHandler = (e: MouseEvent) => {
-        if (this.modelPopupEl && !this.modelPopupEl.contains(e.target as Node) && !anchorEl.contains(e.target as Node)) {
-          this.closeModelPopup();
-        }
-      };
-      const handler = this.modelOutsideClickHandler;
-      window.setTimeout(() => {
-        if (isCurrent() && this.modelOutsideClickHandler === handler) {
-          activeDocument.addEventListener("pointerdown", handler);
-        }
-      }, 0);
+      this.modelPopupCleanup = this.listenOutsidePopup(anchorEl, this.modelPopupEl, () => this.closeModelPopup());
     }
 
     try {
@@ -7023,10 +7116,8 @@ export class PiAgentView extends ItemView {
       this.modelPopupEl.remove();
       this.modelPopupEl = null;
     }
-    if (this.modelOutsideClickHandler) {
-      activeDocument.removeEventListener("pointerdown", this.modelOutsideClickHandler);
-      this.modelOutsideClickHandler = null;
-    }
+    this.modelPopupCleanup?.();
+    this.modelPopupCleanup = undefined;
   }
 
   private renderModelPopup(anchorEl: HTMLElement, models: PiModel[]): void {
@@ -7112,17 +7203,7 @@ export class PiAgentView extends ItemView {
       }
     }
 
-    this.modelOutsideClickHandler = (e: MouseEvent) => {
-      if (this.modelPopupEl && !this.modelPopupEl.contains(e.target as Node) && !anchorEl.contains(e.target as Node)) {
-        this.closeModelPopup();
-      }
-    };
-    const handler = this.modelOutsideClickHandler;
-    window.setTimeout(() => {
-      if (!this.viewClosed && this.modelPopupEl && this.modelOutsideClickHandler === handler) {
-        activeDocument.addEventListener("pointerdown", handler);
-      }
-    }, 0);
+    this.modelPopupCleanup = this.listenOutsidePopup(anchorEl, this.modelPopupEl, () => this.closeModelPopup());
   }
 
   private async toggleEffortPopup(anchorEl: HTMLElement): Promise<void> {
@@ -7159,21 +7240,7 @@ export class PiAgentView extends ItemView {
           this.effortPopupEl = loadingPopup;
           const loadingEl = loadingPopup.createDiv("pi-agent-model-popup-group-title");
           loadingEl.setText(isZh ? "正在加载思考强度..." : "Loading effort options...");
-          this.effortOutsideClickHandler = (e: MouseEvent) => {
-            if (
-              this.effortPopupEl &&
-              !this.effortPopupEl.contains(e.target as Node) &&
-              !anchorEl.contains(e.target as Node)
-            ) {
-              this.closeEffortPopup();
-            }
-          };
-          const handler = this.effortOutsideClickHandler;
-          window.setTimeout(() => {
-            if (isCurrent() && this.effortOutsideClickHandler === handler) {
-              activeDocument.addEventListener("pointerdown", handler);
-            }
-          }, 0);
+          this.effortPopupCleanup = this.listenOutsidePopup(anchorEl, this.effortPopupEl, () => this.closeEffortPopup());
         }
         const models = await AgyAgentClient.getAvailableModels(agyPath);
         if (!isCurrent()) return;
@@ -7190,10 +7257,8 @@ export class PiAgentView extends ItemView {
       if (loadingPopup && this.effortPopupEl === loadingPopup) {
         loadingPopup.remove();
         this.effortPopupEl = null;
-        if (this.effortOutsideClickHandler) {
-          activeDocument.removeEventListener("pointerdown", this.effortOutsideClickHandler);
-          this.effortOutsideClickHandler = null;
-        }
+        this.effortPopupCleanup?.();
+        this.effortPopupCleanup = undefined;
       }
       this.renderEffortPopup(anchorEl);
     } finally {
@@ -7209,10 +7274,8 @@ export class PiAgentView extends ItemView {
       this.effortPopupEl.remove();
       this.effortPopupEl = null;
     }
-    if (this.effortOutsideClickHandler) {
-      activeDocument.removeEventListener("pointerdown", this.effortOutsideClickHandler);
-      this.effortOutsideClickHandler = null;
-    }
+    this.effortPopupCleanup?.();
+    this.effortPopupCleanup = undefined;
   }
 
   // ─── Thinking level options derivation ────────────────────────────────────
@@ -7393,17 +7456,7 @@ export class PiAgentView extends ItemView {
       }
     }
 
-    this.effortOutsideClickHandler = (e: MouseEvent) => {
-      if (this.effortPopupEl && !this.effortPopupEl.contains(e.target as Node) && !anchorEl.contains(e.target as Node)) {
-        this.closeEffortPopup();
-      }
-    };
-    const handler = this.effortOutsideClickHandler;
-    window.setTimeout(() => {
-      if (!this.viewClosed && this.effortPopupEl && this.effortOutsideClickHandler === handler) {
-        activeDocument.addEventListener("pointerdown", handler);
-      }
-    }, 0);
+    this.effortPopupCleanup = this.listenOutsidePopup(anchorEl, this.effortPopupEl, () => this.closeEffortPopup());
   }
 
   private renderAgyOrchestratorPopup(
@@ -7592,17 +7645,7 @@ export class PiAgentView extends ItemView {
         .catch(() => undefined);
     }
 
-    this.effortOutsideClickHandler = (e: MouseEvent) => {
-      if (this.effortPopupEl && !this.effortPopupEl.contains(e.target as Node) && !anchorEl.contains(e.target as Node)) {
-        this.closeEffortPopup();
-      }
-    };
-    const handler = this.effortOutsideClickHandler;
-    window.setTimeout(() => {
-      if (!this.viewClosed && this.effortPopupEl && this.effortOutsideClickHandler === handler) {
-        activeDocument.addEventListener("pointerdown", handler);
-      }
-    }, 0);
+    this.effortPopupCleanup = this.listenOutsidePopup(anchorEl, this.effortPopupEl, () => this.closeEffortPopup());
   }
 
   private async toggleHistoryPanel(): Promise<void> {
@@ -8124,11 +8167,11 @@ export class PiAgentView extends ItemView {
             : `Delete “${session.label}”? This deletes the original AGY conversation and cannot be undone.`,
           resolve).open();
       });
-      if (!confirmed || this.deletingAgyConversations.has(key)) return;
+      if (!confirmed || this.viewClosed || this.deletingAgyConversations.has(key)) return;
       this.deletingAgyConversations.add(key);
       try {
         const open = this.tabs.some(tab => tab.engine === "antigravity" &&
-          this.getAgyConversationId(tab).toLowerCase() === key);
+          (this.getAgyConversationId(tab).toLowerCase() === key || tab.restoringKey?.toLowerCase() === key));
         if (open) {
           new Notice(isZh ? "请先关闭使用此会话的标签页，再删除历史记录。" : "Close the tab using this conversation before deleting it.");
           return;
@@ -8139,6 +8182,7 @@ export class PiAgentView extends ItemView {
         if (pending.some(([client]) => this.closingTabClients.has(client))) {
           throw new Error(isZh ? "原会话客户端未能退出" : "The conversation client could not be closed");
         }
+        if (this.viewClosed) return;
         await AgyAgentClient.deleteConversation(id, this.plugin.settings.agyPath);
         this.deleteAgySessionTitle(id);
         this.setAgyConversationScopeOverride(id, null);
@@ -8157,6 +8201,11 @@ export class PiAgentView extends ItemView {
       }
       return;
     }
+    const path = session.path;
+    const key = path.toLowerCase();
+    const validTarget = () => path.endsWith(".jsonl") && this.isSessionFileInCurrentWorkspace(path) &&
+      relative(this.getSessionDirectory(), path) === basename(path);
+    if (this.deletingPiSessions.has(key) || !validTarget()) return;
     const confirmed = await new Promise<boolean>((resolve) => {
       new PiAgentConfirmModal(
         this.app,
@@ -8165,33 +8214,42 @@ export class PiAgentView extends ItemView {
         resolve
       ).open();
     });
-    if (!confirmed) return;
-    const tab = this.tabs.find((item) => item.sessionFile?.toLowerCase() === session.path?.toLowerCase());
-    if (tab) await this.closeTab(tab.id);
+    if (!confirmed || this.viewClosed || this.deletingPiSessions.has(key)) return;
+    this.deletingPiSessions.add(key);
     try {
-      unlinkSync(session.path);
-      if (this.deleteSessionTitle(session.path)) {
-        await this.plugin.saveSettings();
+      const tab = this.tabs.find(item => item.sessionFile?.toLowerCase() === key || item.restoringKey === key);
+      if (tab) {
+        if (tab.changingSession || tab.isStreaming || tab.isCompacting || tab.reloadInFlight ||
+            tab.sendsInFlight || tab.queueCount || this.tabStarts.has(tab)) {
+          new Notice(this.plugin.settings.language === "zh" ? "请先停止会话再删除。" : "Stop the active session before deleting it.");
+          return;
+        }
+        await this.closeTab(tab.id);
       }
+      const pending = [...this.closingTabClients].filter(([client, entry]) =>
+        client.engine === "pi" && entry.sessionKey === key);
+      await Promise.all(pending.map(([, entry]) => entry.cleanup));
+      if (this.viewClosed) return;
+      if (pending.some(([client]) => this.closingTabClients.has(client)) ||
+          this.tabs.some(item => item.sessionFile?.toLowerCase() === key || item.restoringKey === key)) {
+        throw new Error("The session is still open.");
+      }
+      if (!validTarget() || !lstatSync(path).isFile()) throw new Error("Invalid session file.");
+      unlinkSync(path);
+      this.resumeSessionPreviewCache.delete(path);
+      if (this.deleteSessionTitle(path)) await this.plugin.saveSettings();
       new Notice("Session deleted");
     } catch (err) {
       new Notice(`Failed to delete session: ${(err as Error).message}`);
+    } finally {
+      this.deletingPiSessions.delete(key);
     }
   }
 
   private encodeWorkspacePath(vaultPath: string): string {
-    let p = vaultPath.replace(/\\/g, "/");
-    if (p.match(/^[A-Za-z]:/)) {
-      const drive = p[0].toUpperCase();
-      let rest = p.slice(2);
-      if (rest.startsWith("/")) rest = rest.slice(1);
-      const restEncoded = rest.replace(/\//g, "-");
-      return `--${drive}--${restEncoded}--`;
-    } else {
-      if (p.startsWith("/")) p = p.slice(1);
-      if (p.endsWith("/")) p = p.slice(0, -1);
-      return `--${p.replace(/\//g, "-")}--`;
-    }
+    // Match Pi's getDefaultSessionDirPath, including drive letters and colons.
+    const normalized = vaultPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    return "--" + normalized.replace(/^\//, "").replace(/[/:]/g, "-") + "--";
   }
 
   private getSessionDirectory(): string {
@@ -8227,63 +8285,63 @@ export class PiAgentView extends ItemView {
       this.plugin.settings.activeSessionFile ||
       this.plugin.settings.sessionTabs?.find((tab) => tab.sessionFile)?.sessionFile ||
       "";
-    return sessionFile ? dirname(sessionFile) : "";
+    return sessionFile && this.isSessionFileInCurrentWorkspace(sessionFile) && existsSync(dirname(sessionFile))
+      ? dirname(sessionFile) : "";
   }
 
   private listResumeSessions(directory: string): ResumeSessionItem[] {
-    const files: Array<{ name: string; path: string; mtimeMs: number; size: number }> = [];
+    const vaultPath = (this.app?.vault?.adapter as any)?.getBasePath?.() || "";
+    const files: Array<{ name: string; path: string; mtimeMs: number; ctimeMs: number; size: number }> = [];
 
     for (const name of readdirSync(directory)) {
       if (!name.endsWith(".jsonl")) continue;
 
       const path = join(directory, name);
       try {
-        const stat = statSync(path);
+        const stat = lstatSync(path);
         if (!stat.isFile()) continue;
-        files.push({ name, path, mtimeMs: stat.mtimeMs, size: stat.size });
+        files.push({ name, path, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size });
       } catch {
         // A session can disappear while the directory is being scanned.
       }
     }
 
     files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const seen = new Set(files.map(file => file.path));
+    for (const path of this.resumeSessionPreviewCache.keys()) {
+      if (!seen.has(path)) this.resumeSessionPreviewCache.delete(path);
+    }
 
-    return files.map(({ name, path, mtimeMs, size }) => {
-      const cached = this.resumeSessionPreviewCache.get(path);
-      const preview =
-        cached && cached.mtimeMs === mtimeMs && cached.size === size
-          ? cached.preview
-          : this.readSessionPreview(path);
-
-      if (!cached || cached.mtimeMs !== mtimeMs || cached.size !== size) {
-        this.resumeSessionPreviewCache.set(path, { mtimeMs, size, preview });
+    const sessions: ResumeSessionItem[] = [];
+    for (const { name, path, mtimeMs, ctimeMs, size } of files) {
+      let cached = this.resumeSessionPreviewCache.get(path);
+      if (!cached || cached.mtimeMs !== mtimeMs || cached.ctimeMs !== ctimeMs || cached.size !== size) {
+        cached = { mtimeMs, ctimeMs, size, preview: this.readSessionPreview(path, vaultPath) };
+        this.resumeSessionPreviewCache.set(path, cached);
       }
-
-      const customTitle = this.getSessionTitle(path);
-      return {
+      const { preview } = cached;
+      if (preview === null) continue;
+      sessions.push({
         path,
-        label:
-          customTitle ||
+        label: this.getSessionTitle(path) ||
           (preview ? preview.slice(0, 24) : basename(name, ".jsonl").slice(0, 12)),
         mtime: mtimeMs,
         preview,
-      };
-    });
+      });
+    }
+    return sessions;
   }
 
-  private readSessionPreview(path: string): string {
+  private readSessionPreview(path: string, vaultPath: string, headerOnly = false, expectedId?: string): string | null {
     let fd: number | null = null;
     try {
       fd = openSync(path, "r");
-      const buffer = Buffer.alloc(SESSION_PREVIEW_MAX_BYTES);
+      const buffer = Buffer.alloc(headerOnly ? 8192 : SESSION_PREVIEW_MAX_BYTES);
       const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
       const text = buffer.subarray(0, bytesRead).toString("utf8");
-      // Ignore a possibly truncated final JSONL line. Earlier lines contain
-      // the session metadata and normally the first user message we need.
-      const lastNewline = text.lastIndexOf("\n");
-      const completeText = lastNewline >= 0 ? text.slice(0, lastNewline) : text;
-
-      for (const line of completeText.split(/\r?\n/)) {
+      // JSON.parse below ignores an incomplete trailing record. A complete
+      // final record without a newline is valid JSONL and must be searchable.
+      for (const line of text.split(/\r?\n/)) {
         if (!line.trim()) continue;
         let entry: any;
         try {
@@ -8291,8 +8349,11 @@ export class PiAgentView extends ItemView {
         } catch {
           continue;
         }
-        const content = entry.message?.content ?? entry.content;
-        const role = entry.message?.role ?? entry.role;
+        if (entry?.type === "session" && vaultPath && typeof entry.cwd === "string" && entry.cwd &&
+            this.workspacePathKey(entry.cwd) !== this.workspacePathKey(vaultPath)) return null;
+        if (headerOnly) return expectedId && (entry?.type !== "session" || entry.id !== expectedId) ? null : "";
+        const content = entry?.message?.content ?? entry?.content;
+        const role = entry?.message?.role ?? entry?.role;
         if (role === "user") {
           if (typeof content === "string") return content.replace(/\s+/g, " ").trim();
           if (Array.isArray(content)) {
@@ -8302,11 +8363,11 @@ export class PiAgentView extends ItemView {
         }
       }
     } catch {
-      // Ignore malformed/locked session files.
+      return null;
     } finally {
       if (fd !== null) closeSync(fd);
     }
-    return "";
+    return expectedId ? null : "";
   }
 
   /**
@@ -8678,87 +8739,69 @@ export class PiAgentView extends ItemView {
     }
   }
 
-  /**
-   * A successful fork/clone/resume replaces Pi's active runtime. Reconcile the
-   * tab metadata first, then rebuild the visible history from Pi's selected
-   * leaf exactly once and refresh the entry-id map used by Fork buttons.
-   */
-  private async reloadAfterSessionRebind(): Promise<void> {
-    const tab = this.activeTab;
-    const client = this.client;
-    if (!tab || !client) return;
-    tab.historySnapshot = undefined;
-    tab.piFailure = undefined;
-    tab.piCancelled = false;
-    tab.activityNotice = undefined;
-    this.renderTabs();
-    this.renderActiveTabRuntimeStatus();
-
-    this.forkMessagesByEntryId.clear();
-    const scopeVersion = ++this.forkScopeVersion;
-    await this.refreshStateDisplay();
-    if (
-      this.activeTab !== tab ||
-      this.client !== client ||
-      this.forkScopeVersion !== scopeVersion
-    ) {
-      return;
-    }
-    await this.persistSessionTabs();
-
-    this.resetActiveRenderState();
-    if (this.chatContainer) this.clearChatContainer();
-    this.renderedMessages = [];
-    this.activeBranchHistory = null;
-    await this.loadMessages({ forceRpc: !tab.engine || tab.engine === "pi" });
-    if (
-      this.activeTab !== tab ||
-      this.client !== client ||
-      this.forkScopeVersion !== scopeVersion
-    ) {
-      return;
-    }
-    await this.refreshForkMessages();
+  private async forkFromEntry(entryId: string, fallbackText: string): Promise<boolean> {
+    return this.changePiBranch({ entryId, fallbackText });
   }
 
-  private async forkFromEntry(entryId: string, fallbackText: string): Promise<boolean> {
-    if (!this.client) return false;
-    const isZh = this.plugin.settings.language === "zh";
+  private async cloneCurrentBranch(): Promise<void> {
+    await this.changePiBranch();
+  }
 
+  private async changePiBranch(fork?: { entryId: string; fallbackText: string }): Promise<boolean> {
+    const tab = this.activeTab;
+    const client = tab?.client;
+    const zh = this.plugin.settings.language === "zh";
+    if (!tab || !client || client.engine !== "pi") {
+      new Notice(zh ? "分支和克隆仅支持 Pi 会话。" : "Fork and clone require a Pi session.");
+      return false;
+    }
+    if (!this.beginSessionChange(tab)) return false;
+    const draft = this.inputEl?.value;
     try {
-      const forked = await this.client.fork(entryId);
-      if (!forked.success) {
-        new Notice(
-          isZh
-            ? `Fork 失败: ${forked.error || "未知原因"}`
-            : `Fork failed: ${forked.error || "Unknown error"}`
-        );
+      const result = fork ? await client.fork(fork.entryId) : await client.clone();
+      if (this.viewClosed || tab.client !== client || !this.tabs.includes(tab)) return false;
+      if (!result.success || (result.data as any)?.cancelled) {
+        new Notice(result.error || (zh ? "分支操作已取消" : "Branch operation cancelled"));
         return false;
       }
-      if ((forked.data as any)?.cancelled) {
-        new Notice(isZh ? "已取消 Fork" : "Fork cancelled");
-        return false;
+      this.clearPreviousSessionState(tab);
+      tab.sessionFile = undefined;
+      tab.sessionId = undefined;
+      tab.label = "";
+      if (fork) {
+        const text = ((result.data as any)?.text || fork.fallbackText).trim();
+        const currentDraft = this.activeTab === tab ? this.inputEl?.value : tab.draft;
+        if (currentDraft === draft) {
+          tab.draft = text;
+          if (this.activeTab === tab) this.setInputText(text);
+        }
       }
-
-      this.setInputText(((forked.data as any)?.text || fallbackText).trim());
-      await this.reloadAfterSessionRebind();
-      new Notice(isZh ? "分支已创建" : "Fork created");
+      await this.syncTabStateFromPi(tab);
+      if (this.activeTab === tab && tab.client === client && !this.viewClosed) {
+        new Notice(fork ? (zh ? "分支已创建" : "Fork created") : (zh ? "当前分支已克隆" : "Current branch cloned"));
+      }
       return true;
     } catch (err) {
-      new Notice(
-        isZh
-          ? `Fork 失败: ${(err as Error).message}`
-          : `Fork failed: ${(err as Error).message}`
-      );
+      new Notice((zh ? "分支操作失败：" : "Branch operation failed: ") + (err as Error).message);
       return false;
+    } finally {
+      await this.finishSessionChange(tab);
     }
   }
 
   private async showForkSelector(): Promise<void> {
-    if (!this.client) return;
+    const client = this.client;
+    if (!client) return;
+    if (client.engine !== "pi") {
+      new Notice(this.plugin.settings.language === "zh" ? "仅 Pi 支持会话分支。" : "Fork requires a Pi session.");
+      return;
+    }
+    const scope = this.forkScopeVersion;
+    const current = () => !this.viewClosed && this.client === client && this.forkScopeVersion === scope;
     const isZh = this.plugin.settings.language === "zh";
     try {
-      const result = await this.client.getForkMessages();
+      const result = await client.getForkMessages();
+      if (!current()) return;
       const messages = (result.data?.messages || []).filter(
         (item) => item.entryId && item.text
       );
@@ -8770,9 +8813,10 @@ export class PiAgentView extends ItemView {
         );
         return;
       }
-      new ForkMessageSuggestModal(this.app, messages, (message) =>
-        this.forkFromEntry(message.entryId, message.text)
-      ).open();
+      new ForkMessageSuggestModal(this.app, messages, async (message) => {
+        if (!current()) return false;
+        return this.forkFromEntry(message.entryId, message.text);
+      }).open();
     } catch (err) {
       new Notice(
         isZh
@@ -8782,47 +8826,13 @@ export class PiAgentView extends ItemView {
     }
   }
 
-  private async cloneCurrentBranch(): Promise<void> {
-    if (!this.client) return;
-    const isZh = this.plugin.settings.language === "zh";
-    try {
-      const result = await this.client.clone();
-      if (!result.success) {
-        new Notice(
-          isZh
-            ? `克隆分支失败: ${result.error || "未知原因"}`
-            : `Clone failed: ${result.error || "Unknown error"}`
-        );
-        return;
-      }
-      if ((result.data as any)?.cancelled) {
-        new Notice(isZh ? "已取消克隆" : "Clone cancelled");
-        return;
-      }
-      await this.reloadAfterSessionRebind();
-      new Notice(isZh ? "当前分支已克隆" : "Current branch cloned");
-    } catch (err) {
-      new Notice(
-        isZh
-          ? `克隆分支失败: ${(err as Error).message}`
-          : `Clone failed: ${(err as Error).message}`
-      );
-    }
-  }
-
   private async runBashMode(message: string, targetClient?: AgentClient): Promise<void> {
     const client = targetClient || this.activeTab?.client || this.client;
     if (!client) return;
 
-    if (client.engine === "antigravity") {
-      const isZh = this.plugin.settings.language !== "en";
-      new Notice(
-        isZh
-          ? "Antigravity 不支持 Pimate 的直接 Bash 模式；请用普通消息请求它执行命令。"
-          : "Antigravity does not support Pimate's direct Bash mode; ask it to run the command in a normal prompt."
-      );
-      return;
-    }
+    const tab = this.activeTab;
+    const seq = this.tabSwitchSeq;
+    if (client.engine !== "pi" || !this.isCurrentTabClient(tab, client)) return;
 
     const command = message.replace(/^!+/, "").trim();
     if (!command) return;
@@ -8836,6 +8846,7 @@ export class PiAgentView extends ItemView {
           resolve
         ).open();
       });
+      if (this.tabSwitchSeq !== seq || !this.isCurrentTabClient(tab, client)) return;
       if (!allowed) {
         this.addSystemMessage("Dangerous bash command blocked");
         return;
@@ -8853,25 +8864,31 @@ export class PiAgentView extends ItemView {
     const outputEl = toolBlock.createDiv("pi-agent-tool-output is-visible");
     header.onclick = () => outputEl.toggleClass("is-visible", !outputEl.hasClass("is-visible"));
 
+    let success = false;
+    let output = "";
     try {
       const result = await client.bash(command);
-      const data = result.data as any;
-      const closeEl = toolBlock.querySelector(".pi-agent-tool-close") as HTMLElement | null;
-      if (closeEl) {
-        closeEl.removeClass("is-loading");
-        closeEl.textContent = result.success ? "✓" : "×";
-      }
-      outputEl.setText((data?.output || "").slice(0, 3000));
-      if (!result.success) outputEl.addClass("pi-agent-tool-error");
+      // A successful RPC only means the CLI returned a process result.
+      const data = result.data as { exitCode?: number; cancelled?: boolean; output?: string; truncated?: boolean } | undefined;
+      success = result.success && !data?.cancelled && data?.exitCode === 0;
+      const stdout = typeof data?.output === "string" ? data.output : "";
+      const zh = this.plugin.settings.language === "zh";
+      const lines = [stdout.slice(0, 3000)];
+      if (stdout.length > 3000 || data?.truncated) lines.push(zh ? "（输出已截断）" : "(output truncated)");
+      if (!result.success) lines.push(result.error || (zh ? "命令执行失败" : "Command failed"));
+      else if (data?.cancelled) lines.push(zh ? "命令已取消" : "Command cancelled");
+      else if (!success) lines.push(zh ? `退出码 ${data?.exitCode ?? "未知"}` : `Exit code ${data?.exitCode ?? "unknown"}`);
+      output = lines.filter(Boolean).join("\n");
     } catch (err) {
-      const closeEl = toolBlock.querySelector(".pi-agent-tool-close") as HTMLElement | null;
-      if (closeEl) {
-        closeEl.removeClass("is-loading");
-        closeEl.textContent = "×";
-      }
-      outputEl.setText((err as Error).message);
-      outputEl.addClass("pi-agent-tool-error");
+      output = err instanceof Error ? err.message : String(err);
     }
+    const closeEl = toolBlock.querySelector(".pi-agent-tool-close") as HTMLElement | null;
+    if (closeEl) {
+      closeEl.removeClass("is-loading");
+      closeEl.textContent = success ? "✓" : "×";
+    }
+    outputEl.setText(output);
+    outputEl.toggleClass("pi-agent-tool-error", !success);
   }
 
   private isDangerousBashCommand(command: string): boolean {
@@ -8891,9 +8908,14 @@ export class PiAgentView extends ItemView {
   }
 
   private async showCommandSelector(): Promise<void> {
-    if (!this.client) return;
+    const client = this.client;
+    const tab = this.activeTab;
+    const seq = this.tabSwitchSeq;
+    if (!client) return;
+    const current = () => this.isCurrentTabClient(tab, client) && this.tabSwitchSeq === seq;
     try {
-      const result = await this.client.getCommands();
+      const result = await client.getCommands();
+      if (!current()) return;
       const piCommands = result.success && result.data
         ? ((result.data as any).commands || []) as PiCommandInfo[]
         : [];
@@ -8903,7 +8925,7 @@ export class PiAgentView extends ItemView {
         return;
       }
       new CommandSuggestModal(this.app, commands, (command) => {
-        this.prependInputText(`/${command.name} `);
+        if (current()) this.prependInputText(`/${command.name} `);
       }).open();
     } catch (err) {
       new Notice(`Failed: ${(err as Error).message}`);
@@ -8911,9 +8933,14 @@ export class PiAgentView extends ItemView {
   }
 
   private async showModelSelector(): Promise<void> {
-    if (!this.client) return;
+    const client = this.client;
+    const tab = this.activeTab;
+    const seq = this.tabSwitchSeq;
+    if (!client) return;
+    const current = () => this.isCurrentTabClient(tab, client) && this.tabSwitchSeq === seq;
     try {
-      const result = await this.client.getAvailableModels();
+      const result = await client.getAvailableModels();
+      if (!current()) return;
       if (!result.success || !result.data) return;
 
       const models = ((result.data as any).models || []) as PiModel[];
@@ -8923,7 +8950,9 @@ export class PiAgentView extends ItemView {
       }
 
       new ModelSuggestModal(this.app, models, async (model) => {
+        if (!current()) return;
         await this.updateActiveTabModel(model.provider, model.id);
+        if (!current()) return;
         new Notice(`Model set to ${model.provider}/${model.id}`);
       }).open();
     } catch (err) {
@@ -8935,22 +8964,40 @@ export class PiAgentView extends ItemView {
     selection: string,
     applyReplacement: (replacement: string) => void
   ): Promise<void> {
-    if (!this.client) return;
-    const trimmed = selection.trim();
-    if (!trimmed) return;
+    const client = this.client;
+    const tab = this.activeTab;
+    const seq = this.tabSwitchSeq;
+    if (!client || !tab || !selection.trim()) return;
+    const current = () => this.isCurrentTabClient(tab, client) && this.tabSwitchSeq === seq &&
+      !tab.changingSession && !tab.engineSwitch;
+    const ready = () => {
+      if (!current()) return false;
+      if (tab.piCredentialsDirty || this.tabStarts.has(tab)) {
+        new Notice(this.plugin.settings.language === "zh" ? "请先完成当前会话的连接和凭据更新。"
+          : "Finish connecting and updating credentials before editing a selection.");
+        return false;
+      }
+      if (tab.isStreaming || tab.isCompacting || tab.sendsInFlight || tab.queueCount || tab.abortInFlight || tab.reloadInFlight) {
+        new Notice("Wait for the current conversation to finish before editing a selection.");
+        return false;
+      }
+      return true;
+    };
+    if (!ready()) return;
 
     const instruction = await new Promise<string | null>((resolve) => {
       new PiAgentInlineEditModal(this.app, resolve).open();
     });
-    if (!instruction) return;
+    if (!instruction || !ready()) return;
 
     this.addSystemMessage("Inline edit started…");
     let attempt = 1;
 
     try {
       while (true) {
-        const replacement = await this.generateInlineReplacement(selection, instruction, attempt);
-        if (!replacement) {
+        const replacement = await this.generateInlineReplacement(client, selection, instruction, attempt);
+        if (!current()) return;
+        if (!replacement.trim()) {
           new Notice("Pimate returned an empty replacement");
           return;
         }
@@ -8962,16 +9009,18 @@ export class PiAgentView extends ItemView {
             resolve
           ).open();
         });
+        if (!current()) return;
         if (review.action === "reject") {
           new Notice("Inline edit rejected");
           return;
         }
         if (review.action === "regenerate") {
+          if (!ready()) return;
           attempt++;
           this.addSystemMessage(`Regenerating inline edit… (${attempt})`);
           continue;
         }
-        applyReplacement((review.replacement || replacement).trim());
+        applyReplacement(review.replacement ?? replacement);
         new Notice("Selection edited by Pimate");
         return;
       }
@@ -8981,11 +9030,11 @@ export class PiAgentView extends ItemView {
   }
 
   private async generateInlineReplacement(
+    client: AgentClient,
     selection: string,
     instruction: string,
     attempt: number
   ): Promise<string> {
-    if (!this.client) return "";
     const prompt = [
       "You are editing a selected passage from an Obsidian markdown note.",
       "Return ONLY the replacement text. Do not add explanations, markdown fences, or commentary.",
@@ -8999,8 +9048,10 @@ export class PiAgentView extends ItemView {
       .filter(Boolean)
       .join("\n");
 
-    const result = await this.client.promptAndWait(prompt);
-    return ((result.data as any)?.text || "").trim();
+    const result = await client.promptAndWait(prompt);
+    if (!result.success) throw new Error(result.error || "Agent did not complete the edit");
+    const text = (result.data as { text?: string } | undefined)?.text;
+    return typeof text === "string" ? text : "";
   }
 
   /**
@@ -9021,7 +9072,11 @@ export class PiAgentView extends ItemView {
       new Notice("No attachable files in this vault");
       return;
     }
-    new FileSuggestModal(this.app, files, (file) => this.addFileContextItem(file)).open();
+    const tab = this.activeTab;
+    const seq = this.tabSwitchSeq;
+    new FileSuggestModal(this.app, files, (file) => {
+      if (!this.viewClosed && this.activeTab === tab && this.tabSwitchSeq === seq) this.addFileContextItem(file);
+    }).open();
   }
 
   private addCurrentFileContext(): void {
@@ -9055,69 +9110,70 @@ export class PiAgentView extends ItemView {
   }
 
   private async handlePaste(event: ClipboardEvent): Promise<void> {
-    const items = Array.from(event.clipboardData?.items ?? []);
-    const imageItems = items.filter((item) => item.type.startsWith("image/"));
-    if (imageItems.length === 0) return;
-
+    // Clipboard items are only readable during the synchronous paste event.
+    const files = Array.from(event.clipboardData?.items ?? [])
+      .filter(item => item.type.startsWith("image/"))
+      .map(item => item.getAsFile())
+      .filter((file): file is File => !!file);
+    if (!files.length) return;
     event.preventDefault();
-    for (const item of imageItems) {
-      const file = item.getAsFile();
-      if (!file) continue;
-      await this.addImageContextFromFile(file, "pasted image");
-    }
+    await this.attachImageFiles(files, "pasted image");
   }
 
   private async handleDrop(event: DragEvent): Promise<void> {
     event.preventDefault();
     this.inputEl?.removeClass("is-drag-over");
-
-    const files = Array.from(event.dataTransfer?.files ?? []);
-    let handled = false;
-    for (const file of files) {
-      if (file.type.startsWith("image/")) {
-        await this.addImageContextFromFile(file, file.name || "dropped image");
-        handled = true;
-      }
-    }
-
-    const text = event.dataTransfer?.getData("text/plain") || "";
-    for (const path of this.extractVaultPaths(text)) {
+    const files = Array.from(event.dataTransfer?.files ?? []).filter(file => file.type.startsWith("image/"));
+    const paths = this.extractVaultPaths(event.dataTransfer?.getData("text/plain") || "");
+    for (const path of paths) {
       const file = this.app.vault.getAbstractFileByPath(path);
-      if (file instanceof TFile) {
-        this.addFileContextItem(file);
-        handled = true;
-      }
+      if (file instanceof TFile) this.addFileContextItem(file);
     }
-
-    if (handled) this.inputEl?.focus();
+    if (paths.length || files.length) this.inputEl?.focus();
+    if (files.length) await this.attachImageFiles(files, "dropped image");
   }
 
-  private async addImageContextFromFile(file: File, fallbackLabel: string): Promise<void> {
-    const dataUrl = await this.readFileAsDataUrl(file);
-    const [, base64 = ""] = dataUrl.split(",", 2);
-    this.addContextItem({
-      id: `ctx-img-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-      type: "image",
-      label: file.name && file.name !== "image.png" ? file.name : fallbackLabel,
-      value: base64,
-      mimeType: file.type || "image/png",
-    });
+  private async attachImageFiles(files: File[], fallbackLabel: string): Promise<void> {
+    const tab = this.activeTab;
+    if (!tab) return;
+    tab.attachmentReads = (tab.attachmentReads || 0) + 1;
+    try {
+      for (const file of files) {
+        const dataUrl = await this.readFileAsDataUrl(file);
+        if (this.viewClosed || !this.tabs.includes(tab)) return;
+        const [, base64] = dataUrl.split(",", 2);
+        if (!base64) throw new Error("Empty image");
+        this.addContextItem({
+          id: `ctx-img-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          type: "image",
+          label: file.name && file.name !== "image.png" ? file.name : fallbackLabel,
+          value: base64,
+          mimeType: file.type || "image/png",
+        }, tab);
+      }
+    } finally {
+      tab.attachmentReads--;
+      this.scheduleTabTrim();
+    }
   }
 
   private extractVaultPaths(text: string): string[] {
-    if (!text) return [];
-    const candidates = text
-      .split(/\r?\n/)
-      .map((line) => line.trim().replace(/^obsidian:\/\/open\?/, ""))
-      .filter(Boolean);
-    const paths: string[] = [];
-    for (const candidate of candidates) {
-      const decoded = decodeURIComponent(candidate);
-      const fileMatch = decoded.match(/(?:^|[?&])file=([^&]+)/);
-      const path = fileMatch ? decodeURIComponent(fileMatch[1]) : decoded;
-      if (this.app.vault.getAbstractFileByPath(path) instanceof TFile) paths.push(path);
+    const paths = new Set<string>();
+    for (const line of text.split(/\r?\n/)) {
+      const candidate = line.trim();
+      if (!candidate) continue;
+      let path = candidate;
+      if (/^obsidian:\/\/open\?/i.test(candidate)) {
+        const params = new URLSearchParams(candidate.slice(candidate.indexOf("?") + 1));
+        const targetVault = params.get("vault");
+        if (targetVault && targetVault !== this.app.vault.getName()) continue;
+        path = params.get("file") || "";
+      } else if (candidate.includes("%") && !(this.app.vault.getAbstractFileByPath(candidate) instanceof TFile)) {
+        try { path = decodeURIComponent(candidate); } catch { continue; }
+      }
+      if (isVaultContextFilePath(path) && this.app.vault.getAbstractFileByPath(path) instanceof TFile) paths.add(path);
     }
-    return paths;
+    return [...paths];
   }
 
   private readFileAsDataUrl(file: File): Promise<string> {
@@ -9125,6 +9181,7 @@ export class PiAgentView extends ItemView {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result || ""));
       reader.onerror = () => reject(reader.error || new Error("Failed to read pasted image"));
+      reader.onabort = () => reject(new Error("Image read cancelled"));
       reader.readAsDataURL(file);
     });
   }
@@ -9144,7 +9201,12 @@ export class PiAgentView extends ItemView {
       throw new Error(`Vault path is not a folder: ${AGY_IMAGE_ATTACHMENT_DIR}`);
     }
     if (!existingFolder) {
-      await this.app.vault.createFolder(AGY_IMAGE_ATTACHMENT_DIR);
+      try {
+        await this.app.vault.createFolder(AGY_IMAGE_ATTACHMENT_DIR);
+      } catch (error) {
+        // Another tab may have created the same folder while we awaited it.
+        if (!(this.app.vault.getAbstractFileByPath(AGY_IMAGE_ATTACHMENT_DIR) instanceof TFolder)) throw error;
+      }
     }
 
     const stamp = new Date().toISOString().replace(/\D/g, "").slice(0, 14);
@@ -9211,12 +9273,13 @@ export class PiAgentView extends ItemView {
     return `${references}\n\n`;
   }
 
-  private addContextItem(item: ContextItem): void {
-    if (this.contextItems.some((existing) => existing.value === item.value)) return;
-    this.contextItems.push(item);
-    if (this.activeTab) {
-      this.activeTab.contextItems = this.contextItems.map((contextItem) => ({ ...contextItem }));
-    }
+  private addContextItem(item: ContextItem, tab = this.activeTab): void {
+    const visible = tab === this.activeTab;
+    const items = tab && !visible ? (tab.contextItems ??= []) : this.contextItems;
+    if (items.some(existing => existing.type === item.type && existing.value === item.value)) return;
+    items.push(item);
+    if (!visible) return;
+    if (tab) tab.contextItems = [...items];
     this.renderContextItems();
   }
 
@@ -9499,16 +9562,21 @@ export class PiAgentView extends ItemView {
   ): Promise<void> {
     const tab = expectedTab;
     const client = expectedClient;
-    if (!tab || !client || !this.footerContextEl) return;
+    if (!tab || !client || !this.footerContextEl || tab.changingSession) return;
+    const seq = tab.statsSeq = (tab.statsSeq ?? 0) + 1;
+    const current = () => tab.statsSeq === seq && this.isCurrentTabClient(tab, client);
     try {
       const result = client.engine === "antigravity"
         ? await (client as AgyAgentClient).getSessionStats({ includeHistory: false })
         : await client.getSessionStats();
-      if (!this.isCurrentTabClient(tab, client)) return;
+      if (!current()) return;
       if (result.success) {
+        const { sessionFile, sessionId, label } = tab;
         this.updateActiveTabSessionInfo(result.data as any, tab);
-        await this.persistSessionTabs();
-        if (!this.isCurrentTabClient(tab, client)) return;
+        if (sessionFile !== tab.sessionFile || sessionId !== tab.sessionId || label !== tab.label) {
+          await this.persistSessionTabs();
+        }
+        if (!current()) return;
       }
       const usage = (result.data as any)?.contextUsage;
       if (result.success && usage?.percent != null) {
@@ -9517,7 +9585,7 @@ export class PiAgentView extends ItemView {
         this.updateContextMeter(null, "Context usage");
       }
     } catch {
-      if (this.isCurrentTabClient(tab, client)) {
+      if (current()) {
         this.updateContextMeter(null, "Context usage");
       }
     }
@@ -9527,7 +9595,7 @@ export class PiAgentView extends ItemView {
     tab: ChatTab | null,
     client: AgentClient | null
   ): boolean {
-    return !!tab && !!client && this.activeTab === tab && tab.client === client && this.client === client;
+    return !this.viewClosed && !!tab && !!client && this.activeTab === tab && tab.client === client && this.client === client;
   }
 
   private updateContextMeter(percent: number | null, title: string): void {
@@ -9555,10 +9623,10 @@ export class PiAgentView extends ItemView {
     if (!tab || !data) return;
     if (typeof data.sessionFile === "string") tab.sessionFile = data.sessionFile;
     if (typeof data.sessionId === "string") tab.sessionId = data.sessionId;
-    const pendingTitle = tab.pendingManualTitle || this.pendingAutoTitles.get(tab.id);
+    const pendingTitle = tab.pendingManualTitle || tab.pendingAutoTitle;
     const agyConversationId = tab.engine === "antigravity" ? this.getAgyConversationId(tab) : "";
     if (pendingTitle && (tab.sessionFile || agyConversationId || (tab.engine === "dsh" && tab.sessionId))) {
-      this.pendingAutoTitles.delete(tab.id);
+      tab.pendingAutoTitle = undefined;
       void this.persistAutoSessionTitle(tab, pendingTitle);
     }
     const maybeName = data.name || data.sessionName || data.title;
@@ -9573,6 +9641,7 @@ export class PiAgentView extends ItemView {
       label: tab.label,
       showNumberOnly: tab.showNumberOnly,
       pendingManualTitle: tab.pendingManualTitle,
+      piHasMessages: tab.engine === "pi" ? tab.piHasMessages : undefined,
       sessionFile: tab.sessionFile,
       sessionId: tab.sessionId,
       engine: tab.engine,
@@ -9589,34 +9658,14 @@ export class PiAgentView extends ItemView {
     await this.plugin.saveSettings();
   }
 
-  private restoreTabModelConfig(): void {
-    const persisted = this.plugin.settings.sessionTabs || [];
-    for (let i = 0; i < this.tabs.length && i < persisted.length; i++) {
-      const saved = persisted[i];
-      if (!saved) continue;
-      if (saved.engine) this.tabs[i].engine = saved.engine;
-      if (saved.modelProvider) this.tabs[i].modelProvider = saved.modelProvider;
-      if (saved.modelId) this.tabs[i].modelId = saved.modelId;
-      if (typeof saved.thinkingLevel === "string") this.tabs[i].thinkingLevel = saved.thinkingLevel;
-      const restoredOrch = normalizeAgyOrchestratorConfig({
-        plannerEffort: saved.agyOrchestratorPlannerEffort,
-        executorModel: saved.agyOrchestratorExecutorModel,
-        executorEffort: saved.agyOrchestratorExecutorEffort,
-      });
-      if (restoredOrch.plannerEffort || restoredOrch.executorModel || restoredOrch.executorEffort) {
-        this.tabs[i].agyOrchestrator = restoredOrch;
-      }
-    }
-  }
-
   public refreshEngineVisibility(): void {
     this.updateEngineDisplay();
-    if (this.plugin.settings.enableAntigravity === false) {
-      for (const tab of this.tabs) {
-        if (tab.engine === "antigravity") {
-          this.runAsync(() => this.switchTabEngine(tab, "pi"));
-        }
-      }
+    this.agyDisablePending = false;
+    if (this.viewClosed || this.plugin.settings.enableAntigravity !== false) return;
+    for (const tab of this.tabs) {
+      if (tab.engine !== "antigravity") continue;
+      if (this.engineSwitchBlocked(tab)) this.agyDisablePending = true;
+      else this.runAsync(() => this.switchTabEngine(tab, "pi"));
     }
   }
 
@@ -9624,7 +9673,7 @@ export class PiAgentView extends ItemView {
     const button = this.footerEngineButton;
     if (!button) return;
     const isZh = this.plugin.settings.language === "zh";
-    const brand = AGENT_BRANDS[this.preferredEngine(this.activeTab?.engine)];
+    const brand = AGENT_BRANDS[this.activeTab?.engine ?? this.preferredEngine()];
     const label = isZh ? `切换智能体（当前为 ${brand.fullName}）` : `Switch agent (current: ${brand.fullName})`;
     const [icon, name, shortName] = button.children;
     if (button.dataset.agentIcon !== brand.icon) {
@@ -9640,7 +9689,7 @@ export class PiAgentView extends ItemView {
   private toggleEngineMenu(anchorEl: HTMLElement): void {
     const tab = this.activeTab;
     if (!tab) return;
-    const currentEngine = this.preferredEngine(tab.engine);
+    const currentEngine = tab.engine ?? this.preferredEngine();
     const menu = new Menu().setUseNativeMenu(false);
 
     for (const engine of ["pi", "antigravity", "dsh"] as const) {
@@ -9659,34 +9708,31 @@ export class PiAgentView extends ItemView {
     menu.showAtPosition({ x: rect.left, y: rect.top - 10 }, anchorEl.ownerDocument);
   }
 
-  private async switchTabEngine(tab: ChatTab, newEngine: AgentEngine): Promise<void> {
-    if (this.viewClosed || !this.tabs.includes(tab) || tab.engine === newEngine) return;
-    const isZh = this.plugin.settings.language === "zh";
-    if (tab.isStreaming || tab.sendsInFlight || tab.isCompacting || tab.reloadInFlight ||
+  private engineSwitchBlocked(tab: ChatTab): boolean {
+    return !!(tab.isStreaming || tab.sendsInFlight || tab.isCompacting || tab.reloadInFlight ||
+      tab.changingSession || tab.attachmentReads || tab.abortInFlight || tab.hardSteerInFlight ||
       tab.queueCount || tab.pendingUIRequests?.length ||
-      (tab.client instanceof DshAgentClient && tab.client.isSwitchingSession())) {
+      (tab.client instanceof DshAgentClient && tab.client.isSwitchingSession()));
+  }
+
+  private async switchTabEngine(tab: ChatTab, newEngine: AgentEngine): Promise<void> {
+    if (this.viewClosed || !this.tabs.includes(tab) || tab.engine === newEngine ||
+        (newEngine === "antigravity" && this.plugin.settings.enableAntigravity === false)) return;
+    const isZh = this.plugin.settings.language === "zh";
+    if (this.engineSwitchBlocked(tab)) {
       new Notice(isZh ? "请等当前会话任务完成后再切换智能体。" : "Wait for the current session's work to finish before switching agents.");
       return;
     }
 
-    this.tabStarts.delete(tab);
     this.detachTabClient(tab, false);
     tab.engine = newEngine;
 
-    // Reset session bindings when switching engines so the new engine starts cleanly
+    this.clearPreviousSessionState(tab);
     tab.label = "";
-    tab.pendingManualTitle = undefined;
     tab.sessionFile = undefined;
     tab.sessionId = undefined;
     tab.restored = false;
-    tab.requiresBranchHistoryRpc = false;
-    tab.historySnapshot = undefined;
     tab.piModelMeta = null;
-    tab.activityNotice = undefined;
-    tab.piFailure = undefined;
-    tab.piCancelled = false;
-    tab.smartReviewOriginalGoal = null;
-    tab.smartReviewContinues = 0;
 
     if (newEngine === "dsh") {
       tab.modelProvider = "dsh";
@@ -9715,6 +9761,12 @@ export class PiAgentView extends ItemView {
       tab.agyOrchestrator = undefined;
     }
 
+    await this.connectFreshTab(tab);
+  }
+
+  private async connectFreshTab(tab: ChatTab): Promise<void> {
+    const isZh = this.plugin.settings.language === "zh";
+    const newEngine = tab.engine ?? "pi";
     const name = AGENT_BRANDS[newEngine].fullName;
     const transition: NonNullable<ChatTab["engineSwitch"]> = {
       ready: Promise.resolve().then(async () => {
@@ -9755,7 +9807,7 @@ export class PiAgentView extends ItemView {
       this.forkMessagesByEntryId.clear();
       this.forkScopeVersion++;
       this.pendingQueuedMessages = [];
-      this.availableCommands = [...PIMATE_BUILTIN_COMMANDS];
+      this.availableCommands = builtinCommandsFor(tab.engine);
       this.commandCatalogClient = null;
       this.resetTabTranscriptView();
       this.updateContextMeter(null, "Context usage");
@@ -9808,15 +9860,22 @@ export class PiAgentView extends ItemView {
   }
 
   async insertLastAssistantIntoActiveNote(): Promise<void> {
-    if (!this.client) return;
+    const client = this.client;
+    const tab = this.activeTab;
+    const seq = this.tabSwitchSeq;
+    if (!client) return;
 
-    const activeMarkdown =
-      this.app.workspace.getActiveViewOfType(MarkdownView) ||
-      (this.app.workspace
-        .getLeavesOfType("markdown")
-        .map((leaf) => leaf.view)
-        .find((view): view is MarkdownView => view instanceof MarkdownView) ??
-        null);
+    const target = () => {
+      const workspace = this.app.workspace;
+      const active = workspace.getActiveViewOfType(MarkdownView);
+      if (active) return active;
+      const file = workspace.getActiveFile();
+      const views = workspace.getLeavesOfType("markdown")
+        .map(leaf => leaf.view)
+        .filter((view): view is MarkdownView => view instanceof MarkdownView && (!file || view.file === file));
+      return views.length === 1 ? views[0] : null;
+    };
+    const activeMarkdown = target();
     const editor = activeMarkdown?.editor;
     if (!editor) {
       new Notice("Open a markdown note first");
@@ -9824,7 +9883,20 @@ export class PiAgentView extends ItemView {
     }
 
     try {
-      const result = await this.client.getLastAssistantText();
+      const file = activeMarkdown.file;
+      const selection = editor.getSelection();
+      const from = editor.getCursor("from");
+      const to = editor.getCursor("to");
+      const result = await client.getLastAssistantText();
+      if (!this.isCurrentTabClient(tab, client) || seq !== this.tabSwitchSeq) return;
+      const nowFrom = editor.getCursor("from");
+      const nowTo = editor.getCursor("to");
+      if (target() !== activeMarkdown || activeMarkdown.file !== file || activeMarkdown.editor !== editor ||
+          nowFrom.line !== from.line || nowFrom.ch !== from.ch || nowTo.line !== to.line || nowTo.ch !== to.ch ||
+          selection !== editor.getSelection()) {
+        new Notice("The note or selection changed. Insert the response again at the intended position.");
+        return;
+      }
       const text = (result.data as any)?.text as string | null | undefined;
       if (!result.success || !text) {
         new Notice("No Pimate response to insert");
@@ -10274,7 +10346,7 @@ export class PiAgentView extends ItemView {
         feedback.setText(zh ? "会话已更新，请从最新消息重试。" : "Conversation changed. Retry from the latest message.");
         return;
       }
-      if (tab.engineSwitch || tab.reloadInFlight || tab.isCompacting || this.abortInFlight || this.hardSteerInFlight) {
+      if (tab.engineSwitch || tab.reloadInFlight || tab.isCompacting || tab.abortInFlight || tab.hardSteerInFlight) {
         feedback.setText(zh ? "会话正在切换或整理，请稍后重试。" : "Session is updating. Try again shortly.");
         return;
       }
@@ -10406,7 +10478,7 @@ export class PiAgentView extends ItemView {
   }
 
   private updateButtons(): void {
-    const redirectBusy = this.hardSteerInFlight || this.abortInFlight;
+    const redirectBusy = !!(this.activeTab?.hardSteerInFlight || this.activeTab?.abortInFlight);
     const latestUserMessage = [...this.renderedMessages]
       .reverse()
       .find((message) => message.role === "user");
@@ -10583,6 +10655,7 @@ export class PiAgentView extends ItemView {
 
   async onClose(): Promise<void> {
     this.viewClosed = true;
+    for (const tab of this.tabs) this.cancelAutoTitle(tab);
     this.extensionModal?.modal.close();
     this.unsubQuotaCalibrated?.();
     this.unsubQuotaCalibrated = null;
@@ -10592,14 +10665,6 @@ export class PiAgentView extends ItemView {
     this.resetChatRenderComponent();
     this.scrollFollower?.dispose();
     this.scrollFollower = null;
-    if (this.thinkingTimer) {
-      window.clearInterval(this.thinkingTimer);
-      this.thinkingTimer = null;
-    }
-    if (this.renderTimeout) {
-      window.clearTimeout(this.renderTimeout);
-      this.renderTimeout = null;
-    }
     if (this.speedTimer) {
       window.clearInterval(this.speedTimer);
       this.speedTimer = null;
@@ -10909,10 +10974,12 @@ export class PiAgentView extends ItemView {
       ? (this.app.vault as any).getAllFolders()
       : this.collectAllFolders();
 
+    const activePath = this.app.workspace.getActiveFile()?.path;
     const fileEntries = files
-      .map((file) => this.createMentionEntry("file", file, q))
+      .map((file) => this.createMentionEntry("file", file, q, activePath))
       .filter((entry): entry is MentionEntry => entry !== null);
     const folderEntries = folders
+      .filter(folder => isVaultContextFolderPath(folder.path || "/"))
       .map((folder) => this.createMentionEntry("folder", folder, q))
       .filter((entry): entry is MentionEntry => entry !== null);
 
@@ -10930,15 +10997,15 @@ export class PiAgentView extends ItemView {
   private createMentionEntry(
     kind: "file" | "folder",
     item: TFile | TFolder,
-    query: string
+    query: string,
+    activePath?: string
   ): MentionEntry | null {
     const path = item.path || "/";
     const name = item instanceof TFile ? item.basename : item.name || path;
     const score = this.scoreMentionMatch(name, path, query);
     if (score <= 0) return null;
 
-    const activeFile = this.app.workspace.getActiveFile();
-    const activeFileBonus = item instanceof TFile && activeFile?.path === item.path ? 100 : 0;
+    const activeFileBonus = item instanceof TFile && activePath === item.path ? 100 : 0;
     const typeBonus = kind === "folder" ? 20 : 0;
 
     return {
@@ -11041,7 +11108,7 @@ export class PiAgentView extends ItemView {
     if (entry.kind === "folder") {
       const folder = entry.folder;
       if (!folder) return;
-      mentionText = `[[${(folder.path || "/")}/]]`;
+      mentionText = "[[" + (folder.path && folder.path !== "/" ? folder.path + "/" : "/") + "]]";
       this.addFolderContextItem(folder, false);
     } else {
       const file = entry.file;
@@ -11081,7 +11148,7 @@ export class PiAgentView extends ItemView {
           (command) => !isPiCommandFromPath(command, bridgePath, vaultBasePath)
         )
       : piCommands;
-    return [...PIMATE_BUILTIN_COMMANDS, ...visiblePiCommands].filter((command) => {
+    return [...builtinCommandsFor(this.activeTab?.engine), ...visiblePiCommands].filter((command) => {
       const name = command?.name?.trim();
       if (!name) return false;
       const key = name.toLowerCase();
@@ -11343,18 +11410,18 @@ export class PiAgentView extends ItemView {
         thinkingLevel: defaultEngine === "dsh" ? "" : defaultEngine === "antigravity" ? this.plugin.settings.agyEffort : this.plugin.settings.thinkingLevel,
       });
     }
-    this.restoreTabModelConfig();
-    if (!this.tabs.some((t) => t.id === this.activeTabId)) {
-      this.saveActiveComposerState();
-      this.activeTabId = this.tabs[0]?.id || null;
-    }
+    const needsSelection = !this.activeTab;
     this.renderTabs();
-    if (this.activeTabId) {
-      await this.switchToTab(this.activeTabId);
-    }
+    if (needsSelection && this.tabs[0]) await this.switchToTab(this.tabs[0].id);
+    await this.persistSessionTabs();
   }
 
   private scheduleTabTrim(): void {
+    // Revisit deferred engine changes after the terminal event has rendered.
+    if (this.agyDisablePending) {
+      this.agyDisablePending = false;
+      queueMicrotask(() => { if (!this.viewClosed) this.refreshEngineVisibility(); });
+    }
     if (this.viewClosed || this.tabs.length <= (this.plugin.settings.maxTabs || 3)) return;
     if (this.tabTrimPromise) {
       this.retryTabTrim = true;
@@ -11402,6 +11469,7 @@ export class PiAgentView extends ItemView {
       this.renderTabs();
       try {
         await client?.destroy();
+        this.cancelAutoTitle(tab);
         tab.client = null;
         changed = true;
       } catch (error) {
@@ -11415,7 +11483,7 @@ export class PiAgentView extends ItemView {
   }
 
   private canRemoveIdleTab(tab: ChatTab): boolean {
-    return !this.hardSteerInFlight && tab.id !== this.activeTabId &&
+    return !tab.changingSession && !tab.hardSteerInFlight && !tab.abortInFlight && !tab.attachmentReads && tab.id !== this.activeTabId &&
       !this.tabStarts.has(tab) && !tab.engineSwitch && !tab.sendsInFlight &&
       !tab.isStreaming && !tab.isCompacting && !tab.reloadInFlight &&
       !tab.queueCount && !tab.steeringCount && !tab.followUpCount &&
@@ -11451,8 +11519,8 @@ export class PiAgentView extends ItemView {
     }
   }
 
-  private modelOutsideClickHandler: ((e: MouseEvent) => void) | null = null;
-  private effortOutsideClickHandler: ((e: MouseEvent) => void) | null = null;
+  private modelPopupCleanup?: () => void;
+  private effortPopupCleanup?: () => void;
 
   private getModelShortName(modelId: string): string {
     const lower = modelId.toLowerCase();
@@ -11883,7 +11951,7 @@ export class PimateImageZoomModal extends Modal {
   private naturalBtn: HTMLButtonElement | null = null;
   private prevBtn: HTMLButtonElement | null = null;
   private nextBtn: HTMLButtonElement | null = null;
-  private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
+  private removeKeyListener?: () => void;
 
   constructor(
     app: App,
@@ -12032,8 +12100,9 @@ export class PimateImageZoomModal extends Modal {
         : "Scroll to zoom · Drag to pan · Double-click to toggle zoom · Keys +/-/0",
     });
 
-    if (typeof activeDocument !== "undefined" && typeof activeDocument.addEventListener === "function") {
-      this.keydownHandler = (e: KeyboardEvent) => {
+    const doc = contentEl.ownerDocument;
+    if (doc?.addEventListener) {
+      const onKey = (e: KeyboardEvent) => {
         if (e.key === "+" || e.key === "=") {
           e.preventDefault();
           this.adjustZoom(1.25);
@@ -12051,7 +12120,8 @@ export class PimateImageZoomModal extends Modal {
           this.stepImage(1);
         }
       };
-      activeDocument.addEventListener("keydown", this.keydownHandler);
+      doc.addEventListener("keydown", onKey);
+      this.removeKeyListener = () => doc.removeEventListener("keydown", onKey);
     }
 
     this.renderCurrentImage();
@@ -12132,10 +12202,8 @@ export class PimateImageZoomModal extends Modal {
   }
 
   onClose(): void {
-    if (this.keydownHandler && typeof activeDocument !== "undefined" && typeof activeDocument.removeEventListener === "function") {
-      activeDocument.removeEventListener("keydown", this.keydownHandler);
-      this.keydownHandler = null;
-    }
+    this.removeKeyListener?.();
+    this.removeKeyListener = undefined;
     this.contentEl?.empty?.();
   }
 }
@@ -12249,6 +12317,16 @@ class PiAgentInlineEditReviewModal extends Modal {
     const origLines = original.split("\n");
     const replLines = replacement.split("\n");
 
+    // A full LCS table grows quadratically. Preserve the complete preview
+    // for long selections in two blocks instead of allocating millions of
+    // cells and thousands of DOM nodes on every keystroke.
+    if (origLines.length * replLines.length > 500_000 || origLines.length + replLines.length > 2500) {
+      if (original === replacement) return [{ text: original }];
+      return [
+        { text: "- " + origLines.join("\n- "), cls: "pi-diff-del" },
+        { text: "+ " + replLines.join("\n+ "), cls: "pi-diff-ins" },
+      ];
+    }
     const dp: number[][] = Array(origLines.length + 1)
       .fill(null)
       .map(() => Array(replLines.length + 1).fill(0));
@@ -12269,19 +12347,19 @@ class PiAgentInlineEditReviewModal extends Modal {
 
     while (i > 0 || j > 0) {
       if (i > 0 && j > 0 && origLines[i - 1] === replLines[j - 1]) {
-        result.unshift({ text: origLines[i - 1] });
+        result.push({ text: origLines[i - 1] });
         i--;
         j--;
       } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-        result.unshift({ text: `+ ${replLines[j - 1]}`, cls: "pi-diff-ins" });
+        result.push({ text: `+ ${replLines[j - 1]}`, cls: "pi-diff-ins" });
         j--;
       } else {
-        result.unshift({ text: `- ${origLines[i - 1]}`, cls: "pi-diff-del" });
+        result.push({ text: `- ${origLines[i - 1]}`, cls: "pi-diff-del" });
         i--;
       }
     }
 
-    return result;
+    return result.reverse();
   }
 
   onOpen(): void {
@@ -12614,7 +12692,7 @@ function getUsageModelRow(
   return row;
 }
 
-function buildRange(
+export function buildRange(
   preset: UsageRangePreset,
   customFrom: string,
   customTo: string
@@ -12668,7 +12746,9 @@ function buildRange(
       const from = customFrom
         ? fromLocalInputValue(customFrom).getTime()
         : startOfLocalDay(now).getTime();
-      const to = customTo ? fromLocalInputValue(customTo).getTime() : now.getTime();
+      const to = customTo
+        ? fromLocalInputValue(customTo).getTime() + (customTo.length === 16 ? 59_999 : 0)
+        : now.getTime();
       const f = new Date(from);
       const t = new Date(to);
       const fmt = (d: Date) => `${d.getMonth() + 1}/${d.getDate()}`;
@@ -12678,11 +12758,15 @@ function buildRange(
 }
 
 // 一条精简的用量记录（按文件持久化，供增量缓存与范围过滤复用）：
-// [ts, provider, model]
-type RequestRecord = [number, string, string];
+// [ts, provider, model, user entry ID]
+type RequestRecord = [number, string, string, string?];
 
 interface UsageCacheFile {
   size: number;
+  ctimeMs?: number;
+  ino?: number;
+  prefixSignature?: string;
+  pendingRequests?: number;
   mtimeMs: number;
   processedLines: number;
   processedBytes?: number;
@@ -12725,7 +12809,13 @@ function loadUsageCache(cachePath: string): UsageCache | null {
     }
     const raw = readFileSync(cachePath, "utf8");
     const c = JSON.parse(raw) as UsageCache;
-    if (!c || c.version !== USAGE_CACHE_VERSION || !c.perFile) return null;
+    if (!c || c.version !== USAGE_CACHE_VERSION || !c.perFile || typeof c.perFile !== "object" || Array.isArray(c.perFile)) return null;
+    for (const [key, file] of Object.entries(c.perFile)) {
+      if (!Array.isArray(file?.records) || !file.records.every(Array.isArray) ||
+          (file.requestRecords != null && (!Array.isArray(file.requestRecords) || !file.requestRecords.every(Array.isArray)))) {
+        delete c.perFile[key];
+      }
+    }
     memoryUsageCache = { cachePath, mtimeMs: st.mtimeMs, size: st.size, cache: c };
     return c;
   } catch {
@@ -12734,144 +12824,157 @@ function loadUsageCache(cachePath: string): UsageCache | null {
 }
 
 function saveUsageCache(cachePath: string, cache: UsageCache): void {
+  const tmp = cachePath + "." + randomUUID() + ".tmp";
   try {
-    writeFileSync(cachePath, JSON.stringify(cache), "utf8");
+    writeFileSync(tmp, JSON.stringify(cache), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, cachePath);
     const st = statSync(cachePath);
     memoryUsageCache = { cachePath, mtimeMs: st.mtimeMs, size: st.size, cache };
   } catch {
-    // 缓存写入失败不影响统计结果，下次重建即可。
+    try { unlinkSync(tmp); } catch { /* no temporary file */ }
   }
 }
 
-// 解析单个会话文件。命中增量时只从上次已处理字节偏移流式分块读取新增行；截断/轮转时全量重建。
+// A growing file can be a replacement with a newline at the old offset.
+// Check small samples on both sides of the processed prefix before appending.
+function usagePrefixSignature(fd: number, end: number): string {
+  const hash = createHash("sha256");
+  const sample = Buffer.allocUnsafe(Math.min(4096, end));
+  const addSample = (pos: number) => {
+    if (readSync(fd, sample, 0, sample.length, pos) !== sample.length) {
+      throw new Error("Session changed during scan");
+    }
+    hash.update(sample);
+  };
+  if (end > 0) addSample(0);
+  if (end > sample.length) addSample(end - sample.length);
+  return hash.digest("hex");
+}
+
+// Buffer only the unfinished line between chunks, even for large image/tool
+// messages. A trailing line without a newline is retried on the next append.
+function* completeUsageLines(fd: number, start: number, size: number): Generator<Buffer> {
+  const buffer = Buffer.allocUnsafe(Math.min(USAGE_SCAN_CHUNK_BYTES, Math.max(1, size - start)));
+  const parts: Buffer[] = [];
+  let offset = start;
+  while (offset < size) {
+    const count = readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
+    if (count <= 0) throw new Error("Session truncated during scan");
+    offset += count;
+    const chunk = buffer.subarray(0, count);
+    let begin = 0;
+    while (begin < count) {
+      const nl = chunk.indexOf(0x0a, begin);
+      if (nl === -1) {
+        parts.push(Buffer.from(chunk.subarray(begin)));
+        break;
+      }
+      const tail = chunk.subarray(begin, nl);
+      if (parts.length) {
+        parts.push(tail);
+        yield Buffer.concat(parts);
+        parts.length = 0;
+      } else {
+        yield tail;
+      }
+      begin = nl + 1;
+    }
+  }
+}
+
+function usageTimestamp(value: unknown): number {
+  const ts = typeof value === "string" ? Date.parse(value) : Number(value);
+  return Number.isFinite(ts) && ts > 0 ? ts : 0;
+}
+
+function usageQuantity(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
 export function parseUsageFile(
   fullPath: string,
   cached: UsageCacheFile | undefined,
-  st: { size: number; mtimeMs: number }
+  st: { size: number; mtimeMs: number; ctimeMs?: number; ino?: number }
 ): UsageCacheFile {
   let fd: number | null = null;
   try {
     fd = openSync(fullPath, "r");
-    const prevBytes = cached ? (cached.processedBytes ?? cached.size) : -1;
-    let canResume = false;
-    if (cached && prevBytes >= 0 && st.size >= prevBytes) {
-      if (prevBytes === 0) {
-        canResume = true;
-      } else {
-        const probe = Buffer.allocUnsafe(1);
-        const readProbe = readSync(fd, probe, 0, 1, prevBytes - 1);
-        if (readProbe === 1 && probe[0] === 0x0a) {
-          canResume = true;
+    const prevBytes = cached?.processedBytes ?? -1;
+    const canResume = cached && cached.hasEntryIds && cached.prefixSignature &&
+      Number.isSafeInteger(prevBytes) && prevBytes >= 0 && prevBytes <= cached.size &&
+      st.size > cached.size && (cached.ino == null || st.ino === cached.ino) &&
+      cached.prefixSignature === usagePrefixSignature(fd, prevBytes);
+    const previous = canResume ? cached : undefined;
+    const records = previous?.records.slice() ?? [];
+    const requestRecords = previous?.requestRecords.slice() ?? [];
+    let pendingRequests = previous?.pendingRequests ?? 0;
+    let currentProvider = previous?.currentProvider || "unknown";
+    let currentModel = previous?.currentModel || "unknown";
+    let processedLines = previous?.processedLines ?? 0;
+    let processedBytes = previous ? prevBytes : 0;
+
+    for (const bytes of completeUsageLines(fd, processedBytes, st.size)) {
+      processedBytes += bytes.length + 1;
+      processedLines++;
+      if (!bytes.includes('"message"') && !bytes.includes('"model_change"')) continue;
+      let evt: any;
+      try {
+        evt = JSON.parse(bytes.toString("utf8"));
+      } catch {
+        continue;
+      }
+      if (evt?.type === "model_change") {
+        if (typeof evt.provider === "string" && evt.provider.trim()) currentProvider = evt.provider.trim();
+        if (typeof evt.modelId === "string" && evt.modelId.trim()) currentModel = evt.modelId.trim();
+        continue;
+      }
+      if (evt?.type !== "message" || !evt.message) continue;
+      const msg = evt.message;
+      const ts = usageTimestamp(evt.timestamp) || usageTimestamp(msg.timestamp);
+      const entryId = typeof evt.id === "string" ? evt.id : undefined;
+      if (msg.role === "user") {
+        requestRecords.push([ts, currentProvider, currentModel, entryId]);
+        pendingRequests++;
+        continue;
+      }
+      if (msg.role !== "assistant") continue;
+      const provider = [msg.provider, evt.provider].find(v => typeof v === "string" && v.trim()) || currentProvider;
+      const model = [msg.model, evt.model].find(v => typeof v === "string" && v.trim()) || currentModel;
+      currentProvider = provider;
+      currentModel = model;
+      // A new Pi session may not emit a model_change before its first user
+      // message. The first assistant response identifies the actual model.
+      for (let i = Math.max(0, requestRecords.length - pendingRequests); i < requestRecords.length; i++) {
+        const [time, p, m, id] = requestRecords[i];
+        if (p === "unknown" || m === "unknown") {
+          requestRecords[i] = [time, p === "unknown" ? provider : p, m === "unknown" ? model : m, id];
         }
       }
-    }
-
-    const records: PiUsageRecord[] = canResume && cached ? cached.records.slice() : [];
-    const requestRecords: RequestRecord[] = canResume && cached
-      ? (cached.requestRecords || []).slice()
-      : [];
-    let currentProvider = canResume && cached ? cached.currentProvider || "unknown" : "unknown";
-    let currentModel = canResume && cached ? cached.currentModel || "unknown" : "unknown";
-    let processedLines = canResume && cached ? cached.processedLines : 0;
-    let offset = canResume ? prevBytes : 0;
-    let processedBytes = offset;
-
-    if (offset >= st.size && canResume) {
-      return {
-        size: st.size,
-        mtimeMs: st.mtimeMs,
-        processedLines,
-        processedBytes,
-        records,
-        hasEntryIds: cached?.hasEntryIds,
-        requestRecords,
-        currentProvider,
-        currentModel,
-      };
-    }
-
-    const chunkSize = Math.min(USAGE_SCAN_CHUNK_BYTES, Math.max(1, st.size - offset));
-    const chunkBuf = Buffer.allocUnsafe(chunkSize);
-    let remainder = Buffer.alloc(0);
-
-    while (offset < st.size) {
-      const toRead = Math.min(chunkBuf.length, st.size - offset);
-      const bytesRead = readSync(fd, chunkBuf, 0, toRead, offset);
-      if (bytesRead <= 0) break;
-      offset += bytesRead;
-
-      const slice = chunkBuf.subarray(0, bytesRead);
-      const work = remainder.length > 0 ? Buffer.concat([remainder, slice]) : slice;
-      let lineStart = 0;
-
-      while (lineStart < work.length) {
-        const nlIdx = work.indexOf(0x0a, lineStart);
-        if (nlIdx < 0) break;
-        processedBytes += nlIdx - lineStart + 1;
-        processedLines++;
-
-        let lineEnd = nlIdx;
-        if (lineEnd > lineStart && work[lineEnd - 1] === 0x0d) {
-          lineEnd--;
-        }
-        if (lineEnd > lineStart) {
-          const line = work.subarray(lineStart, lineEnd).toString("utf8");
-          if (line.includes('"message"') || line.includes('"model_change"')) {
-            let evt: any;
-            try {
-              evt = JSON.parse(line);
-            } catch {
-              evt = null;
-            }
-            if (evt?.type === "model_change") {
-              if (typeof evt.provider === "string" && evt.provider.trim()) {
-                currentProvider = evt.provider.trim();
-              }
-              if (typeof evt.modelId === "string" && evt.modelId.trim()) {
-                currentModel = evt.modelId.trim();
-              }
-            } else if (evt?.type === "message" && evt.message) {
-              const msg = evt.message;
-              const ts = typeof evt.timestamp === "string" ? Date.parse(evt.timestamp) : 0;
-              if (msg.role === "user") {
-                requestRecords.push([ts, currentProvider, currentModel]);
-              } else if (msg.role === "assistant") {
-                const provider =
-                  (msg.provider as string) || (evt.provider as string) || currentProvider || "unknown";
-                const model =
-                  (msg.model as string) || (evt.model as string) || currentModel || "unknown";
-                currentProvider = provider;
-                currentModel = model;
-                const usage = msg.usage;
-                if (usage) {
-                  const input = Number(usage.input) || 0;
-                  const output = Number(usage.output) || 0;
-                  const cacheRead = Number(usage.cacheRead) || 0;
-                  const cacheWrite = Number(usage.cacheWrite) || 0;
-                  const total =
-                    Number(usage.totalTokens) || input + output + cacheRead + cacheWrite;
-                  const cost = Number(usage.cost?.total) || 0;
-                  const entryId = typeof evt.id === "string" ? evt.id : undefined;
-                  records.push([ts, provider, model, input, output, cacheRead, cacheWrite, total, cost, entryId]);
-                }
-              }
-            }
-          }
-        }
-        lineStart = nlIdx + 1;
-      }
-
-      remainder = lineStart < work.length ? Buffer.from(work.subarray(lineStart)) : Buffer.alloc(0);
+      pendingRequests = 0;
+      const usage = msg.usage;
+      if (!usage) continue;
+      const input = usageQuantity(usage.input);
+      const output = usageQuantity(usage.output);
+      const cacheRead = usageQuantity(usage.cacheRead);
+      const cacheWrite = usageQuantity(usage.cacheWrite);
+      const total = usageQuantity(usage.totalTokens) || input + output + cacheRead + cacheWrite;
+      const cost = usageQuantity(usage.cost?.total);
+      records.push([ts, provider, model, input, output, cacheRead, cacheWrite, total, cost, entryId]);
     }
 
     return {
       size: st.size,
       mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
+      ino: st.ino,
+      prefixSignature: usagePrefixSignature(fd, processedBytes),
       processedLines,
       processedBytes,
       records,
-      hasEntryIds: !canResume || cached?.hasEntryIds === true,
+      hasEntryIds: true,
       requestRecords,
+      pendingRequests,
       currentProvider,
       currentModel,
     };
@@ -12901,11 +13004,16 @@ export function scanUsageIncremental(
   if (!cache) cache = { version: USAGE_CACHE_VERSION, perFile: {} };
   let dirty = false;
   if (existsSync(sessionsBaseDir)) {
-    const workspaceDirs = readdirSync(sessionsBaseDir)
-      .filter((n: string) => n.startsWith("--") && n.endsWith("--"))
-      .map((n) => join(sessionsBaseDir, n));
+    let workspaceDirs: string[];
+    try {
+      workspaceDirs = readdirSync(sessionsBaseDir, { withFileTypes: true })
+        .filter(entry => entry.isDirectory() && entry.name.startsWith("--") && entry.name.endsWith("--"))
+        .map(entry => join(sessionsBaseDir, entry.name));
+    } catch {
+      return cache;
+    }
     for (const wsDir of workspaceDirs) {
-      let files: string[] = [];
+      let files: string[];
       try {
         files = readdirSync(wsDir).filter((f) => f.endsWith(".jsonl"));
       } catch {
@@ -12913,16 +13021,17 @@ export function scanUsageIncremental(
       }
       for (const f of files) {
         const fullPath = join(wsDir, f);
-        let st: { size: number; mtimeMs: number };
+        let st;
         try {
-          const s = statSync(fullPath);
-          st = { size: s.size, mtimeMs: s.mtimeMs };
+          st = lstatSync(fullPath);
+          if (!st.isFile()) continue;
         } catch {
           continue;
         }
         const rel = relative(sessionsBaseDir, fullPath).replace(/\\/g, "/");
         const cached = cache.perFile[rel];
-        if (cached?.hasEntryIds && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+        if (cached?.hasEntryIds && cached.prefixSignature && cached.size === st.size &&
+            cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.ino === st.ino) {
           continue; // 命中缓存，复用 cached.records
         }
         const parsed = parseUsageFile(fullPath, cached?.hasEntryIds ? cached : undefined, st);
@@ -12940,7 +13049,12 @@ export function scanUsageIncremental(
 }
 
 // 在已缓存的全量记录上按 [from, to] 过滤并聚合，无需再次读盘。
-function aggregateUsage(
+function matchesUsageRange(ts: number, from: number | null, to: number | null): boolean {
+  if (from == null && to == null) return true;
+  return ts > 0 && (from == null || ts >= from) && (to == null || ts <= to);
+}
+
+export function aggregateUsage(
   perFile: Record<string, UsageCacheFile>,
   from: number | null,
   to: number | null
@@ -12964,13 +13078,14 @@ function aggregateUsage(
   };
   let sessionCount = 0;
   const seenUsage = new Set<string>();
+  const seenRequests = new Set<string>();
   for (const key of Object.keys(perFile)) {
     const cacheFile = perFile[key];
     const fileRecords = cacheFile.records;
     let touched = false;
     for (const r of fileRecords) {
       const ts = r[0];
-      if (ts && ((from != null && ts < from) || (to != null && ts > to))) {
+      if (!matchesUsageRange(ts, from, to)) {
         continue;
       }
       if (!isNewPiUsageRecord(r, seenUsage)) continue;
@@ -13005,17 +13120,16 @@ function aggregateUsage(
     }
     for (const request of cacheFile.requestRecords || []) {
       const ts = request[0];
-      if (ts && ((from != null && ts < from) || (to != null && ts > to))) {
+      if (!matchesUsageRange(ts, from, to)) {
         continue;
+      }
+      if (request[3] && ts > 0) {
+        const key = String(ts) + ":" + request[3];
+        if (seenRequests.has(key)) continue;
+        seenRequests.add(key);
       }
       const row = getUsageModelRow(byModel, request[1], request[2]);
       row.requestCount += 1;
-      if (
-        row.input === 0 && row.output === 0 && row.thinking === 0 &&
-        row.cacheRead === 0 && row.cacheWrite === 0 && row.totalTokens === 0
-      ) {
-        row.costKnown = false;
-      }
       if (ts) {
         if (row.firstUsed == null || ts < row.firstUsed) row.firstUsed = ts;
         if (row.lastUsed == null || ts > row.lastUsed) row.lastUsed = ts;
@@ -13026,6 +13140,9 @@ function aggregateUsage(
     if (touched) sessionCount += 1;
   }
   for (const row of byModel.values()) {
+    if (row.requestCount && !row.input && !row.output && !row.cacheRead && !row.cacheWrite && !row.totalTokens) {
+      row.costKnown = false;
+    }
     row.hitRate = computeHitRate(row.input, row.cacheRead, row.cacheWrite);
   }
   totals.cacheTotal = totals.cacheRead + totals.cacheWrite;
@@ -13102,16 +13219,22 @@ export function deriveAgyUsageDeltas(
       return aTurn - bTurn;
     });
 
-    let previous: AgyUsageSnapshot | null = null;
+    let previous: AgyUsageTotals | null = null;
     for (const snapshot of list) {
-      const current = snapshot.cumulative;
-      const reset = !!previous && (
-        current.input < previous.cumulative.input ||
-        current.output < previous.cumulative.output ||
-        current.thinking < previous.cumulative.thinking ||
-        current.cacheRead < previous.cumulative.cacheRead ||
-        current.total < previous.cumulative.total
+      const current = { ...snapshot.cumulative };
+      if (!current.total) current.total = current.input + current.output;
+      const reset = previous && (
+        current.input < previous.input ||
+        current.output < previous.output ||
+        current.total < previous.total
       );
+      if (previous && !reset) {
+        // AGY can omit optional counters or send zero for them. A decrease
+        // alone must not restart all cumulative counters or count the same
+        // cache reads again when the next full frame arrives.
+        current.thinking = Math.max(current.thinking, previous.thinking);
+        current.cacheRead = Math.max(current.cacheRead, previous.cacheRead);
+      }
       // When `previous` exists and AGY's cumulative counter resets, `current` is
       // the new turn's own usage (not pre-Pimate history). When `!previous`,
       // Pimate-originated conversations (even if Turn 1 failed before emitting
@@ -13123,10 +13246,10 @@ export function deriveAgyUsageDeltas(
         : false;
       result.push({
         snapshot,
-        delta: reset ? { ...current } : subtractAgyUsage(current, previous?.cumulative || null),
+        delta: reset ? current : subtractAgyUsage(current, previous),
         baseline,
       });
-      previous = snapshot;
+      previous = current;
     }
   }
   return result;
@@ -13140,6 +13263,16 @@ async function scanAgyUsageRange(
     AgyUsageStore.readAll(),
     AgyRequestStore.readAll(),
   ]);
+  return aggregateAgyUsage(snapshots, requestRecords, from, to, AgyAgentClient.getAgyDataDir());
+}
+
+export async function aggregateAgyUsage(
+  snapshots: AgyUsageSnapshot[],
+  requestRecords: AgyRequestRecord[],
+  from: number | null,
+  to: number | null,
+  dataDir: string
+): Promise<UsageResult> {
   const boundedRange = from != null || to != null;
   const byModel = new Map<string, UsageModelRow>();
   const totals: UsageTotals = {
@@ -13167,13 +13300,44 @@ async function scanAgyUsageRange(
     null
   );
 
-  const { deltas: expandedDeltas, expandedConversationIds } =
-    await expandAgyUsageDeltasWithTranscripts(deriveAgyUsageDeltas(snapshots), {
-      dataDir: AgyAgentClient.getAgyDataDir(),
+  const observations = deriveAgyUsageDeltas(snapshots);
+  const { deltas: expandedDeltas, firstModelBySnapshot } =
+    await expandAgyUsageDeltasWithTranscripts(observations, {
+      dataDir,
       isOrchestratorModel: isAgyFixedEffortModel,
     });
 
-  for (const { snapshot, delta, baseline, fromTranscript } of expandedDeltas) {
+  // Count submitted prompts once. For a split orchestration the first
+  // planner owns the request, while each step keeps its own tokens and cost.
+  const requestsByConversation = new Map<string, AgyRequestRecord[]>();
+  for (const request of requestRecords) {
+    const list = requestsByConversation.get(request.conversationId) || [];
+    list.push(request);
+    requestsByConversation.set(request.conversationId, list);
+  }
+  for (const list of requestsByConversation.values()) list.sort((a, b) => a.observedAt - b.observedAt);
+  const nextRequest = new Map<string, number>();
+  const requestModels = new Map<AgyRequestRecord, string>();
+  for (const { snapshot, delta, baseline } of observations) {
+    const id = snapshot.conversationId;
+    const list = requestsByConversation.get(id) || [];
+    let index = nextRequest.get(id) ?? 0;
+    let match: AgyRequestRecord | undefined;
+    while (index < list.length && list[index].observedAt <= snapshot.observedAt) match = list[index++];
+    nextRequest.set(id, index);
+    const planner = firstModelBySnapshot.get(snapshot);
+    if (match && planner && isAgyFixedEffortModel(match.model)) requestModels.set(match, planner);
+    if ((trackingStartedAt == null || snapshot.observedAt < trackingStartedAt) &&
+        !(boundedRange && baseline) && matchesUsageRange(snapshot.observedAt, from, to) && agyUsageHasValues(delta)) {
+      const row = getUsageModelRow(byModel, "Antigravity", planner || snapshot.model);
+      row.requestCount += 1;
+      row.requestCountExact = false;
+      totals.requestCount += 1;
+      totals.requestCountExact = false;
+      sessions.add(id);
+    }
+  }
+  for (const { snapshot, delta, baseline } of expandedDeltas) {
     // A first observation of an existing conversation contains AGY's entire
     // historical cumulative usage. Keep it available in "All time", but do
     // not attribute that old usage to the day on which Pimate first saw it.
@@ -13187,22 +13351,6 @@ async function scanAgyUsageRange(
     const cost = calculateAgyCost(model, delta, snapshot.observedAt);
     const row = getUsageModelRow(byModel, provider, model);
     row.costKnown = row.costKnown && cost !== null;
-    if (fromTranscript) {
-      // Each PLANNER_RESPONSE record in transcript.jsonl is one actual model call.
-      row.requestCount += 1;
-      totals.requestCount += 1;
-    } else {
-      const isLegacySnapshot =
-        trackingStartedAt == null || snapshot.observedAt < trackingStartedAt;
-      if (isLegacySnapshot) {
-        // Preserve the old visible count without pretending it was recovered
-        // from AGY history. The UI marks this value as approximate.
-        row.requestCount += 1;
-        row.requestCountExact = false;
-        totals.requestCount += 1;
-        totals.requestCountExact = false;
-      }
-    }
     row.input += delta.input;
     row.output += delta.output;
     row.thinking += delta.thinking;
@@ -13242,13 +13390,7 @@ async function scanAgyUsageRange(
     ) {
       continue;
     }
-    if (
-      expandedConversationIds.has(request.conversationId) &&
-      isAgyFixedEffortModel(request.model)
-    ) {
-      continue;
-    }
-    const row = getUsageModelRow(byModel, "Antigravity", request.model);
+    const row = getUsageModelRow(byModel, "Antigravity", requestModels.get(request) || request.model);
     row.requestCount += 1;
     if (
       row.input === 0 && row.output === 0 && row.thinking === 0 &&
@@ -13356,7 +13498,7 @@ function mergeUsageResults(results: UsageResult[]): UsageResult {
   };
 }
 
-function aggregateDshUsage(
+export function aggregateDshUsage(
   perFile: Record<string, DshUsageCacheFile>,
   from: number | null,
   to: number | null
@@ -13383,7 +13525,7 @@ function aggregateDshUsage(
     let touched = false;
     for (const r of cacheFile.records || []) {
       const ts = r[0];
-      if (ts && ((from != null && ts < from) || (to != null && ts > to))) {
+      if (!matchesUsageRange(ts, from, to)) {
         continue;
       }
       const provider = r[1] || "deepseek-official";
@@ -13425,7 +13567,7 @@ function aggregateDshUsage(
     }
     for (const req of cacheFile.requestRecords || []) {
       const ts = req[0];
-      if (ts && ((from != null && ts < from) || (to != null && ts > to))) {
+      if (!matchesUsageRange(ts, from, to)) {
         continue;
       }
       const row = getUsageModelRow(byModel, req[1] || "deepseek-official", req[2] || "unknown");
@@ -13514,6 +13656,7 @@ class UsageStatsModal extends Modal {
   }
 
   onClose(): void {
+    this.reqId++;
     this.disposeDashboard?.();
     this.disposeDashboard = null;
     this.contentEl.empty();
@@ -13647,8 +13790,8 @@ class UsageStatsModal extends Modal {
             ? "数据源：Pi 本地会话日志 + AGY 实时增量账本 + DSH 会话日志 · 悬停或点击热力格查看当日明细"
             : "Sources: Pi session logs + AGY usage journal + DSH session logs · Hover or click cells for daily breakdown")
           : (isZh
-            ? "点击列标题排序 · 请求数按用户提交统计；历史 AGY 未回填"
-            : "Click a column to sort · request count is based on submitted prompts; historical AGY is not backfilled"),
+            ? "点击列标题排序 · 按提交次数统计请求，Orchestrator 请求计入首个规划模型"
+            : "Click a column to sort · requests count submitted prompts, attributed to the first planner for Orchestrator"),
     });
     source.setAttribute(
       "title",
@@ -13670,25 +13813,26 @@ class UsageStatsModal extends Modal {
           const home = homedir().replace(/\\/g, "/");
           const sessionsBaseDir = `${home}/.pi/agent/sessions`;
           if (this.boardTab === "overview") {
-            const piCache = scanUsageIncremental(sessionsBaseDir, usageCachePath());
-            const dshCache = scanDshUsageIncremental();
-            const [snapshots, requestRecords] = await Promise.all([
-              AgyUsageStore.readAll(),
-              AgyRequestStore.readAll(),
-            ]);
-            const { deltas: agyDeltas } = await expandAgyUsageDeltasWithTranscripts(
-              deriveAgyUsageDeltas(snapshots),
-              {
-                dataDir: AgyAgentClient.getAgyDataDir(),
-                isOrchestratorModel: isAgyFixedEffortModel,
-              }
-            );
+            const scope = this.engineScope;
+            const piFiles = scope === "all" || scope === "pi" ? scanUsageIncremental(sessionsBaseDir, usageCachePath()).perFile : {};
+            const dshFiles = scope === "all" || scope === "dsh" ? scanDshUsageIncremental().perFile : {};
+            const includeAgy = scope === "all" || scope === "agy";
+            const [snapshots, requestRecords] = includeAgy
+              ? await Promise.all([AgyUsageStore.readAll(), AgyRequestStore.readAll()])
+              : [[], []];
+            if (reqId !== this.reqId) return;
+            const { deltas: agyDeltas } = includeAgy
+              ? await expandAgyUsageDeltasWithTranscripts(deriveAgyUsageDeltas(snapshots), {
+                  dataDir: AgyAgentClient.getAgyDataDir(),
+                  isOrchestratorModel: isAgyFixedEffortModel,
+                })
+              : { deltas: [] };
             if (reqId !== this.reqId) return;
             this.dashData = buildActivityDashboardDataset({
-              piPerFile: piCache.perFile,
+              piPerFile: piFiles,
               agyDeltas,
               agyRequests: requestRecords,
-              dshPerFile: dshCache.perFile,
+              dshPerFile: dshFiles,
               engineScope: this.engineScope,
             });
             this.loading = false;
@@ -13697,6 +13841,13 @@ class UsageStatsModal extends Modal {
             this.updateStatus();
           } else {
             const range = buildRange(this.preset, this.customFrom, this.customTo);
+            if (range.from != null && range.to != null &&
+                (!Number.isFinite(range.from) || !Number.isFinite(range.to) || range.from > range.to)) {
+              this.summaryEl?.empty();
+              this.tableEl?.empty();
+              this.data = null;
+              throw new Error(this.lang === "zh" ? "请选择有效的起止时间" : "Choose a valid date range");
+            }
             const result = await scanUnifiedUsageRange(
               sessionsBaseDir,
               range.from,

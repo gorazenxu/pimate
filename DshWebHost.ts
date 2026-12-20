@@ -26,7 +26,9 @@ function startHost(launch: Launch, cwd: string, management: boolean) {
   let directory: string | undefined;
   let closing: Promise<void> | undefined;
   const web = new DshWebTransport(() => {
-    for (const client of [...clients]) client.disconnect();
+    for (const client of [...clients]) {
+      try { client.disconnect(); } catch { /* Notify every owner. */ }
+    }
   });
   const ready = (async () => {
     directory = await mkdtemp(join(tmpdir(), "pimate-dsh-"));
@@ -59,9 +61,12 @@ function startHost(launch: Launch, cwd: string, management: boolean) {
     get closing() { return closing; },
     close() {
       closing ??= Promise.resolve().then(async () => {
-        await web.close();
-        await ready.catch(() => {});
-        if (directory) await rm(directory, { recursive: true, force: true });
+        try {
+          await web.close();
+        } finally {
+          await ready.catch(() => {});
+          if (directory) await rm(directory, { recursive: true, force: true });
+        }
       });
       return closing;
     },
