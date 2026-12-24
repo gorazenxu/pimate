@@ -395,6 +395,7 @@ export interface PiAgentClientOptions {
   apiKey?: string;
   cwd?: string;
   noSession?: boolean;
+  noExtensions?: boolean;
   tools?: string[];
   extensionPaths?: string[];
 }
@@ -487,6 +488,9 @@ export class PiAgentClient extends EventEmitter {
     }
     if (this.options.noSession) {
       args.push("--no-session");
+    }
+    if (this.options.noExtensions) {
+      args.push("--no-extensions");
     }
     if (this.options.tools?.length) {
       args.push("--tools", this.options.tools.join(","));
@@ -899,8 +903,8 @@ export class PiAgentClient extends EventEmitter {
   /**
    * List currently-available models for the configured providers.
    */
-  async getAvailableModels(): Promise<RpcResponse<AvailableModelsResult>> {
-    return this.sendCommand({ type: "get_available_models" });
+  async getAvailableModels(timeoutMs?: number): Promise<RpcResponse<AvailableModelsResult>> {
+    return this.sendCommand({ type: "get_available_models" }, timeoutMs);
   }
 
   /**

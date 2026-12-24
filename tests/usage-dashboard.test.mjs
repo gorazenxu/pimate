@@ -336,6 +336,18 @@ test("expandAgyUsageDeltasWithTranscripts splits Orchestrator usage per model an
     const incomplete = await expandAgyUsageDeltasWithTranscripts([partial], { dataDir: tmpDir });
     assert.deepEqual(incomplete.deltas, [partial]);
     assert.equal(incomplete.expandedConversationIds.size, 0);
+
+    const thinkingMissing = { ...right, delta: { ...right.delta, thinking: 125 } };
+    const recovered = await expandAgyUsageDeltasWithTranscripts(
+      [baseline, switched, thinkingMissing], { dataDir: tmpDir },
+    );
+    const recoveredRows = recovered.deltas.slice(2);
+    assert.deepEqual(recoveredRows.map(row => row.snapshot.model), ["gemini-4-hydrogen-high"]);
+    assert.equal(recoveredRows[0].delta.thinking, 125);
+    for (const [field, amount] of Object.entries(thinkingMissing.delta)) {
+      assert.equal(recoveredRows.reduce((sum, row) => sum + row.delta[field], 0), amount);
+    }
+    assert.equal(recovered.firstModelBySnapshot.get(thinkingMissing.snapshot), "gemini-4-hydrogen-high");
   } finally {
     clearAgyTranscriptUsageCache();
     fs.rmSync(tmpDir, { recursive: true, force: true });

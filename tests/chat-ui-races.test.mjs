@@ -1315,11 +1315,22 @@ test("selecting a replacement model for a dead Pi client preserves the session",
   client.destroy = async () => { destroys++; };
   const { v, tab } = view(client);
   tab.sessionFile = "session.jsonl"; tab.modelProvider = "removed"; tab.modelId = "old";
+  const replacement = fakeClient();
+  const restored = [];
+  replacement.switchSession = async file => { restored.push(file); return { success: true }; };
+  v.isSessionFileInCurrentWorkspace = file => file === "session.jsonl";
+  v.createClient = currentTab => {
+    assert.equal(currentTab.modelProvider, "new-provider");
+    assert.equal(currentTab.modelId, "new-model");
+    return replacement;
+  };
   v.plugin.saveSettings = async () => {};
   v.persistSessionTabs = async () => {};
   v.renderActiveTabModelAndEffort = () => {};
   await v.updateActiveTabModel("new-provider", "new-model");
-  assert.equal(destroys, 1); assert.equal(tab.client, null);
+  assert.equal(destroys, 1); assert.equal(tab.client, replacement);
+  assert.equal(replacement.starts, 1);
+  assert.deepEqual(restored, ["session.jsonl"]);
   assert.equal(tab.sessionFile, "session.jsonl");
   assert.equal(tab.modelProvider, "new-provider"); assert.equal(tab.modelId, "new-model");
 });
@@ -1537,7 +1548,7 @@ test("model popup releases its own document listener after focus moves to a diff
   const original = globalThis.activeDocument;
   t.after(() => { globalThis.activeDocument = original; });
   const doc = new EventTarget();
-  const gate = deferred(), client = { engine: "pi", getAvailableModels: () => gate.promise };
+  const gate = deferred(), client = { engine: "pi", isRunning: () => true, getAvailableModels: () => gate.promise };
   const { v } = view(client);
   v.getModelsCacheForEngine = () => [];
   const anchor = v.chatContainer.createDiv();
@@ -1585,7 +1596,7 @@ test("restoring disabled AGY tabs never passes an AGY model or conversation to P
 });
 
 test("closed or switched model popup ignores late results and delayed listeners", async () => {
-  const gate = deferred(), client = { engine: "pi", getAvailableModels: () => gate.promise };
+  const gate = deferred(), client = { engine: "pi", isRunning: () => true, getAvailableModels: () => gate.promise };
   const { v } = view(client); v.getModelsCacheForEngine = () => [];
   v.setModelsCacheForEngine = () => assert.fail("stale cache write");
   v.renderModelPopup = () => assert.fail("closed popup reopened");
@@ -2026,7 +2037,7 @@ test("AGY optional counters can temporarily disappear without resetting cumulati
   assert.deepEqual(rows.map(({ delta }) => delta.cacheRead), [900, 0, 80]);
 });
 
-test("AGY counts one Orchestrator request across planner steps and retains usage-less submissions", async (t) => {
+test("AGY counts Orchestrator requests per planner step and retains usage-less submissions", async (t) => {
   const dir = await fs.mkdtemp(join(tmpdir(), "pimate-orch-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const conversationId = "11111111-2222-3333-4444-555555555555";
@@ -2046,16 +2057,15 @@ test("AGY counts one Orchestrator request across planner steps and retains usage
   const { aggregateAgyUsage } = compiled.exports;
   const all = await aggregateAgyUsage(snapshots, requests, null, null, dir);
   assert.equal(all.totals.totalTokens, 280);
-  assert.equal(all.totals.requestCount, 2);
+  assert.equal(all.totals.requestCount, 3);
   assert.equal(all.totals.unknownAgyUsageRequests, 1);
   assert.equal(all.byModel.find(row => row.model === "gemini-4-neon").requestCount, 1);
-  assert.equal(all.byModel.find(row => row.model === "gemini-helium").requestCount, 0);
+  assert.equal(all.byModel.find(row => row.model === "gemini-helium").requestCount, 1);
   const first = await aggregateAgyUsage(snapshots, requests, 1000, 3000, dir);
-  assert.equal(first.totals.requestCount, 1);
+  assert.equal(first.totals.requestCount, 2);
   assert.equal(first.totals.unknownAgyUsageRequests, 0);
   const legacy = await aggregateAgyUsage(snapshots, [], null, null, dir);
-  assert.equal(legacy.totals.requestCount, 1);
-  assert.equal(legacy.totals.requestCountExact, false);
+  assert.equal(legacy.totals.requestCount, 2);
 });
 
 test("switching back to an unchanged AGY tab uses historySnapshot and skips loadMessages", async () => {

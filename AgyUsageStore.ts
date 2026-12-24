@@ -185,16 +185,32 @@ export async function expandAgyUsageDeltasWithTranscripts(
           sums.cacheRead += step.cacheRead;
         }
         if (sums.input !== delta.input || sums.output !== delta.output ||
-            sums.cacheRead !== delta.cacheRead || sums.thinking !== delta.thinking ||
+            sums.cacheRead !== delta.cacheRead || sums.thinking > delta.thinking ||
             (delta.total > 0 && delta.total !== sums.input + sums.output)) continue;
         expandedConversationIds.add(convId);
         firstModelBySnapshot.set(snapshot, steps[0].model);
-        replacements.set(row, steps.map(({ observedAt, model, ...totals }) => ({
+        const split: AgyUsageDeltaRow[] = steps.map(({ observedAt, model, ...totals }) => ({
           snapshot: { ...snapshot, model, observedAt, cumulative: totals },
           delta: totals,
           baseline: false,
           fromTranscript: true,
-        })));
+        }));
+        // The transcript may omit per-step thinking counts. Attribute that
+        // difference to the planner row without emitting a 0-total Orchestrator row
+        // or charging output twice.
+        const unassignedThinking = delta.thinking - sums.thinking;
+        if (unassignedThinking > 0 && split.length > 0) {
+          const nextTotals = {
+            ...split[0].delta,
+            thinking: split[0].delta.thinking + unassignedThinking,
+          };
+          split[0] = {
+            ...split[0],
+            snapshot: { ...split[0].snapshot, cumulative: nextTotals },
+            delta: nextTotals,
+          };
+        }
+        replacements.set(row, split);
       }
     }
   }

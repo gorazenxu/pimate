@@ -2064,7 +2064,11 @@ export class PiAgentView extends ItemView {
     const tab = this.activeTab;
     if (!tab || this.viewClosed || tab.changingSession) return;
     const startup = this.tabStarts.get(tab);
-    if (startup) await startup;
+    if (startup) {
+      await startup.catch(error => {
+        if ((tab.engine ?? "pi") !== "pi") throw error;
+      });
+    }
     if (this.viewClosed || this.activeTab !== tab || tab.changingSession) return;
     if (tab.engine === "dsh" && !tab.client?.isRunning()) {
       await this.reconnectDshForPreference(tab);
@@ -2072,9 +2076,7 @@ export class PiAgentView extends ItemView {
     }
     const client = tab.client;
     if (!client || (tab.engine !== "antigravity" && !client.isRunning())) {
-      // A failed Pi process cannot accept set_model. Save the user's explicit
-      // selection for this tab so a subsequent tab switch can restart it,
-      // without discarding its session or silently choosing another model.
+      // Save the explicit selection before restarting a disconnected tab.
       if (client) {
         tab.client = null;
         if (this.client === client) this.client = null;
@@ -2105,11 +2107,12 @@ export class PiAgentView extends ItemView {
       if (this.viewClosed || this.activeTab !== tab) return;
       this.renderActiveTabModelAndEffort();
       if (!tab.client) {
-        if (tab.engine === "antigravity") {
+        if (tab.engine !== "dsh") {
           await this.ensureTabClient(tab, { requireSessionRestore: true });
           const recoveredClient = (tab as ChatTab).client;
-          if (this.activeTab !== tab || !recoveredClient?.isRunning()) {
-            throw new Error("Antigravity session did not start; model selection was saved for retry");
+          if (this.viewClosed || this.activeTab !== tab) return;
+          if (!recoveredClient?.isRunning()) {
+            throw new Error("Session did not start; model selection was saved for retry");
           }
           this.client = recoveredClient;
           this.renderActiveTabModelAndEffort();
@@ -7013,6 +7016,22 @@ export class PiAgentView extends ItemView {
     return () => doc.removeEventListener("pointerdown", outside);
   }
 
+  private async queryPiRecoveryModels(piPath: string) {
+    const adapter = this.app.vault.adapter;
+    const probe = new PiAgentClient({
+      piPath,
+      cwd: adapter instanceof FileSystemAdapter ? adapter.getBasePath() : undefined,
+      noSession: true,
+      noExtensions: true,
+    });
+    try {
+      await probe.start();
+      return await probe.getAvailableModels(5_000);
+    } finally {
+      await probe.destroy();
+    }
+  }
+
   private async toggleModelPopup(anchorEl: HTMLElement): Promise<void> {
     if (this.modelPopupEl) {
       this.closeModelPopup();
@@ -7025,12 +7044,12 @@ export class PiAgentView extends ItemView {
     const currentEngine = tab?.engine || this.plugin.settings.defaultEngine || "pi";
     const cache = this.getModelsCacheForEngine(currentEngine);
     const agyPath = this.plugin.settings.agyPath;
-    // Allow opening the model selector even when the tab client failed to
-    // start (for example after an account/model mismatch): AGY can query
-    // `agy models` directly without a running session, and Pi can still fall
-    // back to its cached model list.
-    const fetchModels = client
-      ? () => client.getAvailableModels()
+    const piPath = this.plugin.settings.piPath;
+    const piRecovery = currentEngine === "pi" && !client?.isRunning();
+    // Query the catalog without passing the failed tab's provider or model.
+    const fetchModels = piRecovery
+      ? () => this.queryPiRecoveryModels(piPath)
+      : client ? () => client.getAvailableModels()
       : currentEngine === "antigravity"
         ? async () => {
             const models = await AgyAgentClient.getAvailableModels(agyPath);
@@ -7046,7 +7065,8 @@ export class PiAgentView extends ItemView {
       && this.activeTab === tab && anchorEl.isConnected
       && (tab?.engine || this.plugin.settings.defaultEngine || "pi") === currentEngine
       // AGY queries the CLI catalog independently of its conversation client.
-      && (currentEngine === "antigravity" ? this.plugin.settings.agyPath === agyPath : this.client === client);
+      && (piRecovery ? this.plugin.settings.piPath === piPath
+        : currentEngine === "antigravity" ? this.plugin.settings.agyPath === agyPath : this.client === client);
     const isZh = this.plugin.settings.language === "zh";
 
     // 1. 如果有缓存，立即瞬间弹出渲染，实现“零延迟秒开”！
@@ -8936,12 +8956,23 @@ export class PiAgentView extends ItemView {
     const client = this.client;
     const tab = this.activeTab;
     const seq = this.tabSwitchSeq;
-    if (!client) return;
-    const current = () => this.isCurrentTabClient(tab, client) && this.tabSwitchSeq === seq;
+    if (!tab) return;
+    const piPath = this.plugin.settings.piPath;
+    const piRecovery = (tab.engine ?? "pi") === "pi" && !client?.isRunning();
+    const fetchModels = piRecovery ? () => this.queryPiRecoveryModels(piPath)
+      : client ? () => client.getAvailableModels() : null;
+    if (!fetchModels) return;
+    const current = () => this.tabSwitchSeq === seq && (piRecovery
+      ? !this.viewClosed && this.activeTab === tab && (tab.engine ?? "pi") === "pi"
+        && this.plugin.settings.piPath === piPath
+      : !!client && this.isCurrentTabClient(tab, client));
     try {
-      const result = await client.getAvailableModels();
+      const result = await fetchModels();
       if (!current()) return;
-      if (!result.success || !result.data) return;
+      if (!result.success || !result.data) {
+        new Notice(this.plugin.settings.language === "zh" ? "加载模型列表失败，请重试。" : "Could not load the model list. Please try again.");
+        return;
+      }
 
       const models = ((result.data as any).models || []) as PiModel[];
       if (models.length === 0) {
@@ -8956,7 +8987,7 @@ export class PiAgentView extends ItemView {
         new Notice(`Model set to ${model.provider}/${model.id}`);
       }).open();
     } catch (err) {
-      new Notice(`Failed: ${(err as Error).message}`);
+      if (current()) new Notice(`Failed: ${(err as Error).message}`);
     }
   }
 
@@ -13307,8 +13338,9 @@ export async function aggregateAgyUsage(
       isOrchestratorModel: isAgyFixedEffortModel,
     });
 
-  // Count submitted prompts once. For a split orchestration the first
-  // planner owns the request, while each step keeps its own tokens and cost.
+  // For split Orchestrator turns, count each PLANNER_RESPONSE step on its real
+  // sub-model so executors do not show 0 requests, while retaining unmatched
+  // usage-less prompt submissions from the prompt ledger.
   const requestsByConversation = new Map<string, AgyRequestRecord[]>();
   for (const request of requestRecords) {
     const list = requestsByConversation.get(request.conversationId) || [];
@@ -13317,7 +13349,7 @@ export async function aggregateAgyUsage(
   }
   for (const list of requestsByConversation.values()) list.sort((a, b) => a.observedAt - b.observedAt);
   const nextRequest = new Map<string, number>();
-  const requestModels = new Map<AgyRequestRecord, string>();
+  const matchedExpandedRequests = new Set<AgyRequestRecord>();
   for (const { snapshot, delta, baseline } of observations) {
     const id = snapshot.conversationId;
     const list = requestsByConversation.get(id) || [];
@@ -13326,10 +13358,12 @@ export async function aggregateAgyUsage(
     while (index < list.length && list[index].observedAt <= snapshot.observedAt) match = list[index++];
     nextRequest.set(id, index);
     const planner = firstModelBySnapshot.get(snapshot);
-    if (match && planner && isAgyFixedEffortModel(match.model)) requestModels.set(match, planner);
-    if ((trackingStartedAt == null || snapshot.observedAt < trackingStartedAt) &&
+    if (match && planner && isAgyFixedEffortModel(match.model)) {
+      matchedExpandedRequests.add(match);
+    }
+    if (!planner && (trackingStartedAt == null || snapshot.observedAt < trackingStartedAt) &&
         !(boundedRange && baseline) && matchesUsageRange(snapshot.observedAt, from, to) && agyUsageHasValues(delta)) {
-      const row = getUsageModelRow(byModel, "Antigravity", planner || snapshot.model);
+      const row = getUsageModelRow(byModel, "Antigravity", snapshot.model);
       row.requestCount += 1;
       row.requestCountExact = false;
       totals.requestCount += 1;
@@ -13337,7 +13371,7 @@ export async function aggregateAgyUsage(
       sessions.add(id);
     }
   }
-  for (const { snapshot, delta, baseline } of expandedDeltas) {
+  for (const { snapshot, delta, baseline, fromTranscript } of expandedDeltas) {
     // A first observation of an existing conversation contains AGY's entire
     // historical cumulative usage. Keep it available in "All time", but do
     // not attribute that old usage to the day on which Pimate first saw it.
@@ -13351,6 +13385,10 @@ export async function aggregateAgyUsage(
     const cost = calculateAgyCost(model, delta, snapshot.observedAt);
     const row = getUsageModelRow(byModel, provider, model);
     row.costKnown = row.costKnown && cost !== null;
+    if (fromTranscript) {
+      row.requestCount += 1;
+      totals.requestCount += 1;
+    }
     row.input += delta.input;
     row.output += delta.output;
     row.thinking += delta.thinking;
@@ -13390,7 +13428,8 @@ export async function aggregateAgyUsage(
     ) {
       continue;
     }
-    const row = getUsageModelRow(byModel, "Antigravity", requestModels.get(request) || request.model);
+    if (matchedExpandedRequests.has(request)) continue;
+    const row = getUsageModelRow(byModel, "Antigravity", request.model);
     row.requestCount += 1;
     if (
       row.input === 0 && row.output === 0 && row.thinking === 0 &&

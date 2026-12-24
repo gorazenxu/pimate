@@ -1493,8 +1493,9 @@ export class PiAgentSettingTab extends PluginSettingTab {
         const fmtPct = (target: AgyAutoSwitchTarget) => {
           const value = q?.[target];
           if (typeof value !== "number") return "--";
+          const pct = Math.round(Math.max(0, Math.min(100, value)));
           const cached = q?.carriedWindows?.includes(target) ? (isZh ? "（缓存或估算）" : " (cached/estimated)") : "";
-          return `${value}%${cached}`;
+          return `${pct}%${cached}`;
         };
         const updatedClock = q?.updatedAtMs ? ` · ${new Date(q.updatedAtMs).toLocaleTimeString()}` : "";
         const quotaText = q
